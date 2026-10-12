@@ -1,0 +1,35 @@
+Client authentication
+=====================
+
+The client is not a browser. A browser cookie is a web session for
+the board and the profile. It never crosses to a daemon, and this
+program does not present it.
+
+Login
+-----
+
+The client posts the username and password to the website over HTTP.
+Plain HTTP is acceptable only on the lab. The path does not change
+when that becomes HTTPS.
+
+The response is the raw game key, plus the host and port of the
+communication daemon. The key was drawn with `random_bytes`. The
+database holds only a fast hash. The client keeps the raw key in
+memory.
+
+Join
+----
+
+The client opens that host and port. This is not a browser redirect.
+The first message presents the raw key. The client does not send a
+database name and does not send a role. The port selects the game.
+
+The communication daemon hashes the key, matches the unexpired row,
+and re-reads the role. On success the view protocol begins. On
+failure the connection closes.
+
+Logout invalidates the active-player row. The website session can
+still be alive. They are different secrets.
+
+This file is the handoff. The view protocol is a separate document.
+The website side is auth.md in the historian repository.
