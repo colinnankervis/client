@@ -21,12 +21,17 @@ Join
 ----
 
 The client opens that host and port. This is not a browser redirect.
-The first message presents the raw key. The client does not send a
-database name and does not send a role. The port selects the game.
+The first message is the login frame in the protocol repository:
+the raw key, and nothing else. It is not a view HELLO. The client
+does not send a database name and does not send a role. The port
+selects the game.
 
 The communication daemon hashes the key, matches the unexpired row,
-and re-reads the role. On success the view protocol begins. On
-failure the connection closes.
+and re-reads the role. A bad key, an expired row, or a failed
+membership re-read closes the socket. There is no error body. On
+success the daemon speaks first, with a view HELLO. The client
+learns its account id from that record. client-app.md stores the
+session under that id.
 
 Logout invalidates the active-player row. The website session can
 still be alive. They are different secrets.
