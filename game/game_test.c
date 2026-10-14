@@ -364,6 +364,53 @@ static void write_zero_view(int fd)
 	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
 }
 
+static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
+			  uint16_t action_id)
+{
+	struct proto_frame frame;
+	struct proto_view_command cmd;
+
+	check(n == sizeof frame + sizeof cmd, "command length");
+	if (n < sizeof frame + sizeof cmd)
+		return;
+	memcpy(&frame, msg, sizeof frame);
+	memcpy(&cmd, msg + sizeof frame, sizeof cmd);
+	check(frame.magic == PROTO_VIEW_MAGIC, "command magic");
+	check(frame.version == PROTO_LAYOUT_VERSION, "command version");
+	check(frame.type == PROTO_VIEW_COMMAND, "command type");
+	check(frame.nbytes == sizeof cmd, "command nbytes");
+	check(frame.reserved == 0, "command reserved");
+	check(cmd.action.seq == 0, "command seq");
+	check(cmd.action.actor_id == actor, "command actor");
+	check(cmd.action.action_id == action_id, "command action");
+	check(cmd.action.reserved0 == 0, "command reserved0");
+	check(cmd.action.reserved1 == 0, "command reserved1");
+	check(cmd.action.x == 0, "command x");
+	check(cmd.action.y == 0, "command y");
+	check(cmd.action.target_id == 1, "command target");
+}
+
+static void write_reject(int fd, uint32_t action_id)
+{
+	struct proto_frame frame;
+	struct proto_view_rejection rej;
+	uint8_t msg[sizeof frame + sizeof rej];
+
+	memset(&frame, 0, sizeof frame);
+	memset(&rej, 0, sizeof rej);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = PROTO_VIEW_REJECT;
+	frame.nbytes = (uint32_t)sizeof rej;
+	frame.reserved = 0;
+	rej.reason = PROTO_VIEW_REJECT_NOT_ALLOWED;
+	rej.reserved = 0;
+	rej.action_id = action_id;
+	memcpy(msg, &frame, sizeof frame);
+	memcpy(msg + sizeof frame, &rej, sizeof rej);
+	check(write_all(fd, msg, sizeof msg) == 0, "write reject");
+}
+
 static void remove_tree(const char *home, uint64_t account)
 {
 	char path[PATH_MAX];
@@ -418,6 +465,10 @@ static void test_flags(void)
 	char *unknown[] = {game_bin, "--fog", NULL};
 	char *missing[] = {game_bin, "--web", NULL};
 	char *no_arg[] = {game_bin, "--password", NULL};
+	char *cmd_missing[] = {game_bin, "--command", NULL};
+	char *cmd_bad[] = {game_bin, "--web", "http://127.0.0.1", "--username", "alice",
+			   "--password", "pw", "--game", "alpha", "--command", "nope",
+			   NULL};
 	char *old[] = {game_bin, "--host", "127.0.0.1", "--port", "9",
 		       "--key-file", "k", NULL};
 	char *operand[] = {game_bin, "--", "extra", NULL};
@@ -451,6 +502,14 @@ static void test_flags(void)
 
 	run_args(no_arg, &cap);
 	check(cap.status == 2, "missing argument exits 2");
+
+	run_args(cmd_missing, &cap);
+	check(cap.status == 2, "missing command id exits 2");
+	check(cap.out_n == 0, "missing command id stdout empty");
+
+	run_args(cmd_bad, &cap);
+	check(cap.status == 2, "non-numeric command id exits 2");
+	check(cap.out_n == 0, "non-numeric command id stdout empty");
 
 	run_args(old, &cap);
 	check(cap.status == 2, "old key-file flags exit 2");
@@ -1299,7 +1358,8 @@ done:
 /* 0 is a zero snapshot and a zero action list. 1 closes before HELLO.
  * 2 is a short read. 3 is a wrong magic. 4 is a wrong type.
  * 5 and 6 are counts above the maximum. 7 is one cell, one object,
- * and one action id.
+ * and action id 7, then one command. 8 advertises id 7 and is invoked
+ * with --command 9, then refuses that command.
  */
 static void test_web_session(int kind)
 {
@@ -1325,7 +1385,7 @@ static void test_web_session(int kind)
 	size_t n = 0;
 	const uint64_t account = 8;
 	const uint64_t game = 16;
-	char *av[10];
+	char *av[12];
 
 	with_home(home);
 	if (home[0] == '\0')
@@ -1352,6 +1412,11 @@ static void test_web_session(int kind)
 	av[7] = "--game";
 	av[8] = "alpha";
 	av[9] = NULL;
+	if (kind == 8) {
+		av[9] = "--command";
+		av[10] = "9";
+		av[11] = NULL;
+	}
 	setenv("GAME_HOME", home, 1);
 	memset(&cap, 0, sizeof cap);
 	if (start_child(av, &child) != 0) {
@@ -1448,7 +1513,7 @@ static void test_web_session(int kind)
 			       &snap, sizeof snap);
 		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
 			       &acts, sizeof acts);
-	} else if (kind == 7) {
+	} else if (kind == 7 || kind == 8) {
 		struct proto_view_snapshot snap;
 		struct proto_view_actions acts;
 		uint8_t cell[sizeof(struct proto_map_cell)];
@@ -1474,7 +1539,26 @@ static void test_web_session(int kind)
 	} else {
 		write_zero_view(game_fd);
 	}
-	if (kind == 0 || kind == 7) {
+	if (kind == 7 || kind == 8) {
+		uint8_t cmd[sizeof(struct proto_frame) + sizeof(struct proto_view_command)];
+		uint8_t sink;
+		ssize_t got;
+		size_t cmd_n = 0;
+
+		if (read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "read command");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, kind == 8 ? 9 : 7);
+		if (kind == 8)
+			write_reject(game_fd, 9);
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "command client did not close");
+		else {
+			got = recv(game_fd, &sink, 1, 0);
+			check(got == 0, "no second command");
+		}
+	} else if (kind == 0) {
 		uint8_t sink;
 		ssize_t got;
 
@@ -1488,14 +1572,29 @@ static void test_web_session(int kind)
 	if (finish_child(&child, &cap, 2000) != 0)
 		check(0, "web child");
 	finished = 1;
-	if (kind == 0 || kind == 7) {
-		const char *out = kind == 0
-			? "account 8 game 16\nview cells 0 objects 0 actions 0\n"
-			: "account 8 game 16\nview cells 1 objects 1 actions 1\n";
-
+	if (kind == 0) {
 		check(cap.status == 0, "web hello exits 0");
-		check(strcmp(cap.out, out) == 0, "web account line");
+		check(strcmp(cap.out,
+			     "account 8 game 16\n"
+			     "view cells 0 objects 0 actions 0\n") == 0,
+		      "web account line");
 		check(strcmp(cap.err, "account 8\n") == 0, "web stderr account");
+	} else if (kind == 7) {
+		check(cap.status == 0, "command exits 0");
+		check(strcmp(cap.out,
+			     "account 8 game 16\n"
+			     "view cells 1 objects 1 actions 1\n"
+			     "command 7 queued\n") == 0,
+		      "command queued line");
+		check(strcmp(cap.err, "account 8\n") == 0, "command stderr account");
+	} else if (kind == 8) {
+		check(cap.status == 1, "command refused exits 1");
+		check(strcmp(cap.out,
+			     "account 8 game 16\n"
+			     "view cells 1 objects 1 actions 1\n") == 0,
+		      "refused view line");
+		check(strcmp(cap.err, "account 8\ngame: command refused\n") == 0,
+		      "command refused");
 	} else {
 		check(cap.status == 1, "view failure exits 1");
 		check(strcmp(cap.out, "account 8 game 16\n") == 0, "view failure account");
@@ -2047,6 +2146,7 @@ int main(int argc, char **argv)
 	test_web_session(5);
 	test_web_session(6);
 	test_web_session(7);
+	test_web_session(8);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

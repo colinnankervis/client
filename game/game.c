@@ -7,18 +7,21 @@
  * three text lines, not a proto_frame. The game port is still the
  * session library: LGN1, then the daemon's view HELLO. A game name
  * is not placed on that frame. After the account line this process
- * reads one snapshot and one action list, prints the counts, and
- * exits. It does not send a command.
+ * reads one snapshot and one action list and prints the counts.
+ * One advertised action, or --command, sends one command. Silence
+ * from the daemon means that command was queued.
  */
 
 #include "session/session.h"
 #include "login/login.h"
 #include "view/view.h"
+#include "queue/queue.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,9 +29,11 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 _Static_assert(PROTO_TOKEN_BYTES == 32, "raw key is 32 bytes");
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "wire is little-endian");
 
 static const char usage_text[] =
 	"usage: game\n"
@@ -1262,19 +1267,23 @@ static int view_message(int fd, uint16_t type, void *dst, size_t payload_n)
 }
 
 /* Snapshot, then the action list. Trailing cells, objects, and
- * action ids are read only when that count is non-zero. 0 stored
- * the three counts. -1 is a bad view.
+ * action ids are read only when that count is non-zero. A count of
+ * one keeps that id. 0 stored the three counts. -1 is a bad view.
  */
 static int read_view_counts(int fd, uint32_t *cells, uint32_t *objects,
-			    uint32_t *actions)
+			    uint32_t *actions, int *have_id, uint16_t *action_id)
 {
 	struct proto_view_snapshot snap;
 	struct proto_view_actions acts;
+	uint16_t id = 0;
+	uint16_t id_pad = 0;
 	size_t ids;
 	size_t pad;
 
 	memset(&snap, 0, sizeof snap);
 	memset(&acts, 0, sizeof acts);
+	*have_id = 0;
+	*action_id = 0;
 	if (view_message(fd, PROTO_VIEW_SNAPSHOT, &snap, sizeof snap) != 0)
 		return -1;
 	if (snap.cell_count > PROTO_VIEW_MAX_CELLS ||
@@ -1290,7 +1299,13 @@ static int read_view_counts(int fd, uint32_t *cells, uint32_t *objects,
 		return -1;
 	if (acts.count > PROTO_VIEW_MAX_ACTIONS)
 		return -1;
-	if (acts.count != 0) {
+	if (acts.count == 1) {
+		if (view_read(fd, &id, sizeof id) != 0 ||
+		    view_read(fd, &id_pad, sizeof id_pad) != 0)
+			return -1;
+		*have_id = 1;
+		*action_id = id;
+	} else if (acts.count != 0) {
 		ids = (size_t)acts.count * sizeof(uint16_t);
 		pad = (4u - (ids % 4u)) % 4u;
 		if (view_skip(fd, ids + pad) != 0)
@@ -1300,6 +1315,86 @@ static int read_view_counts(int fd, uint32_t *cells, uint32_t *objects,
 	*objects = snap.object_count;
 	*actions = acts.count;
 	return 0;
+}
+
+static int send_command(int fd, uint64_t actor, uint16_t action_id)
+{
+	struct proto_frame frame;
+	struct proto_view_command cmd;
+	uint8_t msg[sizeof frame + sizeof cmd];
+
+	memset(&frame, 0, sizeof frame);
+	memset(&cmd, 0, sizeof cmd);
+	memset(msg, 0, sizeof msg);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = PROTO_VIEW_COMMAND;
+	frame.nbytes = (uint32_t)sizeof cmd;
+	frame.reserved = 0;
+	cmd.action.seq = 0;
+	cmd.action.actor_id = actor;
+	cmd.action.action_id = action_id;
+	cmd.action.reserved0 = 0;
+	cmd.action.reserved1 = 0;
+	cmd.action.x = 0;
+	cmd.action.y = 0;
+	cmd.action.target_id = 1;
+	memcpy(msg, &frame, sizeof frame);
+	memcpy(msg + sizeof frame, &cmd, sizeof cmd);
+	return send_all(fd, msg, sizeof msg);
+}
+
+/* 0 means no frame arrived. 1 is one well-formed rejection.
+ * -1 is a short read or a bad frame.
+ */
+static int command_reply(int fd)
+{
+	struct pollfd pfd;
+	struct timespec start;
+	struct timespec now;
+	struct proto_view_rejection rej;
+	char peek;
+	ssize_t n;
+	int elapsed;
+	int left;
+	int rc;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+		return -1;
+	for (;;) {
+		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+			return -1;
+		elapsed = (int)((now.tv_sec - start.tv_sec) * 1000 +
+				(now.tv_nsec - start.tv_nsec) / 1000000);
+		if (elapsed >= 200)
+			return 0;
+		left = 200 - elapsed;
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		rc = poll(&pfd, 1, left);
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (rc == 0)
+			return 0;
+		break;
+	}
+	for (;;) {
+		n = recv(fd, &peek, 1, MSG_PEEK);
+		if (n < 0 && errno == EINTR)
+			continue;
+		break;
+	}
+	if (n == 0)
+		return 0;
+	if (n < 0)
+		return -1;
+	memset(&rej, 0, sizeof rej);
+	if (view_message(fd, PROTO_VIEW_REJECT, &rej, sizeof rej) != 0)
+		return -1;
+	return 1;
 }
 
 static int password_text_ok(const char *text)
@@ -1316,6 +1411,27 @@ static int password_text_ok(const char *text)
 		if (text[i] == '\n' || text[i] == '\r')
 			return 0;
 	}
+	return 1;
+}
+
+/* 1 stored a decimal action id in uint16 range. */
+static int parse_command_id(const char *text, uint16_t *id)
+{
+	unsigned long n;
+	char *end = NULL;
+	size_t i;
+
+	if (text == NULL || text[0] == '\0')
+		return 0;
+	for (i = 0; text[i] != '\0'; i++) {
+		if (text[i] < '0' || text[i] > '9')
+			return 0;
+	}
+	errno = 0;
+	n = strtoul(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0' || n > 65535ul)
+		return 0;
+	*id = (uint16_t)n;
 	return 1;
 }
 
@@ -1337,8 +1453,15 @@ int main(int argc, char **argv)
 	uint32_t view_objects = 0;
 	uint32_t view_actions = 0;
 	uint16_t game_port = 0;
+	uint16_t command_id = 0;
+	uint16_t advertised_id = 0;
+	uint16_t chosen_id = 0;
 	int have_password = 0;
 	int password_bad = 0;
+	int have_command = 0;
+	int command_bad = 0;
+	int have_advertised = 0;
+	int reply;
 	int status;
 	int secret;
 	int i;
@@ -1383,7 +1506,8 @@ int main(int argc, char **argv)
 		if (strcmp(argv[i], "--web") == 0 ||
 		    strcmp(argv[i], "--username") == 0 ||
 		    strcmp(argv[i], "--password") == 0 ||
-		    strcmp(argv[i], "--game") == 0) {
+		    strcmp(argv[i], "--game") == 0 ||
+		    strcmp(argv[i], "--command") == 0) {
 			char *arg;
 			size_t arg_n;
 
@@ -1404,6 +1528,17 @@ int main(int argc, char **argv)
 			}
 			if (strcmp(argv[i - 1], "--game") == 0) {
 				game_name = arg;
+				continue;
+			}
+			if (strcmp(argv[i - 1], "--command") == 0) {
+				have_command = 0;
+				command_id = 0;
+				if (parse_command_id(arg, &command_id)) {
+					have_command = 1;
+					command_bad = 0;
+				} else {
+					command_bad = 1;
+				}
 				continue;
 			}
 			arg_n = strlen(arg);
@@ -1428,7 +1563,7 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	tty = isatty(STDIN_FILENO);
-	if (password_bad ||
+	if (password_bad || command_bad ||
 	    (origin_text != NULL && parse_origin(origin_text, &origin) != 0) ||
 	    (username != NULL && !valid_username(username)) ||
 	    (game_name != NULL &&
@@ -1506,8 +1641,8 @@ int main(int argc, char **argv)
 		(unsigned long long)session.account_id);
 	fflush(stdout);
 	fflush(stderr);
-	if (read_view_counts(session.fd, &view_cells, &view_objects,
-			     &view_actions) != 0) {
+	if (read_view_counts(session.fd, &view_cells, &view_objects, &view_actions,
+			     &have_advertised, &advertised_id) != 0) {
 		fprintf(stderr, "game: view failed\n");
 		client_session_close(&session);
 		return 1;
@@ -1516,6 +1651,32 @@ int main(int argc, char **argv)
 	       (unsigned)view_cells, (unsigned)view_objects,
 	       (unsigned)view_actions);
 	fflush(stdout);
+	if (have_command || view_actions == 1) {
+		chosen_id = have_command ? command_id : advertised_id;
+		if (!have_command && !have_advertised) {
+			fprintf(stderr, "game: view failed\n");
+			client_session_close(&session);
+			return 1;
+		}
+		if (send_command(session.fd, session.account_id, chosen_id) != 0) {
+			fprintf(stderr, "game: view failed\n");
+			client_session_close(&session);
+			return 1;
+		}
+		reply = command_reply(session.fd);
+		if (reply < 0) {
+			fprintf(stderr, "game: view failed\n");
+			client_session_close(&session);
+			return 1;
+		}
+		if (reply > 0) {
+			fprintf(stderr, "game: command refused\n");
+			client_session_close(&session);
+			return 1;
+		}
+		printf("command %u queued\n", (unsigned)chosen_id);
+		fflush(stdout);
+	}
 	client_session_close(&session);
 	return 0;
 }
