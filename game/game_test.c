@@ -331,6 +331,39 @@ static void write_hello(int fd, uint64_t account, uint64_t game, int dirty)
 	check(write_all(fd, msg, sizeof msg) == 0, "write hello");
 }
 
+static void write_view_msg(int fd, uint16_t type, uint32_t magic,
+			   const void *payload, size_t n)
+{
+	struct proto_frame frame;
+	uint8_t msg[sizeof frame + sizeof(struct proto_view_snapshot)];
+
+	if (n > sizeof(struct proto_view_snapshot)) {
+		check(0, "view payload fits");
+		return;
+	}
+	memset(&frame, 0, sizeof frame);
+	memset(msg, 0, sizeof msg);
+	frame.magic = magic;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = type;
+	frame.nbytes = (uint32_t)n;
+	memcpy(msg, &frame, sizeof frame);
+	if (n > 0)
+		memcpy(msg + sizeof frame, payload, n);
+	check(write_all(fd, msg, sizeof frame + n) == 0, "write view");
+}
+
+static void write_zero_view(int fd)
+{
+	struct proto_view_snapshot snap;
+	struct proto_view_actions acts;
+
+	memset(&snap, 0, sizeof snap);
+	memset(&acts, 0, sizeof acts);
+	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
+	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
+}
+
 static void remove_tree(const char *home, uint64_t account)
 {
 	char path[PATH_MAX];
@@ -1225,13 +1258,17 @@ static void test_web_prompt_login(void)
 	}
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
+	write_zero_view(game_fd);
 	close(game_fd);
 	game_fd = -1;
 	if (finish_child(&child, &cap, 2000) != 0)
 		check(0, "prompt child");
 	finished = 1;
 	check(cap.status == 0, "prompt hello exits 0");
-	check(strcmp(cap.out, "account 8 game 16\n") == 0, "prompt account line");
+	check(strcmp(cap.out,
+		     "account 8 game 16\n"
+		     "view cells 0 objects 0 actions 0\n") == 0,
+	      "prompt account line");
 	check(strstr(cap.err, "username: ") == NULL, "no username prompt");
 	check(strstr(cap.err, "password: *\b \b***\n") != NULL, "password asterisks");
 	check(strstr(cap.err, "account 8\n") != NULL, "prompt stderr account");
@@ -1259,7 +1296,12 @@ done:
 	remove_tree(home, account);
 }
 
-static void test_web_session(int close_early)
+/* 0 is a zero snapshot and a zero action list. 1 closes before HELLO.
+ * 2 is a short read. 3 is a wrong magic. 4 is a wrong type.
+ * 5 and 6 are counts above the maximum. 7 is one cell, one object,
+ * and one action id.
+ */
+static void test_web_session(int kind)
 {
 	char home[] = "/tmp/game-lab.XXXXXX";
 	char origin[64];
@@ -1346,7 +1388,7 @@ static void test_web_session(int close_early)
 	if (game_fd < 0)
 		goto done;
 	check_http_closed(http_fd);
-	if (close_early) {
+	if (kind == 1) {
 		close(game_fd);
 		game_fd = -1;
 		if (finish_child(&child, &cap, 2000) != 0)
@@ -1373,7 +1415,66 @@ static void test_web_session(int close_early)
 			check(0, "bytes after the web key");
 	}
 	write_hello(game_fd, account, game, 0);
-	{
+	if (kind == 2) {
+		close(game_fd);
+		game_fd = -1;
+	} else if (kind == 3) {
+		struct proto_view_snapshot snap;
+
+		memset(&snap, 0, sizeof snap);
+		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT,
+			       PROTO_FOURCC('C', 'T', 'L', '1'), &snap, sizeof snap);
+	} else if (kind == 4) {
+		uint8_t body[sizeof(struct proto_view_snapshot)];
+
+		memset(body, 0, sizeof body);
+		write_view_msg(game_fd, PROTO_VIEW_HINT, PROTO_VIEW_MAGIC, body,
+			       sizeof body);
+	} else if (kind == 5) {
+		struct proto_view_snapshot snap;
+
+		memset(&snap, 0, sizeof snap);
+		snap.cell_count = PROTO_VIEW_MAX_CELLS + 1;
+		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
+			       &snap, sizeof snap);
+	} else if (kind == 6) {
+		struct proto_view_snapshot snap;
+		struct proto_view_actions acts;
+
+		memset(&snap, 0, sizeof snap);
+		memset(&acts, 0, sizeof acts);
+		acts.count = PROTO_VIEW_MAX_ACTIONS + 1;
+		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
+			       &snap, sizeof snap);
+		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
+			       &acts, sizeof acts);
+	} else if (kind == 7) {
+		struct proto_view_snapshot snap;
+		struct proto_view_actions acts;
+		uint8_t cell[sizeof(struct proto_map_cell)];
+		uint8_t object[sizeof(struct proto_map_object)];
+		uint16_t ids[2];
+
+		memset(&snap, 0, sizeof snap);
+		memset(&acts, 0, sizeof acts);
+		memset(cell, 0, sizeof cell);
+		memset(object, 0, sizeof object);
+		snap.cell_count = 1;
+		snap.object_count = 1;
+		acts.count = 1;
+		ids[0] = 7;
+		ids[1] = 0;
+		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
+			       &snap, sizeof snap);
+		check(write_all(game_fd, cell, sizeof cell) == 0, "write cell");
+		check(write_all(game_fd, object, sizeof object) == 0, "write object");
+		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
+			       &acts, sizeof acts);
+		check(write_all(game_fd, ids, sizeof ids) == 0, "write action id");
+	} else {
+		write_zero_view(game_fd);
+	}
+	if (kind == 0 || kind == 7) {
 		uint8_t sink;
 		ssize_t got;
 
@@ -1384,14 +1485,23 @@ static void test_web_session(int close_early)
 			check(got == 0, "web client closed its end");
 		}
 	}
-	close(game_fd);
-	game_fd = -1;
 	if (finish_child(&child, &cap, 2000) != 0)
 		check(0, "web child");
 	finished = 1;
-	check(cap.status == 0, "web hello exits 0");
-	check(strcmp(cap.out, "account 8 game 16\n") == 0, "web account line");
-	check(strcmp(cap.err, "account 8\n") == 0, "web stderr account");
+	if (kind == 0 || kind == 7) {
+		const char *out = kind == 0
+			? "account 8 game 16\nview cells 0 objects 0 actions 0\n"
+			: "account 8 game 16\nview cells 1 objects 1 actions 1\n";
+
+		check(cap.status == 0, "web hello exits 0");
+		check(strcmp(cap.out, out) == 0, "web account line");
+		check(strcmp(cap.err, "account 8\n") == 0, "web stderr account");
+	} else {
+		check(cap.status == 1, "view failure exits 1");
+		check(strcmp(cap.out, "account 8 game 16\n") == 0, "view failure account");
+		check(strcmp(cap.err, "account 8\ngame: view failed\n") == 0,
+		      "view failure reason");
+	}
 	check_hidden(&cap, "a&b");
 	check_hidden(&cap, hex);
 	check_session_file(home, account, key);
@@ -1676,13 +1786,17 @@ static void test_web_game(int kind)
 	}
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
+	write_zero_view(game_fd);
 	close(game_fd);
 	game_fd = -1;
 	if (finish_child(&child, &cap, 2000) != 0)
 		check(0, "list child");
 	finished = 1;
 	check(cap.status == 0, "list hello exits 0");
-	check(strcmp(cap.out, "account 8 game 16\n") == 0, "list account line");
+	check(strcmp(cap.out,
+		     "account 8 game 16\n"
+		     "view cells 0 objects 0 actions 0\n") == 0,
+	      "list account line");
 	check(strcmp(cap.err, "account 8\n") == 0, "list stderr account");
 	check_hidden(&cap, "a&b");
 	check_hidden(&cap, hex);
@@ -1867,13 +1981,17 @@ static void test_web_pick(int kind)
 	}
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
+	write_zero_view(game_fd);
 	close(game_fd);
 	game_fd = -1;
 	if (finish_child(&child, &cap, 2000) != 0)
 		check(0, "pick child");
 	finished = 1;
 	check(cap.status == 0, "pick hello exits 0");
-	check(strcmp(cap.out, "account 8 game 16\n") == 0, "pick account line");
+	check(strcmp(cap.out,
+		     "account 8 game 16\n"
+		     "view cells 0 objects 0 actions 0\n") == 0,
+	      "pick account line");
 	check(strstr(cap.err, "origin: ") != NULL, "origin prompt");
 	check(strstr(cap.err, "username: ") != NULL, "username prompt");
 	check(strstr(cap.err, "password: *\b \b***\n") != NULL, "pick asterisks");
@@ -1923,6 +2041,12 @@ int main(int argc, char **argv)
 	test_web_bad_body(2);
 	test_web_session(0);
 	test_web_session(1);
+	test_web_session(2);
+	test_web_session(3);
+	test_web_session(4);
+	test_web_session(5);
+	test_web_session(6);
+	test_web_session(7);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

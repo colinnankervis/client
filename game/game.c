@@ -6,13 +6,14 @@
  * person picks a line from POST /games.php. The join response is
  * three text lines, not a proto_frame. The game port is still the
  * session library: LGN1, then the daemon's view HELLO. A game name
- * is not placed on that frame.
- * This process stays in the foreground. There is no view parser and
- * no logout frame.
+ * is not placed on that frame. After the account line this process
+ * reads one snapshot and one action list, prints the counts, and
+ * exits. It does not send a command.
  */
 
 #include "session/session.h"
 #include "login/login.h"
+#include "view/view.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1206,6 +1207,101 @@ static int prompt_pick(const struct listed_game *rows, size_t count, uint64_t *i
 	return 0;
 }
 
+/* 0 filled buf. -1 is a short read or a socket error. */
+static int view_read(int fd, void *buf, size_t n)
+{
+	uint8_t *p = buf;
+
+	while (n > 0) {
+		ssize_t got = recv(fd, p, n, 0);
+
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (got == 0)
+			return -1;
+		p += (size_t)got;
+		n -= (size_t)got;
+	}
+	return 0;
+}
+
+static int view_skip(int fd, size_t n)
+{
+	uint8_t buf[256];
+
+	while (n > 0) {
+		size_t chunk = n < sizeof buf ? n : sizeof buf;
+
+		if (view_read(fd, buf, chunk) != 0)
+			return -1;
+		n -= chunk;
+	}
+	return 0;
+}
+
+/* One VEW1 message whose payload is exactly payload_n bytes.
+ * 0 left the payload in dst. -1 already consumed a bad header or
+ * a short read.
+ */
+static int view_message(int fd, uint16_t type, void *dst, size_t payload_n)
+{
+	struct proto_frame frame;
+
+	memset(&frame, 0, sizeof frame);
+	if (view_read(fd, &frame, sizeof frame) != 0)
+		return -1;
+	if (frame.magic != PROTO_VIEW_MAGIC ||
+	    frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+	    frame.type != type || frame.nbytes != payload_n ||
+	    frame.reserved != 0)
+		return -1;
+	return view_read(fd, dst, payload_n);
+}
+
+/* Snapshot, then the action list. Trailing cells, objects, and
+ * action ids are read only when that count is non-zero. 0 stored
+ * the three counts. -1 is a bad view.
+ */
+static int read_view_counts(int fd, uint32_t *cells, uint32_t *objects,
+			    uint32_t *actions)
+{
+	struct proto_view_snapshot snap;
+	struct proto_view_actions acts;
+	size_t ids;
+	size_t pad;
+
+	memset(&snap, 0, sizeof snap);
+	memset(&acts, 0, sizeof acts);
+	if (view_message(fd, PROTO_VIEW_SNAPSHOT, &snap, sizeof snap) != 0)
+		return -1;
+	if (snap.cell_count > PROTO_VIEW_MAX_CELLS ||
+	    snap.object_count > PROTO_VIEW_MAX_OBJECTS)
+		return -1;
+	if (snap.cell_count != 0 &&
+	    view_skip(fd, (size_t)snap.cell_count * sizeof(struct proto_map_cell)) != 0)
+		return -1;
+	if (snap.object_count != 0 &&
+	    view_skip(fd, (size_t)snap.object_count * sizeof(struct proto_map_object)) != 0)
+		return -1;
+	if (view_message(fd, PROTO_VIEW_ACTIONS, &acts, sizeof acts) != 0)
+		return -1;
+	if (acts.count > PROTO_VIEW_MAX_ACTIONS)
+		return -1;
+	if (acts.count != 0) {
+		ids = (size_t)acts.count * sizeof(uint16_t);
+		pad = (4u - (ids % 4u)) % 4u;
+		if (view_skip(fd, ids + pad) != 0)
+			return -1;
+	}
+	*cells = snap.cell_count;
+	*objects = snap.object_count;
+	*actions = acts.count;
+	return 0;
+}
+
 static int password_text_ok(const char *text)
 {
 	size_t n;
@@ -1237,6 +1333,9 @@ int main(int argc, char **argv)
 	uint8_t key[PROTO_TOKEN_BYTES];
 	struct client_session session;
 	uint64_t catalog_id = 0;
+	uint32_t view_cells = 0;
+	uint32_t view_objects = 0;
+	uint32_t view_actions = 0;
 	uint16_t game_port = 0;
 	int have_password = 0;
 	int password_bad = 0;
@@ -1407,6 +1506,16 @@ int main(int argc, char **argv)
 		(unsigned long long)session.account_id);
 	fflush(stdout);
 	fflush(stderr);
+	if (read_view_counts(session.fd, &view_cells, &view_objects,
+			     &view_actions) != 0) {
+		fprintf(stderr, "game: view failed\n");
+		client_session_close(&session);
+		return 1;
+	}
+	printf("view cells %u objects %u actions %u\n",
+	       (unsigned)view_cells, (unsigned)view_objects,
+	       (unsigned)view_actions);
+	fflush(stdout);
 	client_session_close(&session);
 	return 0;
 }
