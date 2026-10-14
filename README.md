@@ -5,5 +5,5 @@ For clients, text and gui
 Lanes:
 
 - `main` is the integration branch.
-- `code` is where implementation and these notes are written.
-- `docs` is a snapshot of a code milestone for the web UI. It is overwritten from `code`.
+- `code` is the working branch and the source of truth.
+- `docs` is what the web UI reads. Overwrite it from `main`. A new file that exists only on `docs` can be added to `main` and then to `code`. Do not merge `docs` back.
