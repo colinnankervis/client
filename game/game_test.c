@@ -1,6 +1,7 @@
 /* Program test for the lab login. No master, no communication daemon,
- * and no Apache. A local peer speaks one HELLO, or accepts and closes.
- * The website peer is another local socket.
+ * and no Apache. A local peer speaks one HELLO and one view. A play
+ * peer answers r and l with another view. The website peer is another
+ * local socket.
  */
 
 #include "login/login.h"
@@ -362,6 +363,88 @@ static void write_zero_view(int fd)
 	memset(&acts, 0, sizeof acts);
 	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
 	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
+}
+
+static const char zero_map[] =
+	"\n"
+	"+\n"
+	"|\n"
+	"+\n"
+	"|\n"
+	"|\n"
+	"|\n"
+	"+\n";
+
+static const char left_map[] =
+	"0,0 1,0\n"
+	"+---+---+\n"
+	"| 1 | 2 |\n"
+	"+---+---+\n"
+	"|   |   |\n"
+	"| 1 |   |\n"
+	"|   |   |\n"
+	"+---+---+\n";
+
+static const char right_map[] =
+	"0,0 1,0\n"
+	"+---+---+\n"
+	"| 1 | 2 |\n"
+	"+---+---+\n"
+	"|   |   |\n"
+	"|   | 1 |\n"
+	"|   |   |\n"
+	"+---+---+\n";
+
+static void check_account_out(const struct captured *cap, int quit, const char *what)
+{
+	char expect[256];
+	int n;
+
+	n = snprintf(expect, sizeof expect, "account 8 game 16\n%s%s", zero_map,
+		     quit ? "end program\n" : "");
+	check(n > 0 && (size_t)n < sizeof expect && strcmp(cap->out, expect) == 0,
+	      what);
+}
+
+/* Two cells, (0,0) then (1,0), object 1 at object_x, then the action ids. */
+static void write_board(int fd, int32_t object_x, const uint16_t *ids, uint32_t nids)
+{
+	struct proto_view_snapshot snap;
+	struct proto_view_actions acts;
+	struct proto_map_cell cells[2];
+	struct proto_map_object object;
+	uint16_t pad = 0;
+	size_t id_bytes;
+	size_t pad_n;
+
+	memset(&snap, 0, sizeof snap);
+	memset(&acts, 0, sizeof acts);
+	memset(cells, 0, sizeof cells);
+	memset(&object, 0, sizeof object);
+	snap.generation = 1;
+	snap.cell_count = 2;
+	snap.object_count = 1;
+	cells[0].x = 0;
+	cells[0].y = 0;
+	cells[0].material_id = 1;
+	cells[1].x = 1;
+	cells[1].y = 0;
+	cells[1].material_id = 2;
+	object.object_id = 1;
+	object.x = object_x;
+	object.y = 0;
+	acts.count = nids;
+	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
+	check(write_all(fd, cells, sizeof cells) == 0, "write cells");
+	check(write_all(fd, &object, sizeof object) == 0, "write object");
+	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
+	if (nids == 0)
+		return;
+	id_bytes = (size_t)nids * sizeof ids[0];
+	check(write_all(fd, ids, id_bytes) == 0, "write action ids");
+	pad_n = (4u - (id_bytes % 4u)) % 4u;
+	if (pad_n != 0)
+		check(write_all(fd, &pad, pad_n) == 0, "write action pad");
 }
 
 static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
@@ -1318,16 +1401,15 @@ static void test_web_prompt_login(void)
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
 	write_zero_view(game_fd);
+	if (write_fd_all(master, "q\n") != 0)
+		check(0, "prompt quit");
 	close(game_fd);
 	game_fd = -1;
 	if (finish_child(&child, &cap, 2000) != 0)
 		check(0, "prompt child");
 	finished = 1;
 	check(cap.status == 0, "prompt hello exits 0");
-	check(strcmp(cap.out,
-		     "account 8 game 16\n"
-		     "view cells 0 objects 0 actions 0\n") == 0,
-	      "prompt account line");
+	check_account_out(&cap, 1, "prompt account line");
 	check(strstr(cap.err, "username: ") == NULL, "no username prompt");
 	check(strstr(cap.err, "password: *\b \b***\n") != NULL, "password asterisks");
 	check(strstr(cap.err, "account 8\n") != NULL, "prompt stderr account");
@@ -1357,9 +1439,8 @@ done:
 
 /* 0 is a zero snapshot and a zero action list. 1 closes before HELLO.
  * 2 is a short read. 3 is a wrong magic. 4 is a wrong type.
- * 5 and 6 are counts above the maximum. 7 is one cell, one object,
- * and action id 7, then one command. 8 advertises id 7 and is invoked
- * with --command 9, then refuses that command.
+ * 5 and 6 are counts above the maximum. 7 is the two-cell map and
+ * closes without a command. 8 is a coordinate past one digit.
  */
 static void test_web_session(int kind)
 {
@@ -1412,11 +1493,6 @@ static void test_web_session(int kind)
 	av[7] = "--game";
 	av[8] = "alpha";
 	av[9] = NULL;
-	if (kind == 8) {
-		av[9] = "--command";
-		av[10] = "9";
-		av[11] = NULL;
-	}
 	setenv("GAME_HOME", home, 1);
 	memset(&cap, 0, sizeof cap);
 	if (start_child(av, &child) != 0) {
@@ -1513,52 +1589,33 @@ static void test_web_session(int kind)
 			       &snap, sizeof snap);
 		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
 			       &acts, sizeof acts);
-	} else if (kind == 7 || kind == 8) {
+	} else if (kind == 7) {
+		uint16_t ids[2];
+
+		ids[0] = 1;
+		ids[1] = 2;
+		write_board(game_fd, 0, ids, 2);
+	} else if (kind == 8) {
 		struct proto_view_snapshot snap;
 		struct proto_view_actions acts;
-		uint8_t cell[sizeof(struct proto_map_cell)];
-		uint8_t object[sizeof(struct proto_map_object)];
-		uint16_t ids[2];
+		struct proto_map_cell cell;
 
 		memset(&snap, 0, sizeof snap);
 		memset(&acts, 0, sizeof acts);
-		memset(cell, 0, sizeof cell);
-		memset(object, 0, sizeof object);
+		memset(&cell, 0, sizeof cell);
 		snap.cell_count = 1;
-		snap.object_count = 1;
-		acts.count = 1;
-		ids[0] = 7;
-		ids[1] = 0;
+		cell.x = 10;
+		cell.y = 0;
+		cell.material_id = 1;
 		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
 			       &snap, sizeof snap);
-		check(write_all(game_fd, cell, sizeof cell) == 0, "write cell");
-		check(write_all(game_fd, object, sizeof object) == 0, "write object");
+		check(write_all(game_fd, &cell, sizeof cell) == 0, "write wide cell");
 		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
 			       &acts, sizeof acts);
-		check(write_all(game_fd, ids, sizeof ids) == 0, "write action id");
 	} else {
 		write_zero_view(game_fd);
 	}
-	if (kind == 7 || kind == 8) {
-		uint8_t cmd[sizeof(struct proto_frame) + sizeof(struct proto_view_command)];
-		uint8_t sink;
-		ssize_t got;
-		size_t cmd_n = 0;
-
-		if (read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
-			check(0, "read command");
-			goto done;
-		}
-		check_command(cmd, cmd_n, account, kind == 8 ? 9 : 7);
-		if (kind == 8)
-			write_reject(game_fd, 9);
-		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
-			check(0, "command client did not close");
-		else {
-			got = recv(game_fd, &sink, 1, 0);
-			check(got == 0, "no second command");
-		}
-	} else if (kind == 0) {
+	if (kind == 0 || kind == 7) {
 		uint8_t sink;
 		ssize_t got;
 
@@ -1574,27 +1631,17 @@ static void test_web_session(int kind)
 	finished = 1;
 	if (kind == 0) {
 		check(cap.status == 0, "web hello exits 0");
-		check(strcmp(cap.out,
-			     "account 8 game 16\n"
-			     "view cells 0 objects 0 actions 0\n") == 0,
-		      "web account line");
+		check_account_out(&cap, 0, "web account line");
 		check(strcmp(cap.err, "account 8\n") == 0, "web stderr account");
 	} else if (kind == 7) {
-		check(cap.status == 0, "command exits 0");
-		check(strcmp(cap.out,
-			     "account 8 game 16\n"
-			     "view cells 1 objects 1 actions 1\n"
-			     "command 7 queued\n") == 0,
-		      "command queued line");
-		check(strcmp(cap.err, "account 8\n") == 0, "command stderr account");
-	} else if (kind == 8) {
-		check(cap.status == 1, "command refused exits 1");
-		check(strcmp(cap.out,
-			     "account 8 game 16\n"
-			     "view cells 1 objects 1 actions 1\n") == 0,
-		      "refused view line");
-		check(strcmp(cap.err, "account 8\ngame: command refused\n") == 0,
-		      "command refused");
+		char expect[256];
+		int n;
+
+		n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", left_map);
+		check(cap.status == 0, "map exits 0");
+		check(n > 0 && (size_t)n < sizeof expect && strcmp(cap.out, expect) == 0,
+		      "two-cell map");
+		check(strcmp(cap.err, "account 8\n") == 0, "map stderr account");
 	} else {
 		check(cap.status == 1, "view failure exits 1");
 		check(strcmp(cap.out, "account 8 game 16\n") == 0, "view failure account");
@@ -1892,10 +1939,7 @@ static void test_web_game(int kind)
 		check(0, "list child");
 	finished = 1;
 	check(cap.status == 0, "list hello exits 0");
-	check(strcmp(cap.out,
-		     "account 8 game 16\n"
-		     "view cells 0 objects 0 actions 0\n") == 0,
-	      "list account line");
+	check_account_out(&cap, 0, "list account line");
 	check(strcmp(cap.err, "account 8\n") == 0, "list stderr account");
 	check_hidden(&cap, "a&b");
 	check_hidden(&cap, hex);
@@ -2081,16 +2125,15 @@ static void test_web_pick(int kind)
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
 	write_zero_view(game_fd);
+	if (write_fd_all(master, "q\n") != 0)
+		check(0, "pick quit");
 	close(game_fd);
 	game_fd = -1;
 	if (finish_child(&child, &cap, 2000) != 0)
 		check(0, "pick child");
 	finished = 1;
 	check(cap.status == 0, "pick hello exits 0");
-	check(strcmp(cap.out,
-		     "account 8 game 16\n"
-		     "view cells 0 objects 0 actions 0\n") == 0,
-	      "pick account line");
+	check_account_out(&cap, 1, "pick account line");
 	check(strstr(cap.err, "origin: ") != NULL, "origin prompt");
 	check(strstr(cap.err, "username: ") != NULL, "username prompt");
 	check(strstr(cap.err, "password: *\b \b***\n") != NULL, "pick asterisks");
@@ -2110,6 +2153,322 @@ done:
 		close(game_fd);
 	if (join_fd >= 0)
 		close(join_fd);
+	if (list_fd >= 0)
+		close(list_fd);
+	if (http_l >= 0)
+		close(http_l);
+	if (game_l >= 0)
+		close(game_l);
+	if (slave >= 0)
+		close(slave);
+	if (master >= 0)
+		close(master);
+	unsetenv("GAME_HOME");
+	remove_tree(home, account);
+}
+
+static int count_of(const char *hay, const char *needle)
+{
+	int n = 0;
+	size_t len = strlen(needle);
+	const char *p = hay;
+
+	if (len == 0)
+		return 0;
+	while ((p = strstr(p, needle)) != NULL) {
+		n++;
+		p += len;
+	}
+	return n;
+}
+
+static void drain_fd(int fd)
+{
+	char buf[256];
+	struct pollfd pfd;
+
+	if (fd < 0)
+		return;
+	pfd.fd = fd;
+	pfd.events = POLLIN;
+	while (poll(&pfd, 1, 0) > 0) {
+		if (read(fd, buf, sizeof buf) <= 0)
+			break;
+	}
+}
+
+static int wait_marks(int err_fd, int master, struct captured *cap, int want)
+{
+	int i;
+
+	for (i = 0; i < 40; i++) {
+		drain_fd(master);
+		if (count_of(cap->err, "> ") >= want)
+			return 0;
+		if (pull_err(err_fd, cap) != 0)
+			return -1;
+	}
+	return -1;
+}
+
+static int socket_quiet(int fd)
+{
+	uint8_t sink;
+	ssize_t got;
+
+	got = recv(fd, &sink, 1, MSG_DONTWAIT);
+	if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+		return 1;
+	return 0;
+}
+
+static void check_transcript(const struct captured *cap, const char *body,
+			     const char *what)
+{
+	char expect[1024];
+	int n;
+
+	n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", body);
+	if (n < 0 || (size_t)n >= sizeof expect || strcmp(cap->out, expect) != 0) {
+		fprintf(stderr, "got (%zu):\n%s\nwant:\n%s\n", cap->out_n, cap->out,
+			expect);
+		check(0, what);
+		return;
+	}
+	check(1, what);
+}
+
+/* 0 plays l, B, an empty line, R, l, and Q. 1 is a rejection, then q.
+ * 2 sends R and gets no frame within 200 ms.
+ */
+static void test_play(int kind)
+{
+	char home[] = "/tmp/game-lab.XXXXXX";
+	char origin[64];
+	char body[256];
+	char hex[65];
+	char req[2048];
+	char transcript[1024];
+	uint8_t key[PROTO_TOKEN_BYTES];
+	uint8_t msg[128];
+	uint8_t cmd[sizeof(struct proto_frame) + sizeof(struct proto_view_command)];
+	struct child child;
+	struct captured cap;
+	uint16_t http_port = 0;
+	uint16_t game_port = 0;
+	uint16_t right_only[1];
+	uint16_t both[2];
+	int http_l = -1;
+	int game_l = -1;
+	int list_fd = -1;
+	int http_fd = -1;
+	int game_fd = -1;
+	int master = -1;
+	int slave = -1;
+	int started = 0;
+	int finished = 0;
+	int marks = 1;
+	size_t req_n = 0;
+	size_t n = 0;
+	size_t cmd_n = 0;
+	const uint64_t account = 8;
+	const uint64_t game = 16;
+	char *av[10];
+
+	right_only[0] = 1;
+	both[0] = 1;
+	both[1] = 2;
+	with_home(home);
+	if (home[0] == '\0')
+		return;
+	fill_key(key, 0x5a);
+	put_hex(key, hex, 0);
+	hex[64] = '\0';
+	http_l = listen_local(&http_port);
+	game_l = listen_local(&game_port);
+	check(http_l >= 0 && game_l >= 0 && http_port != 80 && game_port != 80,
+	      "play listen");
+	if (http_l < 0 || game_l < 0 || open_pty(&master, &slave) != 0) {
+		check(0, "play pty");
+		goto done;
+	}
+	snprintf(body, sizeof body, "key %s\nhost 127.0.0.1\nport %u\n", hex,
+		 (unsigned)game_port);
+	snprintf(origin, sizeof origin, "http://127.0.0.1:%u", (unsigned)http_port);
+	av[0] = game_bin;
+	av[1] = "--web";
+	av[2] = origin;
+	av[3] = "--username";
+	av[4] = "alice";
+	av[5] = "--password";
+	av[6] = "a&b";
+	av[7] = "--game";
+	av[8] = "alpha";
+	av[9] = NULL;
+	setenv("GAME_HOME", home, 1);
+	memset(&cap, 0, sizeof cap);
+	if (start_child_in(av, &child, slave) != 0) {
+		check(0, "play start");
+		goto done;
+	}
+	started = 1;
+	close(slave);
+	slave = -1;
+	if (serve_list(http_l, http_port, "id 16 name alpha\n", &list_fd) != 0) {
+		check(0, "play game list");
+		goto done;
+	}
+	if (wait_fd(http_l, POLLIN, 2000) <= 0) {
+		check(0, "play accept timed out");
+		goto done;
+	}
+	http_fd = accept(http_l, NULL, NULL);
+	if (http_fd < 0 ||
+	    read_http_request(http_fd, req, sizeof req, &req_n) != 0) {
+		check(0, "play read request");
+		goto done;
+	}
+	check_http_closed(list_fd);
+	check_join_request(req, http_port);
+	if (write_http(http_fd, 200, "OK", body) != 0) {
+		check(0, "play write join");
+		goto done;
+	}
+	if (wait_fd(game_l, POLLIN, 2000) <= 0) {
+		check(0, "play game port timed out");
+		goto done;
+	}
+	game_fd = accept(game_l, NULL, NULL);
+	check(game_fd >= 0, "play game accept");
+	if (game_fd < 0)
+		goto done;
+	check_http_closed(http_fd);
+	if (read_some(game_fd, msg,
+		      sizeof(struct proto_frame) + sizeof(struct proto_login_key),
+		      &n) != 0) {
+		check(0, "play read login");
+		goto done;
+	}
+	check_login_frame(msg, n, key);
+	write_hello(game_fd, account, game, 0);
+	if (kind == 0)
+		write_board(game_fd, 0, right_only, 1);
+	else
+		write_board(game_fd, 0, both, 2);
+	if (wait_marks(child.err_fd, master, &cap, marks) != 0) {
+		check(0, "play first prompt");
+		goto done;
+	}
+	if (kind == 0) {
+		if (write_fd_all(master, "l\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd) ||
+		    write_fd_all(master, "B\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd) ||
+		    write_fd_all(master, "\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd)) {
+			check(0, "play local refuse");
+			goto done;
+		}
+	}
+	if (write_fd_all(master, "R\n") != 0 ||
+	    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+		check(0, "play read right");
+		goto done;
+	}
+	check_command(cmd, cmd_n, account, 1);
+	if (kind == 2) {
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play timeout child");
+		finished = 1;
+		check(cap.status == 1, "play timeout exits 1");
+		check_transcript(&cap, left_map, "play timeout transcript");
+		check(strstr(cap.out, "command 1 queued\n") == NULL,
+		      "play timeout did not queue");
+		check(strstr(cap.err, "game: view failed\n") != NULL,
+		      "play timeout reason");
+		goto done;
+	}
+	if (kind == 1) {
+		uint8_t sink;
+		ssize_t got;
+
+		write_reject(game_fd, 1);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd) ||
+		    write_fd_all(master, "q\n") != 0) {
+			check(0, "play reject continue");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play reject client did not close");
+		else {
+			got = recv(game_fd, &sink, 1, 0);
+			check(got == 0, "play reject closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play reject child");
+		finished = 1;
+		snprintf(transcript, sizeof transcript,
+			 "%scommand refused\n\n%send program\n", left_map, left_map);
+		check(cap.status == 0, "play reject exits 0");
+		check_transcript(&cap, transcript, "play reject transcript");
+		check(strstr(cap.err, "game: command refused\n") == NULL,
+		      "play reject stays on stdout");
+		goto done;
+	}
+	write_board(game_fd, 1, both, 2);
+	if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+	    write_fd_all(master, "l\n") != 0 ||
+	    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+		check(0, "play read left");
+		goto done;
+	}
+	check_command(cmd, cmd_n, account, 2);
+	write_board(game_fd, 0, both, 2);
+	if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+	    write_fd_all(master, "Q\n") != 0) {
+		check(0, "play quit");
+		goto done;
+	}
+	{
+		uint8_t sink;
+		ssize_t got;
+
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play client did not close");
+		else {
+			got = recv(game_fd, &sink, 1, 0);
+			check(got == 0, "play closed");
+		}
+	}
+	if (finish_child(&child, &cap, 2000) != 0)
+		check(0, "play child");
+	finished = 1;
+	snprintf(transcript, sizeof transcript,
+		 "%s"
+		 "command refused\n\n%s"
+		 "command refused\n\n%s"
+		 "command refused\n\n%s"
+		 "command 1 queued\n\n%s"
+		 "command 2 queued\n\n%s"
+		 "end program\n",
+		 left_map, left_map, left_map, left_map, right_map, left_map);
+	check(cap.status == 0, "play exits 0");
+	check_transcript(&cap, transcript, "play transcript");
+	check(strstr(cap.err, "account 8\n") != NULL, "play stderr account");
+	check_hidden(&cap, "a&b");
+	check_hidden(&cap, hex);
+	check_session_file(home, account, key);
+done:
+	if (started && !finished)
+		finish_child(&child, &cap, 200);
+	if (game_fd >= 0)
+		close(game_fd);
+	if (http_fd >= 0)
+		close(http_fd);
 	if (list_fd >= 0)
 		close(list_fd);
 	if (http_l >= 0)
@@ -2147,6 +2506,9 @@ int main(int argc, char **argv)
 	test_web_session(6);
 	test_web_session(7);
 	test_web_session(8);
+	test_play(0);
+	test_play(1);
+	test_play(2);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

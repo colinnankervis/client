@@ -7,9 +7,10 @@
  * three text lines, not a proto_frame. The game port is still the
  * session library: LGN1, then the daemon's view HELLO. A game name
  * is not placed on that frame. After the account line this process
- * reads one snapshot and one action list and prints the counts.
- * One advertised action, or --command, sends one command. Silence
- * from the daemon means that command was queued.
+ * reads one snapshot and one action list and prints the text map.
+ * On a terminal it then reads l, r, or q. l and r send one command
+ * when that id is in the action list. The next snapshot means the
+ * command was queued. q prints "end program" and exits.
  */
 
 #include "session/session.h"
@@ -1233,20 +1234,6 @@ static int view_read(int fd, void *buf, size_t n)
 	return 0;
 }
 
-static int view_skip(int fd, size_t n)
-{
-	uint8_t buf[256];
-
-	while (n > 0) {
-		size_t chunk = n < sizeof buf ? n : sizeof buf;
-
-		if (view_read(fd, buf, chunk) != 0)
-			return -1;
-		n -= chunk;
-	}
-	return 0;
-}
-
 /* One VEW1 message whose payload is exactly payload_n bytes.
  * 0 left the payload in dst. -1 already consumed a bad header or
  * a short read.
@@ -1266,55 +1253,100 @@ static int view_message(int fd, uint16_t type, void *dst, size_t payload_n)
 	return view_read(fd, dst, payload_n);
 }
 
-/* Snapshot, then the action list. Trailing cells, objects, and
- * action ids are read only when that count is non-zero. A count of
- * one keeps that id. 0 stored the three counts. -1 is a bad view.
- */
-static int read_view_counts(int fd, uint32_t *cells, uint32_t *objects,
-			    uint32_t *actions, int *have_id, uint16_t *action_id)
-{
-	struct proto_view_snapshot snap;
-	struct proto_view_actions acts;
-	uint16_t id = 0;
-	uint16_t id_pad = 0;
-	size_t ids;
-	size_t pad;
+/* Right and left are the only commands this text client sends. */
+enum {
+	GAME_ACTION_RIGHT = 1,
+	GAME_ACTION_LEFT = 2
+};
 
-	memset(&snap, 0, sizeof snap);
+struct view_image {
+	struct proto_map_cell cells[PROTO_VIEW_MAX_CELLS];
+	struct proto_map_object objects[PROTO_VIEW_MAX_OBJECTS];
+	uint16_t actions[PROTO_VIEW_MAX_ACTIONS];
+	uint32_t cell_count;
+	uint32_t object_count;
+	uint32_t action_count;
+};
+
+/* A drawn cell is one digit wide. A wider id or coordinate is refused. */
+static int view_fits(const struct view_image *view)
+{
+	uint32_t i;
+	uint32_t j;
+
+	for (i = 0; i < view->cell_count; i++) {
+		if (view->cells[i].x < 0 || view->cells[i].x > 9 ||
+		    view->cells[i].y < 0 || view->cells[i].y > 9 ||
+		    view->cells[i].material_id > 9)
+			return 0;
+	}
+	for (i = 0; i < view->object_count; i++) {
+		if (view->objects[i].x < 0 || view->objects[i].x > 9 ||
+		    view->objects[i].y < 0 || view->objects[i].y > 9 ||
+		    view->objects[i].object_id > 9)
+			return 0;
+		for (j = 0; j < i; j++) {
+			if (view->objects[i].x == view->objects[j].x &&
+			    view->objects[i].y == view->objects[j].y)
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/* Cells, objects, then the action list. 0 stored a drawable view.
+ * -1 is a bad view, including an id or coordinate past one digit.
+ */
+static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
+			      struct view_image *view)
+{
+	struct proto_view_actions acts;
+	size_t id_bytes;
+	size_t pad;
+	uint16_t ignore;
+
+	memset(view, 0, sizeof *view);
+	if (snap->cell_count > PROTO_VIEW_MAX_CELLS ||
+	    snap->object_count > PROTO_VIEW_MAX_OBJECTS)
+		return -1;
+	if (snap->cell_count != 0 &&
+	    view_read(fd, view->cells,
+		      (size_t)snap->cell_count * sizeof view->cells[0]) != 0)
+		return -1;
+	if (snap->object_count != 0 &&
+	    view_read(fd, view->objects,
+		      (size_t)snap->object_count * sizeof view->objects[0]) != 0)
+		return -1;
+	view->cell_count = snap->cell_count;
+	view->object_count = snap->object_count;
 	memset(&acts, 0, sizeof acts);
-	*have_id = 0;
-	*action_id = 0;
-	if (view_message(fd, PROTO_VIEW_SNAPSHOT, &snap, sizeof snap) != 0)
-		return -1;
-	if (snap.cell_count > PROTO_VIEW_MAX_CELLS ||
-	    snap.object_count > PROTO_VIEW_MAX_OBJECTS)
-		return -1;
-	if (snap.cell_count != 0 &&
-	    view_skip(fd, (size_t)snap.cell_count * sizeof(struct proto_map_cell)) != 0)
-		return -1;
-	if (snap.object_count != 0 &&
-	    view_skip(fd, (size_t)snap.object_count * sizeof(struct proto_map_object)) != 0)
-		return -1;
 	if (view_message(fd, PROTO_VIEW_ACTIONS, &acts, sizeof acts) != 0)
 		return -1;
 	if (acts.count > PROTO_VIEW_MAX_ACTIONS)
 		return -1;
-	if (acts.count == 1) {
-		if (view_read(fd, &id, sizeof id) != 0 ||
-		    view_read(fd, &id_pad, sizeof id_pad) != 0)
-			return -1;
-		*have_id = 1;
-		*action_id = id;
-	} else if (acts.count != 0) {
-		ids = (size_t)acts.count * sizeof(uint16_t);
-		pad = (4u - (ids % 4u)) % 4u;
-		if (view_skip(fd, ids + pad) != 0)
+	id_bytes = (size_t)acts.count * sizeof(uint16_t);
+	pad = (4u - (id_bytes % 4u)) % 4u;
+	if (acts.count != 0 && view_read(fd, view->actions, id_bytes) != 0)
+		return -1;
+	if (pad != 0) {
+		ignore = 0;
+		if (view_read(fd, &ignore, pad) != 0)
 			return -1;
 	}
-	*cells = snap.cell_count;
-	*objects = snap.object_count;
-	*actions = acts.count;
+	view->action_count = acts.count;
+	if (!view_fits(view))
+		return -1;
 	return 0;
+}
+
+static int read_view(int fd, struct view_image *view)
+{
+	struct proto_view_snapshot snap;
+
+	memset(&snap, 0, sizeof snap);
+	if (view_message(fd, PROTO_VIEW_SNAPSHOT, &snap, sizeof snap) != 0)
+		return -1;
+	return read_snapshot_body(fd, &snap, view);
 }
 
 static int send_command(int fd, uint64_t actor, uint16_t action_id)
@@ -1344,17 +1376,17 @@ static int send_command(int fd, uint64_t actor, uint16_t action_id)
 	return send_all(fd, msg, sizeof msg);
 }
 
-/* 0 means no frame arrived. 1 is one well-formed rejection.
- * -1 is a short read or a bad frame.
+/* 1 stored the next snapshot. 0 is one well-formed rejection.
+ * -1 is silence for 200 ms, a short read, or a bad frame.
  */
-static int command_reply(int fd)
+static int await_reply(int fd, struct view_image *view)
 {
 	struct pollfd pfd;
 	struct timespec start;
 	struct timespec now;
+	struct proto_frame frame;
+	struct proto_view_snapshot snap;
 	struct proto_view_rejection rej;
-	char peek;
-	ssize_t n;
 	int elapsed;
 	int left;
 	int rc;
@@ -1367,7 +1399,7 @@ static int command_reply(int fd)
 		elapsed = (int)((now.tv_sec - start.tv_sec) * 1000 +
 				(now.tv_nsec - start.tv_nsec) / 1000000);
 		if (elapsed >= 200)
-			return 0;
+			return -1;
 		left = 200 - elapsed;
 		pfd.fd = fd;
 		pfd.events = POLLIN;
@@ -1378,23 +1410,191 @@ static int command_reply(int fd)
 			return -1;
 		}
 		if (rc == 0)
-			return 0;
+			return -1;
 		break;
 	}
-	for (;;) {
-		n = recv(fd, &peek, 1, MSG_PEEK);
-		if (n < 0 && errno == EINTR)
-			continue;
-		break;
-	}
-	if (n == 0)
-		return 0;
-	if (n < 0)
+	memset(&frame, 0, sizeof frame);
+	if (view_read(fd, &frame, sizeof frame) != 0)
 		return -1;
-	memset(&rej, 0, sizeof rej);
-	if (view_message(fd, PROTO_VIEW_REJECT, &rej, sizeof rej) != 0)
+	if (frame.magic != PROTO_VIEW_MAGIC ||
+	    frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+	    frame.reserved != 0)
+		return -1;
+	if (frame.type == PROTO_VIEW_REJECT && frame.nbytes == sizeof rej) {
+		memset(&rej, 0, sizeof rej);
+		if (view_read(fd, &rej, sizeof rej) != 0)
+			return -1;
+		return 0;
+	}
+	if (frame.type != PROTO_VIEW_SNAPSHOT || frame.nbytes != sizeof snap)
+		return -1;
+	memset(&snap, 0, sizeof snap);
+	if (view_read(fd, &snap, sizeof snap) != 0)
+		return -1;
+	if (read_snapshot_body(fd, &snap, view) != 0)
 		return -1;
 	return 1;
+}
+
+static int object_digit(const struct view_image *view, int32_t x, int32_t y)
+{
+	uint32_t i;
+
+	for (i = 0; i < view->object_count; i++) {
+		if (view->objects[i].x == x && view->objects[i].y == y)
+			return (int)view->objects[i].object_id;
+	}
+	return -1;
+}
+
+static void print_rule(uint32_t ncells)
+{
+	uint32_t i;
+
+	fputc('+', stdout);
+	for (i = 0; i < ncells; i++)
+		fputs("---+", stdout);
+	fputc('\n', stdout);
+}
+
+static void print_map(const struct view_image *view)
+{
+	uint32_t i;
+	int row;
+
+	for (i = 0; i < view->cell_count; i++) {
+		if (i != 0)
+			fputc(' ', stdout);
+		printf("%d,%d", view->cells[i].x, view->cells[i].y);
+	}
+	fputc('\n', stdout);
+	print_rule(view->cell_count);
+	fputc('|', stdout);
+	for (i = 0; i < view->cell_count; i++)
+		printf(" %u |", view->cells[i].material_id);
+	fputc('\n', stdout);
+	print_rule(view->cell_count);
+	for (row = 0; row < 3; row++) {
+		fputc('|', stdout);
+		for (i = 0; i < view->cell_count; i++) {
+			int digit = -1;
+
+			if (row == 1)
+				digit = object_digit(view, view->cells[i].x,
+						     view->cells[i].y);
+			if (digit < 0)
+				fputs("   |", stdout);
+			else
+				printf(" %d |", digit);
+		}
+		fputc('\n', stdout);
+	}
+	print_rule(view->cell_count);
+}
+
+static int afforded(const struct view_image *view, uint16_t id)
+{
+	uint32_t i;
+
+	for (i = 0; i < view->action_count; i++) {
+		if (view->actions[i] == id)
+			return 1;
+	}
+	return 0;
+}
+
+/* 0 stored a line with CR and LF removed. 1 is EOF with no line.
+ * -1 is a read error. A line that does not fit is not a command.
+ */
+static int read_command_line(char *buf, size_t cap)
+{
+	size_t n = 0;
+	int too_long = 0;
+
+	for (;;) {
+		int c = fgetc(stdin);
+
+		if (c == EOF) {
+			if (ferror(stdin) && errno == EINTR) {
+				clearerr(stdin);
+				continue;
+			}
+			if (n == 0 && !too_long)
+				return 1;
+			break;
+		}
+		if (c == '\n')
+			break;
+		if (c == '\r')
+			continue;
+		if (n + 1 >= cap) {
+			too_long = 1;
+			continue;
+		}
+		buf[n++] = (char)c;
+	}
+	if (too_long) {
+		buf[0] = ' ';
+		buf[1] = '\0';
+		return 0;
+	}
+	buf[n] = '\0';
+	return 0;
+}
+
+static void show_refused(const struct view_image *view)
+{
+	printf("command refused\n\n");
+	print_map(view);
+	fflush(stdout);
+}
+
+/* 0 the player quit or stdin is not a terminal. -1 the view failed. */
+static int play(int fd, uint64_t actor, struct view_image *view)
+{
+	print_map(view);
+	fflush(stdout);
+	if (!isatty(STDIN_FILENO))
+		return 0;
+	for (;;) {
+		char line[32];
+		uint16_t id = 0;
+		int got;
+		int reply;
+
+		fputs("> ", stderr);
+		fflush(stderr);
+		got = read_command_line(line, sizeof line);
+		if (got < 0)
+			return -1;
+		if (got > 0)
+			return 0;
+		if (strcmp(line, "q") == 0 || strcmp(line, "Q") == 0) {
+			printf("end program\n");
+			fflush(stdout);
+			return 0;
+		}
+		if (strcmp(line, "r") == 0 || strcmp(line, "R") == 0)
+			id = GAME_ACTION_RIGHT;
+		else if (strcmp(line, "l") == 0 || strcmp(line, "L") == 0)
+			id = GAME_ACTION_LEFT;
+		if (id == 0 || !afforded(view, id)) {
+			show_refused(view);
+			continue;
+		}
+		if (send_command(fd, actor, id) != 0)
+			return -1;
+		reply = await_reply(fd, view);
+		if (reply < 0)
+			return -1;
+		if (reply == 0) {
+			show_refused(view);
+			continue;
+		}
+		printf("command %u queued\n\n", (unsigned)id);
+		print_map(view);
+		fflush(stdout);
+	}
 }
 
 static int password_text_ok(const char *text)
@@ -1414,27 +1614,6 @@ static int password_text_ok(const char *text)
 	return 1;
 }
 
-/* 1 stored a decimal action id in uint16 range. */
-static int parse_command_id(const char *text, uint16_t *id)
-{
-	unsigned long n;
-	char *end = NULL;
-	size_t i;
-
-	if (text == NULL || text[0] == '\0')
-		return 0;
-	for (i = 0; text[i] != '\0'; i++) {
-		if (text[i] < '0' || text[i] > '9')
-			return 0;
-	}
-	errno = 0;
-	n = strtoul(text, &end, 10);
-	if (errno != 0 || end == text || *end != '\0' || n > 65535ul)
-		return 0;
-	*id = (uint16_t)n;
-	return 1;
-}
-
 int main(int argc, char **argv)
 {
 	const char *origin_text = NULL;
@@ -1448,20 +1627,11 @@ int main(int argc, char **argv)
 	char game_host[256];
 	uint8_t key[PROTO_TOKEN_BYTES];
 	struct client_session session;
+	struct view_image view;
 	uint64_t catalog_id = 0;
-	uint32_t view_cells = 0;
-	uint32_t view_objects = 0;
-	uint32_t view_actions = 0;
 	uint16_t game_port = 0;
-	uint16_t command_id = 0;
-	uint16_t advertised_id = 0;
-	uint16_t chosen_id = 0;
 	int have_password = 0;
 	int password_bad = 0;
-	int have_command = 0;
-	int command_bad = 0;
-	int have_advertised = 0;
-	int reply;
 	int status;
 	int secret;
 	int i;
@@ -1506,8 +1676,7 @@ int main(int argc, char **argv)
 		if (strcmp(argv[i], "--web") == 0 ||
 		    strcmp(argv[i], "--username") == 0 ||
 		    strcmp(argv[i], "--password") == 0 ||
-		    strcmp(argv[i], "--game") == 0 ||
-		    strcmp(argv[i], "--command") == 0) {
+		    strcmp(argv[i], "--game") == 0) {
 			char *arg;
 			size_t arg_n;
 
@@ -1528,17 +1697,6 @@ int main(int argc, char **argv)
 			}
 			if (strcmp(argv[i - 1], "--game") == 0) {
 				game_name = arg;
-				continue;
-			}
-			if (strcmp(argv[i - 1], "--command") == 0) {
-				have_command = 0;
-				command_id = 0;
-				if (parse_command_id(arg, &command_id)) {
-					have_command = 1;
-					command_bad = 0;
-				} else {
-					command_bad = 1;
-				}
 				continue;
 			}
 			arg_n = strlen(arg);
@@ -1563,7 +1721,7 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	tty = isatty(STDIN_FILENO);
-	if (password_bad || command_bad ||
+	if (password_bad ||
 	    (origin_text != NULL && parse_origin(origin_text, &origin) != 0) ||
 	    (username != NULL && !valid_username(username)) ||
 	    (game_name != NULL &&
@@ -1641,41 +1799,11 @@ int main(int argc, char **argv)
 		(unsigned long long)session.account_id);
 	fflush(stdout);
 	fflush(stderr);
-	if (read_view_counts(session.fd, &view_cells, &view_objects, &view_actions,
-			     &have_advertised, &advertised_id) != 0) {
+	if (read_view(session.fd, &view) != 0 ||
+	    play(session.fd, session.account_id, &view) != 0) {
 		fprintf(stderr, "game: view failed\n");
 		client_session_close(&session);
 		return 1;
-	}
-	printf("view cells %u objects %u actions %u\n",
-	       (unsigned)view_cells, (unsigned)view_objects,
-	       (unsigned)view_actions);
-	fflush(stdout);
-	if (have_command || view_actions == 1) {
-		chosen_id = have_command ? command_id : advertised_id;
-		if (!have_command && !have_advertised) {
-			fprintf(stderr, "game: view failed\n");
-			client_session_close(&session);
-			return 1;
-		}
-		if (send_command(session.fd, session.account_id, chosen_id) != 0) {
-			fprintf(stderr, "game: view failed\n");
-			client_session_close(&session);
-			return 1;
-		}
-		reply = command_reply(session.fd);
-		if (reply < 0) {
-			fprintf(stderr, "game: view failed\n");
-			client_session_close(&session);
-			return 1;
-		}
-		if (reply > 0) {
-			fprintf(stderr, "game: command refused\n");
-			client_session_close(&session);
-			return 1;
-		}
-		printf("command %u queued\n", (unsigned)chosen_id);
-		fflush(stdout);
 	}
 	client_session_close(&session);
 	return 0;
