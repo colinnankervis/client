@@ -12,8 +12,9 @@ The client posts the username and password to the website over HTTP.
 Plain HTTP is acceptable only on the lab. The path does not change
 when that becomes HTTPS.
 
-The response is the raw game key, plus the host and port of the
-communication daemon. The key was drawn with `random_bytes`. The
+The client POSTs /games.php with the username and password, picks one
+catalog id, then POSTs /join.php. The join body is the raw game key,
+the host, and the port. The key was drawn with `random_bytes`. The
 database holds only a fast hash. The client keeps the raw key in
 memory.
 

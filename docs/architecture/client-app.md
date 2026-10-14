@@ -397,50 +397,9 @@ It does not install an init script. A window-manager script is a
 user session, not a service.
 
 
-14. The Door, when there is more than one game
-----------------------------------------------
+14. More than one game
+----------------------
 
-The lobby is a different program, in the LAMP repository. This note
-calls it the Door, after the BBS: the caller logs in once, and a door
-is a game reached after that, told who the caller is, not given the
-password again.
-
-A Door identity and a game account are not the same row. The Door
-holds the person: the credential, the lockout, the list of games they
-may enter. A game holds the player: the name in that world, the seat
-the one-session rule applies to. One person may have two accounts in
-one game, and an account in another game, and run a client for each.
-The one-session rule stays on the game account. It does not move up
-to the person. If it did, the second local copy could not log in.
-
-The game never sees the password. The client authenticates to the
-Door and receives a short-lived ticket. The game accepts that ticket
-and maps it to game accounts owned by that person. Creating an
-account is allowed by the ticket. It is not a second password store.
-A password per game would make the Door a menu, and the lockout and
-the reset would drift between games.
-
-A person may hold more than one Door session. Two copies on one host
-each take a ticket. They do not share a ticket file. Logout of one
-must not end the other. A saved Door refresh, if one is kept, is per
-process or per account entry, mode 0600, and is not the game session.
-
-The directory grows one level when a second game exists. The flat
-accounts/ path in this note is the one-game shape.
-
-    ~/.game.d/games/<game-id>/config
-        Settings for this game. Not a secret.
-
-    ~/.game.d/games/<game-id>/accounts/<id>/
-        Session and cache for one account in that game. Same rules
-        as accounts/<id>/ above.
-
-    ~/.game.d/cache/shared/<game-id>/
-        Assets that are the same for every account of that game.
-
-<game-id> is the game's stable id, one path component, same rule as
-<id>. The host config and the error log stay where they are. The
-log line gains the game id next to the account id.
-
-This is not built. The Door owns the person. The game owns the
-session. The client keeps their files apart.
+The Door is not the login path. The client POSTs the website game
+list, picks one catalog id, and POSTs /join.php. The port selects
+the game. The session file stays accounts/<account_id>/session.
