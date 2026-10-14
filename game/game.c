@@ -1377,7 +1377,7 @@ static int send_command(int fd, uint64_t actor, uint16_t action_id)
 }
 
 /* 1 stored the next snapshot. 0 is one well-formed rejection.
- * -1 is silence for 200 ms, a short read, or a bad frame.
+ * -1 is silence for 400 ms, a short read, or a bad frame.
  */
 static int await_reply(int fd, struct view_image *view)
 {
@@ -1398,9 +1398,9 @@ static int await_reply(int fd, struct view_image *view)
 			return -1;
 		elapsed = (int)((now.tv_sec - start.tv_sec) * 1000 +
 				(now.tv_nsec - start.tv_nsec) / 1000000);
-		if (elapsed >= 200)
+		if (elapsed >= 400)
 			return -1;
-		left = 200 - elapsed;
+		left = 400 - elapsed;
 		pfd.fd = fd;
 		pfd.events = POLLIN;
 		rc = poll(&pfd, 1, left);

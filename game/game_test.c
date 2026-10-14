@@ -2239,7 +2239,7 @@ static void check_transcript(const struct captured *cap, const char *body,
 }
 
 /* 0 plays l, B, an empty line, R, l, and Q. 1 is a rejection, then q.
- * 2 sends R and gets no frame within 200 ms.
+ * 2 sends R and gets no frame within 400 ms.
  */
 static void test_play(int kind)
 {
