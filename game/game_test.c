@@ -1,7 +1,7 @@
 /* Program test for the lab login. No master, no communication daemon,
- * and no Apache. A local peer speaks one HELLO and one view. A play
- * peer answers r and l with another view. The website peer is another
- * local socket.
+ * and no Apache. A local peer speaks one HELLO and a view stream.
+ * A play peer pushes a later generation, or a rejection. The website
+ * peer is another local socket.
  */
 
 #include "login/login.h"
@@ -395,6 +395,39 @@ static const char right_map[] =
 	"|   |   |\n"
 	"+---+---+\n";
 
+/* Scenery 1 and this account's body share (0,0). */
+static const char home_map[] =
+	"0,0 1,0\n"
+	"+---+---+\n"
+	"| 1 | 2 |\n"
+	"+---+---+\n"
+	"|   |   |\n"
+	"| 1 |   |\n"
+	"| @ |   |\n"
+	"+---+---+\n";
+
+/* The body stepped to (1,0). Scenery 1 stayed. */
+static const char moved_map[] =
+	"0,0 1,0\n"
+	"+---+---+\n"
+	"| 1 | 2 |\n"
+	"+---+---+\n"
+	"|   |   |\n"
+	"| 1 |   |\n"
+	"|   | @ |\n"
+	"+---+---+\n";
+
+/* Another body shares (0,0) with the scenery. This body is at (1,0). */
+static const char crowd_map[] =
+	"0,0 1,0\n"
+	"+---+---+\n"
+	"| 1 | 2 |\n"
+	"+---+---+\n"
+	"| * |   |\n"
+	"| 1 |   |\n"
+	"|   | @ |\n"
+	"+---+---+\n";
+
 static void check_account_out(const struct captured *cap, int quit, const char *what)
 {
 	char expect[256];
@@ -406,13 +439,33 @@ static void check_account_out(const struct captured *cap, int quit, const char *
 	      what);
 }
 
-/* Two cells, (0,0) then (1,0), object 1 at object_x, then the action ids. */
-static void write_board(int fd, int32_t object_x, const uint16_t *ids, uint32_t nids)
+static void put_scenery(struct proto_map_object *obj, int32_t x)
+{
+	memset(obj, 0, sizeof *obj);
+	obj->object_id = 1;
+	obj->x = x;
+	obj->y = 0;
+}
+
+static void put_body(struct proto_map_object *obj, uint64_t account, int32_t x)
+{
+	memset(obj, 0, sizeof *obj);
+	obj->object_id = PROTO_PLAYER_OBJECT_BASE + account;
+	obj->x = x;
+	obj->y = 0;
+	obj->designation_id = 10;
+}
+
+/* Two cells, (0,0) then (1,0), then objects in the given order, then
+ * the action ids. generation is the snapshot's generation.
+ */
+static void write_cast(int fd, uint64_t generation,
+		       const struct proto_map_object *objects, uint32_t nobj,
+		       const uint16_t *ids, uint32_t nids)
 {
 	struct proto_view_snapshot snap;
 	struct proto_view_actions acts;
 	struct proto_map_cell cells[2];
-	struct proto_map_object object;
 	uint16_t pad = 0;
 	size_t id_bytes;
 	size_t pad_n;
@@ -420,23 +473,21 @@ static void write_board(int fd, int32_t object_x, const uint16_t *ids, uint32_t 
 	memset(&snap, 0, sizeof snap);
 	memset(&acts, 0, sizeof acts);
 	memset(cells, 0, sizeof cells);
-	memset(&object, 0, sizeof object);
-	snap.generation = 1;
+	snap.generation = generation;
 	snap.cell_count = 2;
-	snap.object_count = 1;
+	snap.object_count = nobj;
 	cells[0].x = 0;
 	cells[0].y = 0;
 	cells[0].material_id = 1;
 	cells[1].x = 1;
 	cells[1].y = 0;
 	cells[1].material_id = 2;
-	object.object_id = 1;
-	object.x = object_x;
-	object.y = 0;
 	acts.count = nids;
 	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
 	check(write_all(fd, cells, sizeof cells) == 0, "write cells");
-	check(write_all(fd, &object, sizeof object) == 0, "write object");
+	if (nobj != 0)
+		check(write_all(fd, objects, (size_t)nobj * sizeof objects[0]) == 0,
+		      "write objects");
 	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
 	if (nids == 0)
 		return;
@@ -445,6 +496,16 @@ static void write_board(int fd, int32_t object_x, const uint16_t *ids, uint32_t 
 	pad_n = (4u - (id_bytes % 4u)) % 4u;
 	if (pad_n != 0)
 		check(write_all(fd, &pad, pad_n) == 0, "write action pad");
+}
+
+/* Scenery object 1 at object_x, and the action ids. */
+static void write_board(int fd, uint64_t generation, int32_t object_x,
+			const uint16_t *ids, uint32_t nids)
+{
+	struct proto_map_object object;
+
+	put_scenery(&object, object_x);
+	write_cast(fd, generation, &object, 1, ids, nids);
 }
 
 static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
@@ -473,7 +534,7 @@ static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
 	check(cmd.action.target_id == 1, "command target");
 }
 
-static void write_reject(int fd, uint32_t action_id)
+static void write_reject(int fd, uint16_t reason, uint32_t action_id)
 {
 	struct proto_frame frame;
 	struct proto_view_rejection rej;
@@ -486,7 +547,7 @@ static void write_reject(int fd, uint32_t action_id)
 	frame.type = PROTO_VIEW_REJECT;
 	frame.nbytes = (uint32_t)sizeof rej;
 	frame.reserved = 0;
-	rej.reason = PROTO_VIEW_REJECT_NOT_ALLOWED;
+	rej.reason = reason;
 	rej.reserved = 0;
 	rej.action_id = action_id;
 	memcpy(msg, &frame, sizeof frame);
@@ -1441,6 +1502,8 @@ done:
  * 2 is a short read. 3 is a wrong magic. 4 is a wrong type.
  * 5 and 6 are counts above the maximum. 7 is the two-cell map and
  * closes without a command. 8 is a coordinate past one digit.
+ * 9 and 10 are the body sharing (0,0) with scenery, in either order.
+ * 11 adds another body on that cell.
  */
 static void test_web_session(int kind)
 {
@@ -1594,7 +1657,29 @@ static void test_web_session(int kind)
 
 		ids[0] = 1;
 		ids[1] = 2;
-		write_board(game_fd, 0, ids, 2);
+		write_board(game_fd, 1, 0, ids, 2);
+	} else if (kind == 9 || kind == 10 || kind == 11) {
+		struct proto_map_object objs[3];
+		uint16_t ids[2];
+		uint32_t nobj;
+
+		ids[0] = 1;
+		ids[1] = 2;
+		if (kind == 11) {
+			put_scenery(&objs[0], 0);
+			put_body(&objs[1], account + 1, 0);
+			put_body(&objs[2], account, 1);
+			nobj = 3;
+		} else if (kind == 9) {
+			put_scenery(&objs[0], 0);
+			put_body(&objs[1], account, 0);
+			nobj = 2;
+		} else {
+			put_body(&objs[0], account, 0);
+			put_scenery(&objs[1], 0);
+			nobj = 2;
+		}
+		write_cast(game_fd, 1, objs, nobj, ids, 2);
 	} else if (kind == 8) {
 		struct proto_view_snapshot snap;
 		struct proto_view_actions acts;
@@ -1615,7 +1700,7 @@ static void test_web_session(int kind)
 	} else {
 		write_zero_view(game_fd);
 	}
-	if (kind == 0 || kind == 7) {
+	if (kind == 0 || kind == 7 || kind == 9 || kind == 10 || kind == 11) {
 		uint8_t sink;
 		ssize_t got;
 
@@ -1633,14 +1718,24 @@ static void test_web_session(int kind)
 		check(cap.status == 0, "web hello exits 0");
 		check_account_out(&cap, 0, "web account line");
 		check(strcmp(cap.err, "account 8\n") == 0, "web stderr account");
-	} else if (kind == 7) {
+	} else if (kind == 7 || kind == 9 || kind == 10 || kind == 11) {
+		const char *map = left_map;
+		const char *what = "two-cell map";
 		char expect[256];
 		int n;
 
-		n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", left_map);
+		if (kind == 9 || kind == 10) {
+			map = home_map;
+			what = kind == 9 ? "body shares the cell" :
+					   "body order does not matter";
+		} else if (kind == 11) {
+			map = crowd_map;
+			what = "other body is a star";
+		}
+		n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", map);
 		check(cap.status == 0, "map exits 0");
 		check(n > 0 && (size_t)n < sizeof expect && strcmp(cap.out, expect) == 0,
-		      "two-cell map");
+		      what);
 		check(strcmp(cap.err, "account 8\n") == 0, "map stderr account");
 	} else {
 		check(cap.status == 1, "view failure exits 1");
@@ -2238,8 +2333,12 @@ static void check_transcript(const struct captured *cap, const char *body,
 	check(1, what);
 }
 
-/* 0 plays l, B, an empty line, R, l, and Q. 1 is a rejection, then q.
- * 2 sends R and gets no frame within 400 ms.
+/* 0 plays l, B, an empty line, R, l, and Q. A newer generation
+ * redraws the map. 1 is NOT_ALLOWED, then q. 2 sends R and gets
+ * silence, then q. 3 is a pushed generation with no command.
+ * 4 repeats generation 1, which is ignored, then applies generation 2.
+ * 5 is QUEUE_FULL, which ends the view. 6 moves the body and leaves
+ * scenery 1 where it is.
  */
 static void test_play(int kind)
 {
@@ -2351,10 +2450,17 @@ static void test_play(int kind)
 	}
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
-	if (kind == 0)
-		write_board(game_fd, 0, right_only, 1);
-	else
-		write_board(game_fd, 0, both, 2);
+	if (kind == 6) {
+		struct proto_map_object objs[2];
+
+		put_body(&objs[0], account, 0);
+		put_scenery(&objs[1], 0);
+		write_cast(game_fd, 1, objs, 2, both, 2);
+	} else if (kind == 0) {
+		write_board(game_fd, 1, 0, right_only, 1);
+	} else {
+		write_board(game_fd, 1, 0, both, 2);
+	}
 	if (wait_marks(child.err_fd, master, &cap, marks) != 0) {
 		check(0, "play first prompt");
 		goto done;
@@ -2373,6 +2479,35 @@ static void test_play(int kind)
 			goto done;
 		}
 	}
+	if (kind == 3 || kind == 4) {
+		if (kind == 4)
+			write_board(game_fd, 1, 1, both, 2);
+		write_board(game_fd, 2, kind == 4 ? 0 : 1, both, 2);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd) ||
+		    write_fd_all(master, "q\n") != 0) {
+			check(0, "play push");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play push client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play push closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play push child");
+		finished = 1;
+		snprintf(transcript, sizeof transcript, "%s\n%send program\n",
+			 left_map, kind == 4 ? left_map : right_map);
+		check(cap.status == 0, "play push exits 0");
+		check_transcript(&cap, transcript, "play push transcript");
+		check(strstr(cap.err, "game: view failed\n") == NULL,
+		      "play push stays up");
+		goto done;
+	}
 	if (write_fd_all(master, "R\n") != 0 ||
 	    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 		check(0, "play read right");
@@ -2380,22 +2515,47 @@ static void test_play(int kind)
 	}
 	check_command(cmd, cmd_n, account, 1);
 	if (kind == 2) {
+		uint8_t sink;
+		ssize_t got;
+
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play silence quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play silence client did not close");
+		else {
+			got = recv(game_fd, &sink, 1, 0);
+			check(got == 0, "play silence closed");
+		}
 		if (finish_child(&child, &cap, 2000) != 0)
-			check(0, "play timeout child");
+			check(0, "play silence child");
 		finished = 1;
-		check(cap.status == 1, "play timeout exits 1");
-		check_transcript(&cap, left_map, "play timeout transcript");
-		check(strstr(cap.out, "command 1 queued\n") == NULL,
-		      "play timeout did not queue");
+		snprintf(transcript, sizeof transcript, "%send program\n", left_map);
+		check(cap.status == 0, "play silence exits 0");
+		check_transcript(&cap, transcript, "play silence transcript");
+		check(strstr(cap.err, "game: view failed\n") == NULL,
+		      "play silence is not a failure");
+		goto done;
+	}
+	if (kind == 5) {
+		write_reject(game_fd, PROTO_VIEW_REJECT_QUEUE_FULL, 1);
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play full child");
+		finished = 1;
+		check(cap.status == 1, "play full exits 1");
+		check_transcript(&cap, left_map, "play full transcript");
+		check(strstr(cap.out, "command refused\n") == NULL,
+		      "play full is not a refusal");
 		check(strstr(cap.err, "game: view failed\n") != NULL,
-		      "play timeout reason");
+		      "play full reason");
 		goto done;
 	}
 	if (kind == 1) {
 		uint8_t sink;
 		ssize_t got;
 
-		write_reject(game_fd, 1);
+		write_reject(game_fd, PROTO_VIEW_REJECT_NOT_ALLOWED, 1);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 		    !socket_quiet(game_fd) ||
 		    write_fd_all(master, "q\n") != 0) {
@@ -2419,7 +2579,35 @@ static void test_play(int kind)
 		      "play reject stays on stdout");
 		goto done;
 	}
-	write_board(game_fd, 1, both, 2);
+	if (kind == 6) {
+		struct proto_map_object objs[2];
+
+		put_scenery(&objs[0], 0);
+		put_body(&objs[1], account, 1);
+		write_cast(game_fd, 2, objs, 2, both, 2);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    write_fd_all(master, "Q\n") != 0) {
+			check(0, "play body quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play body client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play body closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play body child");
+		finished = 1;
+		snprintf(transcript, sizeof transcript, "%s\n%send program\n",
+			 home_map, moved_map);
+		check(cap.status == 0, "play body exits 0");
+		check_transcript(&cap, transcript, "play body transcript");
+		goto done;
+	}
+	write_board(game_fd, 2, 1, both, 2);
 	if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 	    write_fd_all(master, "l\n") != 0 ||
 	    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
@@ -2427,7 +2615,7 @@ static void test_play(int kind)
 		goto done;
 	}
 	check_command(cmd, cmd_n, account, 2);
-	write_board(game_fd, 0, both, 2);
+	write_board(game_fd, 3, 0, both, 2);
 	if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 	    write_fd_all(master, "Q\n") != 0) {
 		check(0, "play quit");
@@ -2452,8 +2640,8 @@ static void test_play(int kind)
 		 "command refused\n\n%s"
 		 "command refused\n\n%s"
 		 "command refused\n\n%s"
-		 "command 1 queued\n\n%s"
-		 "command 2 queued\n\n%s"
+		 "\n%s"
+		 "\n%s"
 		 "end program\n",
 		 left_map, left_map, left_map, left_map, right_map, left_map);
 	check(cap.status == 0, "play exits 0");
@@ -2506,9 +2694,16 @@ int main(int argc, char **argv)
 	test_web_session(6);
 	test_web_session(7);
 	test_web_session(8);
+	test_web_session(9);
+	test_web_session(10);
+	test_web_session(11);
 	test_play(0);
 	test_play(1);
 	test_play(2);
+	test_play(3);
+	test_play(4);
+	test_play(5);
+	test_play(6);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

@@ -7,10 +7,12 @@
  * three text lines, not a proto_frame. The game port is still the
  * session library: LGN1, then the daemon's view HELLO. A game name
  * is not placed on that frame. After the account line this process
- * reads one snapshot and one action list and prints the text map.
- * On a terminal it then reads l, r, or q. l and r send one command
- * when that id is in the action list. The next snapshot means the
- * command was queued. q prints "end program" and exits.
+ * reads the first snapshot and its action list and prints the text
+ * map. Later snapshots arrive when the map generation changes. A
+ * snapshot is applied only when its generation is newer. On a
+ * terminal, l and r send RIGHT or LEFT when that id is in the latest
+ * action list. q prints "end program" and exits. A heartbeat goes
+ * out on its own; a move does not refresh the server expiry.
  */
 
 #include "session/session.h"
@@ -1253,10 +1255,15 @@ static int view_message(int fd, uint16_t type, void *dst, size_t payload_n)
 	return view_read(fd, dst, payload_n);
 }
 
-/* Right and left are the only commands this text client sends. */
+/* Right and left are the only commands this text client sends.
+ * ENTER and LEAVE are the daemon's. A heartbeat is not a command.
+ * The server drops a connection that has been silent for 600 seconds,
+ * and a move does not move that deadline. 60 seconds is inside it.
+ */
 enum {
 	GAME_ACTION_RIGHT = 1,
-	GAME_ACTION_LEFT = 2
+	GAME_ACTION_LEFT = 2,
+	GAME_HEARTBEAT_MS = 60000
 };
 
 struct view_image {
@@ -1266,9 +1273,28 @@ struct view_image {
 	uint32_t cell_count;
 	uint32_t object_count;
 	uint32_t action_count;
+	uint64_t generation;
+	int have_generation;
 };
 
-/* A drawn cell is one digit wide. A wider id or coordinate is refused. */
+/* A player body is PROTO_PLAYER_OBJECT_BASE plus the account.
+ * Scenery ids from a map file stay below that base.
+ */
+static int is_body(const struct proto_map_object *obj)
+{
+	return obj->object_id >= PROTO_PLAYER_OBJECT_BASE;
+}
+
+static uint64_t body_id(uint64_t account)
+{
+	if (account == 0 || account >= PROTO_PLAYER_OBJECT_BASE)
+		return 0;
+	return PROTO_PLAYER_OBJECT_BASE + account;
+}
+
+/* A drawn cell is one digit wide. A body may share a cell. A wider
+ * scenery id or coordinate is refused.
+ */
 static int view_fits(const struct view_image *view)
 {
 	uint32_t i;
@@ -1282,10 +1308,15 @@ static int view_fits(const struct view_image *view)
 	}
 	for (i = 0; i < view->object_count; i++) {
 		if (view->objects[i].x < 0 || view->objects[i].x > 9 ||
-		    view->objects[i].y < 0 || view->objects[i].y > 9 ||
-		    view->objects[i].object_id > 9)
+		    view->objects[i].y < 0 || view->objects[i].y > 9)
+			return 0;
+		if (is_body(&view->objects[i]))
+			continue;
+		if (view->objects[i].object_id > 9)
 			return 0;
 		for (j = 0; j < i; j++) {
+			if (is_body(&view->objects[j]))
+				continue;
 			if (view->objects[i].x == view->objects[j].x &&
 			    view->objects[i].y == view->objects[j].y)
 				return 0;
@@ -1296,6 +1327,7 @@ static int view_fits(const struct view_image *view)
 
 /* Cells, objects, then the action list. 0 stored a drawable view.
  * -1 is a bad view, including an id or coordinate past one digit.
+ * The action ids are consumed even when this generation is not applied.
  */
 static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 			      struct view_image *view)
@@ -1319,6 +1351,7 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 		return -1;
 	view->cell_count = snap->cell_count;
 	view->object_count = snap->object_count;
+	view->generation = snap->generation;
 	memset(&acts, 0, sizeof acts);
 	if (view_message(fd, PROTO_VIEW_ACTIONS, &acts, sizeof acts) != 0)
 		return -1;
@@ -1339,14 +1372,61 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 	return 0;
 }
 
+/* 1 the generation was newer and is now stored. 0 the frame was
+ * older or the same and was discarded. -1 is a bad frame.
+ */
+static int take_snapshot(int fd, const struct proto_view_snapshot *snap,
+			 struct view_image *live)
+{
+	struct view_image next;
+
+	if (read_snapshot_body(fd, snap, &next) != 0)
+		return -1;
+	if (live->have_generation && snap->generation <= live->generation)
+		return 0;
+	*live = next;
+	live->have_generation = 1;
+	return 1;
+}
+
+/* 1 applied a newer snapshot. 2 is REJECT NOT_ALLOWED.
+ * 0 is a snapshot that was not newer. -1 closes the view:
+ * a short read, a bad frame, or a rejection that drops the socket.
+ */
+static int take_frame(int fd, struct view_image *view)
+{
+	struct proto_frame frame;
+	struct proto_view_snapshot snap;
+	struct proto_view_rejection rej;
+
+	memset(&frame, 0, sizeof frame);
+	if (view_read(fd, &frame, sizeof frame) != 0)
+		return -1;
+	if (frame.magic != PROTO_VIEW_MAGIC ||
+	    frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+	    frame.reserved != 0)
+		return -1;
+	if (frame.type == PROTO_VIEW_REJECT && frame.nbytes == sizeof rej) {
+		memset(&rej, 0, sizeof rej);
+		if (view_read(fd, &rej, sizeof rej) != 0)
+			return -1;
+		if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED)
+			return 2;
+		return -1;
+	}
+	if (frame.type != PROTO_VIEW_SNAPSHOT || frame.nbytes != sizeof snap)
+		return -1;
+	memset(&snap, 0, sizeof snap);
+	if (view_read(fd, &snap, sizeof snap) != 0)
+		return -1;
+	return take_snapshot(fd, &snap, view);
+}
+
 static int read_view(int fd, struct view_image *view)
 {
-	struct proto_view_snapshot snap;
-
-	memset(&snap, 0, sizeof snap);
-	if (view_message(fd, PROTO_VIEW_SNAPSHOT, &snap, sizeof snap) != 0)
+	if (take_frame(fd, view) != 1)
 		return -1;
-	return read_snapshot_body(fd, &snap, view);
+	return 0;
 }
 
 static int send_command(int fd, uint64_t actor, uint16_t action_id)
@@ -1376,75 +1456,100 @@ static int send_command(int fd, uint64_t actor, uint16_t action_id)
 	return send_all(fd, msg, sizeof msg);
 }
 
-/* 1 stored the next snapshot. 0 is one well-formed rejection.
- * -1 is silence for 400 ms, a short read, or a bad frame.
+/* Empty frame. The daemon does not answer it. A snapshot that
+ * arrives nearby is a map change.
  */
-static int await_reply(int fd, struct view_image *view)
+static int send_heartbeat(int fd)
 {
-	struct pollfd pfd;
-	struct timespec start;
-	struct timespec now;
 	struct proto_frame frame;
-	struct proto_view_snapshot snap;
-	struct proto_view_rejection rej;
-	int elapsed;
-	int left;
-	int rc;
 
-	if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
-		return -1;
-	for (;;) {
-		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
-			return -1;
-		elapsed = (int)((now.tv_sec - start.tv_sec) * 1000 +
-				(now.tv_nsec - start.tv_nsec) / 1000000);
-		if (elapsed >= 400)
-			return -1;
-		left = 400 - elapsed;
-		pfd.fd = fd;
-		pfd.events = POLLIN;
-		rc = poll(&pfd, 1, left);
-		if (rc < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
-		}
-		if (rc == 0)
-			return -1;
-		break;
-	}
 	memset(&frame, 0, sizeof frame);
-	if (view_read(fd, &frame, sizeof frame) != 0)
-		return -1;
-	if (frame.magic != PROTO_VIEW_MAGIC ||
-	    frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
-	    frame.reserved != 0)
-		return -1;
-	if (frame.type == PROTO_VIEW_REJECT && frame.nbytes == sizeof rej) {
-		memset(&rej, 0, sizeof rej);
-		if (view_read(fd, &rej, sizeof rej) != 0)
-			return -1;
-		return 0;
-	}
-	if (frame.type != PROTO_VIEW_SNAPSHOT || frame.nbytes != sizeof snap)
-		return -1;
-	memset(&snap, 0, sizeof snap);
-	if (view_read(fd, &snap, sizeof snap) != 0)
-		return -1;
-	if (read_snapshot_body(fd, &snap, view) != 0)
-		return -1;
-	return 1;
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = PROTO_VIEW_HEARTBEAT;
+	frame.nbytes = 0;
+	frame.reserved = 0;
+	return send_all(fd, &frame, sizeof frame);
 }
 
-static int object_digit(const struct view_image *view, int32_t x, int32_t y)
+static int64_t mono_ms(void)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return -1;
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* The first beat is 60 seconds out, or sooner when HELLO's expiry
+ * is closer than that and still in the future. After a beat the
+ * next one is 60 seconds later. The HELLO value is not rewritten.
+ */
+static int64_t heartbeat_deadline(uint64_t expires_unix)
+{
+	int64_t now;
+	time_t wall;
+
+	now = mono_ms();
+	if (now < 0)
+		return -1;
+	wall = time(NULL);
+	if (wall > 0 && expires_unix > (uint64_t)wall) {
+		uint64_t remain = expires_unix - (uint64_t)wall;
+
+		if (remain <= 60)
+			return now;
+		if (remain < 120)
+			return now + (int64_t)(remain - 60) * 1000;
+	}
+	return now + GAME_HEARTBEAT_MS;
+}
+
+/* Scenery on this cell, as one digit. -1 when the cell has none. */
+static int scenery_digit(const struct view_image *view, int32_t x, int32_t y)
 {
 	uint32_t i;
 
 	for (i = 0; i < view->object_count; i++) {
+		if (is_body(&view->objects[i]))
+			continue;
 		if (view->objects[i].x == x && view->objects[i].y == y)
 			return (int)view->objects[i].object_id;
 	}
 	return -1;
+}
+
+static int self_here(const struct view_image *view, uint64_t account,
+		     int32_t x, int32_t y)
+{
+	uint64_t self = body_id(account);
+	uint32_t i;
+
+	if (self == 0)
+		return 0;
+	for (i = 0; i < view->object_count; i++) {
+		if (view->objects[i].object_id == self &&
+		    view->objects[i].x == x && view->objects[i].y == y)
+			return 1;
+	}
+	return 0;
+}
+
+static int other_body(const struct view_image *view, uint64_t account,
+		      int32_t x, int32_t y)
+{
+	uint64_t self = body_id(account);
+	uint32_t i;
+
+	for (i = 0; i < view->object_count; i++) {
+		if (!is_body(&view->objects[i]))
+			continue;
+		if (view->objects[i].object_id == self)
+			continue;
+		if (view->objects[i].x == x && view->objects[i].y == y)
+			return 1;
+	}
+	return 0;
 }
 
 static void print_rule(uint32_t ncells)
@@ -1457,7 +1562,11 @@ static void print_rule(uint32_t ncells)
 	fputc('\n', stdout);
 }
 
-static void print_map(const struct view_image *view)
+/* The middle object line is scenery. '@' on the bottom line is this
+ * account's body. '*' on the top line is some other body. Several
+ * bodies may share a cell; the mark is presence, not a count.
+ */
+static void print_map(const struct view_image *view, uint64_t account)
 {
 	uint32_t i;
 	int row;
@@ -1477,15 +1586,23 @@ static void print_map(const struct view_image *view)
 	for (row = 0; row < 3; row++) {
 		fputc('|', stdout);
 		for (i = 0; i < view->cell_count; i++) {
+			int32_t x = view->cells[i].x;
+			int32_t y = view->cells[i].y;
 			int digit = -1;
+			int mark = 0;
 
-			if (row == 1)
-				digit = object_digit(view, view->cells[i].x,
-						     view->cells[i].y);
-			if (digit < 0)
-				fputs("   |", stdout);
+			if (row == 0)
+				mark = other_body(view, account, x, y);
+			else if (row == 1)
+				digit = scenery_digit(view, x, y);
 			else
+				mark = self_here(view, account, x, y);
+			if (row == 1 && digit >= 0)
 				printf(" %d |", digit);
+			else if (row != 1 && mark)
+				fputs(row == 0 ? " * |" : " @ |", stdout);
+			else
+				fputs("   |", stdout);
 		}
 		fputc('\n', stdout);
 	}
@@ -1542,58 +1659,136 @@ static int read_command_line(char *buf, size_t cap)
 	return 0;
 }
 
-static void show_refused(const struct view_image *view)
+static void show_refused(const struct view_image *view, uint64_t account)
 {
 	printf("command refused\n\n");
-	print_map(view);
+	print_map(view, account);
 	fflush(stdout);
 }
 
-/* 0 the player quit or stdin is not a terminal. -1 the view failed. */
-static int play(int fd, uint64_t actor, struct view_image *view)
+/* One typed line. 0 handled it and the caller prompts again.
+ * 1 the command was sent; the caller waits for the stream.
+ * 2 quit. -1 the view failed. 3 is EOF, which quits without a line.
+ */
+static int take_command_line(int fd, uint64_t account, struct view_image *view)
 {
-	print_map(view);
+	char line[32];
+	uint16_t id = 0;
+	int got;
+
+	got = read_command_line(line, sizeof line);
+	if (got < 0)
+		return -1;
+	if (got > 0)
+		return 3;
+	if (strcmp(line, "q") == 0 || strcmp(line, "Q") == 0) {
+		printf("end program\n");
+		fflush(stdout);
+		return 2;
+	}
+	if (strcmp(line, "r") == 0 || strcmp(line, "R") == 0)
+		id = GAME_ACTION_RIGHT;
+	else if (strcmp(line, "l") == 0 || strcmp(line, "L") == 0)
+		id = GAME_ACTION_LEFT;
+	if (id == 0 || !afforded(view, id)) {
+		show_refused(view, account);
+		return 0;
+	}
+	if (send_command(fd, account, id) != 0)
+		return -1;
+	return 1;
+}
+
+/* 0 the player quit or stdin is not a terminal. -1 the view failed.
+ * A terminal reads the stream and the keyboard together. Silence
+ * is a quiet world, not a failed command. A heartbeat has no reply.
+ */
+static int play(int fd, uint64_t account, uint64_t expires_unix,
+		struct view_image *view)
+{
+	int64_t next_hb;
+	int need_prompt = 1;
+
+	print_map(view, account);
 	fflush(stdout);
 	if (!isatty(STDIN_FILENO))
 		return 0;
+	next_hb = heartbeat_deadline(expires_unix);
+	if (next_hb < 0)
+		return -1;
 	for (;;) {
-		char line[32];
-		uint16_t id = 0;
+		struct pollfd pfd[2];
+		int64_t now;
+		int64_t left;
+		int timeout;
+		int rc;
 		int got;
-		int reply;
 
-		fputs("> ", stderr);
-		fflush(stderr);
-		got = read_command_line(line, sizeof line);
-		if (got < 0)
-			return -1;
-		if (got > 0)
-			return 0;
-		if (strcmp(line, "q") == 0 || strcmp(line, "Q") == 0) {
-			printf("end program\n");
-			fflush(stdout);
-			return 0;
+		if (need_prompt) {
+			fputs("> ", stderr);
+			fflush(stderr);
+			need_prompt = 0;
 		}
-		if (strcmp(line, "r") == 0 || strcmp(line, "R") == 0)
-			id = GAME_ACTION_RIGHT;
-		else if (strcmp(line, "l") == 0 || strcmp(line, "L") == 0)
-			id = GAME_ACTION_LEFT;
-		if (id == 0 || !afforded(view, id)) {
-			show_refused(view);
+		now = mono_ms();
+		if (now < 0)
+			return -1;
+		if (now >= next_hb) {
+			if (send_heartbeat(fd) != 0)
+				return -1;
+			next_hb = now + GAME_HEARTBEAT_MS;
 			continue;
 		}
-		if (send_command(fd, actor, id) != 0)
+		left = next_hb - now;
+		if (left > GAME_HEARTBEAT_MS)
+			left = GAME_HEARTBEAT_MS;
+		timeout = (int)left;
+		pfd[0].fd = STDIN_FILENO;
+		pfd[0].events = POLLIN;
+		pfd[0].revents = 0;
+		pfd[1].fd = fd;
+		pfd[1].events = POLLIN;
+		pfd[1].revents = 0;
+		rc = poll(pfd, 2, timeout);
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
 			return -1;
-		reply = await_reply(fd, view);
-		if (reply < 0)
-			return -1;
-		if (reply == 0) {
-			show_refused(view);
-			continue;
 		}
-		printf("command %u queued\n\n", (unsigned)id);
-		print_map(view);
-		fflush(stdout);
+		if (rc == 0)
+			continue;
+		/* A quit typed as the peer closes still exits 0. The
+		 * socket is read after the line so that close is not
+		 * reported as a failed view.
+		 */
+		if (pfd[0].revents & (POLLERR | POLLNVAL))
+			return -1;
+		if (pfd[0].revents & POLLIN) {
+			got = take_command_line(fd, account, view);
+			if (got < 0)
+				return -1;
+			if (got == 2 || got == 3)
+				return 0;
+			if (got == 0)
+				need_prompt = 1;
+		} else if (pfd[0].revents & POLLHUP) {
+			return 0;
+		}
+		if (pfd[1].revents & (POLLERR | POLLNVAL))
+			return -1;
+		if (pfd[1].revents & (POLLIN | POLLHUP)) {
+			got = take_frame(fd, view);
+			if (got < 0)
+				return -1;
+			if (got == 2) {
+				show_refused(view, account);
+				need_prompt = 1;
+			} else if (got == 1) {
+				printf("\n");
+				print_map(view, account);
+				fflush(stdout);
+				need_prompt = 1;
+			}
+		}
 	}
 }
 
@@ -1800,7 +1995,8 @@ int main(int argc, char **argv)
 	fflush(stdout);
 	fflush(stderr);
 	if (read_view(session.fd, &view) != 0 ||
-	    play(session.fd, session.account_id, &view) != 0) {
+	    play(session.fd, session.account_id, session.expires_unix,
+		 &view) != 0) {
 		fprintf(stderr, "game: view failed\n");
 		client_session_close(&session);
 		return 1;
