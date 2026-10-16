@@ -2317,6 +2317,22 @@ static int socket_quiet(int fd)
 	return 0;
 }
 
+/* Keys that are not afforded must not become a command. Give the
+ * input thread time to read them before checking the socket.
+ */
+static int stayed_quiet(int fd, int ms)
+{
+	int waited = 0;
+
+	while (waited < ms) {
+		if (!socket_quiet(fd))
+			return 0;
+		poll(NULL, 0, 20);
+		waited += 20;
+	}
+	return socket_quiet(fd);
+}
+
 static void check_transcript(const struct captured *cap, const char *body,
 			     const char *what)
 {
@@ -2333,7 +2349,8 @@ static void check_transcript(const struct captured *cap, const char *body,
 	check(1, what);
 }
 
-/* 0 plays l, B, an empty line, R, l, and Q. A newer generation
+/* 0 plays l, B, an empty line, R, l, and Q. Keys that are not
+ * afforded send nothing and do not redraw. A newer generation
  * redraws the map. 1 is NOT_ALLOWED, then q. 2 sends R and gets
  * silence, then q. 3 is a pushed generation with no command.
  * 4 repeats generation 1, which is ignored, then applies generation 2.
@@ -2466,15 +2483,8 @@ static void test_play(int kind)
 		goto done;
 	}
 	if (kind == 0) {
-		if (write_fd_all(master, "l\n") != 0 ||
-		    wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-		    !socket_quiet(game_fd) ||
-		    write_fd_all(master, "B\n") != 0 ||
-		    wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-		    !socket_quiet(game_fd) ||
-		    write_fd_all(master, "\n") != 0 ||
-		    wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-		    !socket_quiet(game_fd)) {
+		if (write_fd_all(master, "l\nB\n\n") != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play local refuse");
 			goto done;
 		}
@@ -2637,13 +2647,10 @@ static void test_play(int kind)
 	finished = 1;
 	snprintf(transcript, sizeof transcript,
 		 "%s"
-		 "command refused\n\n%s"
-		 "command refused\n\n%s"
-		 "command refused\n\n%s"
 		 "\n%s"
 		 "\n%s"
 		 "end program\n",
-		 left_map, left_map, left_map, left_map, right_map, left_map);
+		 left_map, right_map, left_map);
 	check(cap.status == 0, "play exits 0");
 	check_transcript(&cap, transcript, "play transcript");
 	check(strstr(cap.err, "account 8\n") != NULL, "play stderr account");

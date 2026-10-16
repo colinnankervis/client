@@ -7,12 +7,12 @@
  * three text lines, not a proto_frame. The game port is still the
  * session library: LGN1, then the daemon's view HELLO. A game name
  * is not placed on that frame. After the account line this process
- * reads the first snapshot and its action list and prints the text
- * map. Later snapshots arrive when the map generation changes. A
- * snapshot is applied only when its generation is newer. On a
- * terminal, l and r send RIGHT or LEFT when that id is in the latest
- * action list. q prints "end program" and exits. A heartbeat goes
- * out on its own; a move does not refresh the server expiry.
+ * reads the first snapshot and its action list. Later snapshots
+ * arrive when the map generation changes. A snapshot is applied only
+ * when its generation is newer. On a terminal, one thread draws the
+ * view, one reads r, l, and q, and one owns the socket. q prints
+ * "end program" and exits. A heartbeat goes out on its own; a move
+ * does not refresh the server expiry.
  */
 
 #include "session/session.h"
@@ -23,13 +23,17 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <ncurses.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <termios.h>
 #include <time.h>
@@ -1266,6 +1270,9 @@ enum {
 	GAME_HEARTBEAT_MS = 60000
 };
 
+_Static_assert(PROTO_ACTION_RIGHT == GAME_ACTION_RIGHT, "RIGHT id");
+_Static_assert(PROTO_ACTION_LEFT == GAME_ACTION_LEFT, "LEFT id");
+
 struct view_image {
 	struct proto_map_cell cells[PROTO_VIEW_MAX_CELLS];
 	struct proto_map_object objects[PROTO_VIEW_MAX_OBJECTS];
@@ -1552,39 +1559,88 @@ static int other_body(const struct view_image *view, uint64_t account,
 	return 0;
 }
 
-static void print_rule(uint32_t ncells)
-{
-	uint32_t i;
-
-	fputc('+', stdout);
-	for (i = 0; i < ncells; i++)
-		fputs("---+", stdout);
-	fputc('\n', stdout);
-}
-
 /* The middle object line is scenery. '@' on the bottom line is this
  * account's body. '*' on the top line is some other body. Several
  * bodies may share a cell; the mark is presence, not a count.
  */
-static void print_map(const struct view_image *view, uint64_t account)
+struct text_buf {
+	char *data;
+	size_t len;
+	size_t cap;
+};
+
+static void text_putc(struct text_buf *b, char c)
 {
+	if (b->len + 1 < b->cap)
+		b->data[b->len++] = c;
+}
+
+static void text_puts(struct text_buf *b, const char *s)
+{
+	while (*s != '\0')
+		text_putc(b, *s++);
+}
+
+static void text_put_dec(struct text_buf *b, int sign, unsigned mag)
+{
+	char tmp[16];
+	int k;
+
+	if (sign)
+		k = snprintf(tmp, sizeof tmp, "-%u", mag);
+	else
+		k = snprintf(tmp, sizeof tmp, "%u", mag);
+	if (k > 0)
+		text_puts(b, tmp);
+}
+
+static void text_put_i32(struct text_buf *b, int32_t n)
+{
+	if (n < 0)
+		text_put_dec(b, 1, (unsigned)(-(int64_t)n));
+	else
+		text_put_dec(b, 0, (unsigned)n);
+}
+
+static void format_rule(struct text_buf *b, uint32_t ncells)
+{
+	uint32_t i;
+
+	text_putc(b, '+');
+	for (i = 0; i < ncells; i++)
+		text_puts(b, "---+");
+	text_putc(b, '\n');
+}
+
+static int format_map(char *dst, size_t cap, const struct view_image *view,
+		      uint64_t account)
+{
+	struct text_buf b;
 	uint32_t i;
 	int row;
 
+	b.data = dst;
+	b.len = 0;
+	b.cap = cap;
 	for (i = 0; i < view->cell_count; i++) {
 		if (i != 0)
-			fputc(' ', stdout);
-		printf("%d,%d", view->cells[i].x, view->cells[i].y);
+			text_putc(&b, ' ');
+		text_put_i32(&b, view->cells[i].x);
+		text_putc(&b, ',');
+		text_put_i32(&b, view->cells[i].y);
 	}
-	fputc('\n', stdout);
-	print_rule(view->cell_count);
-	fputc('|', stdout);
-	for (i = 0; i < view->cell_count; i++)
-		printf(" %u |", view->cells[i].material_id);
-	fputc('\n', stdout);
-	print_rule(view->cell_count);
+	text_putc(&b, '\n');
+	format_rule(&b, view->cell_count);
+	text_putc(&b, '|');
+	for (i = 0; i < view->cell_count; i++) {
+		text_putc(&b, ' ');
+		text_put_dec(&b, 0, view->cells[i].material_id);
+		text_puts(&b, " |");
+	}
+	text_putc(&b, '\n');
+	format_rule(&b, view->cell_count);
 	for (row = 0; row < 3; row++) {
-		fputc('|', stdout);
+		text_putc(&b, '|');
 		for (i = 0; i < view->cell_count; i++) {
 			int32_t x = view->cells[i].x;
 			int32_t y = view->cells[i].y;
@@ -1597,16 +1653,32 @@ static void print_map(const struct view_image *view, uint64_t account)
 				digit = scenery_digit(view, x, y);
 			else
 				mark = self_here(view, account, x, y);
-			if (row == 1 && digit >= 0)
-				printf(" %d |", digit);
-			else if (row != 1 && mark)
-				fputs(row == 0 ? " * |" : " @ |", stdout);
-			else
-				fputs("   |", stdout);
+			if (row == 1 && digit >= 0) {
+				text_putc(&b, ' ');
+				text_put_i32(&b, digit);
+				text_puts(&b, " |");
+			} else if (row != 1 && mark) {
+				text_puts(&b, row == 0 ? " * |" : " @ |");
+			} else {
+				text_puts(&b, "   |");
+			}
 		}
-		fputc('\n', stdout);
+		text_putc(&b, '\n');
 	}
-	print_rule(view->cell_count);
+	format_rule(&b, view->cell_count);
+	if (b.len + 1 >= b.cap)
+		return -1;
+	dst[b.len] = '\0';
+	return 0;
+}
+
+static void print_map(const struct view_image *view, uint64_t account)
+{
+	char image[65536];
+
+	if (format_map(image, sizeof image, view, account) != 0)
+		return;
+	fputs(image, stdout);
 }
 
 static int afforded(const struct view_image *view, uint16_t id)
@@ -1620,176 +1692,813 @@ static int afforded(const struct view_image *view, uint16_t id)
 	return 0;
 }
 
-/* 0 stored a line with CR and LF removed. 1 is EOF with no line.
- * -1 is a read error. A line that does not fit is not a command.
+/* Clean quit replaces a view failure so a q typed as the peer
+ * closes still exits 0. A failure does not replace a quit.
  */
-static int read_command_line(char *buf, size_t cap)
+enum {
+	STOP_NONE = 0,
+	STOP_QUIT = 1,
+	STOP_EOF = 2,
+	STOP_SIGNAL = 3,
+	STOP_FAIL = 4
+};
+
+enum { PLAY_QCAP = 8 };
+
+struct play_state {
+	pthread_mutex_t mu;
+	pthread_cond_t cv;
+	int mu_ok;
+	int cv_ok;
+	pthread_t sig_thread;
+	int have_sig;
+	atomic_int stop;
+	int wake_r;
+	int wake_w;
+	int fd;
+	int *fd_owner;
+	uint64_t account;
+	uint64_t expires_unix;
+	char username[21];
+	char gamename[33];
+	struct view_image shown;
+	char status[32];
+	uint64_t tick;
+	int resize;
+	int suspend;
+	int suspend_ready;
+	int curses_ready;
+	int termios_ready;
+	int display_ready;
+	int curses_started;
+	uint16_t q[PLAY_QCAP];
+	int qh;
+	int qt;
+	int qn;
+	struct termios saved_termios;
+	int termios_ok;
+	sigset_t old_mask;
+	int mask_set;
+};
+
+/* Non-canonical, one byte at a time, with ISIG left on so Ctrl-C
+ * and Ctrl-Z still generate signals. cfmakeraw would clear ISIG.
+ */
+static void set_play_termios(const struct termios *saved)
 {
-	size_t n = 0;
-	int too_long = 0;
+	struct termios raw;
 
-	for (;;) {
-		int c = fgetc(stdin);
+	raw = *saved;
+	raw.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON);
+	raw.c_lflag |= (tcflag_t)ISIG;
+	raw.c_cc[VMIN] = 1;
+	raw.c_cc[VTIME] = 0;
+	tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+}
 
-		if (c == EOF) {
-			if (ferror(stdin) && errno == EINTR) {
-				clearerr(stdin);
-				continue;
-			}
-			if (n == 0 && !too_long)
-				return 1;
-			break;
-		}
-		if (c == '\n')
-			break;
-		if (c == '\r')
-			continue;
-		if (n + 1 >= cap) {
-			too_long = 1;
-			continue;
-		}
-		buf[n++] = (char)c;
+static void wake_net(struct play_state *st)
+{
+	char byte = 1;
+
+	if (st->wake_w < 0)
+		return;
+	while (write(st->wake_w, &byte, 1) < 0 && errno == EINTR)
+		;
+}
+
+static void request_stop(struct play_state *st, int why)
+{
+	int cur;
+
+	pthread_mutex_lock(&st->mu);
+	cur = atomic_load(&st->stop);
+	if (why == STOP_FAIL) {
+		if (cur == STOP_NONE)
+			atomic_store(&st->stop, STOP_FAIL);
+	} else if (cur == STOP_NONE || cur == STOP_FAIL) {
+		atomic_store(&st->stop, why);
 	}
-	if (too_long) {
-		buf[0] = ' ';
-		buf[1] = '\0';
+	pthread_cond_broadcast(&st->cv);
+	pthread_mutex_unlock(&st->mu);
+	wake_net(st);
+	if (st->have_sig && !pthread_equal(pthread_self(), st->sig_thread))
+		pthread_kill(st->sig_thread, SIGTERM);
+}
+
+static void drain_kick(void)
+{
+	sigset_t pend;
+	sigset_t one;
+	int sig;
+
+	if (sigpending(&pend) != 0 || !sigismember(&pend, SIGTERM))
+		return;
+	sigemptyset(&one);
+	sigaddset(&one, SIGTERM);
+	sigwait(&one, &sig);
+}
+
+static void fit_window(void)
+{
+	struct winsize ws;
+
+	memset(&ws, 0, sizeof ws);
+	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0)
+		return;
+	if (ws.ws_row == 0 || ws.ws_col == 0)
+		return;
+	resizeterm((int)ws.ws_row, (int)ws.ws_col);
+}
+
+static void draw_curses(const struct play_state *st,
+			const struct view_image *view, const char *status)
+{
+	char image[65536];
+	char top[96];
+	char *line;
+	int row;
+	int cols;
+	int lines;
+
+	if (format_map(image, sizeof image, view, st->account) != 0)
+		return;
+	cols = COLS;
+	lines = LINES;
+	if (cols < 1 || lines < 1)
+		return;
+	erase();
+	snprintf(top, sizeof top, " %s  %s", st->username, st->gamename);
+	attron(A_REVERSE);
+	mvhline(0, 0, ' ', cols);
+	mvaddnstr(0, 0, top, cols);
+	attroff(A_REVERSE);
+	line = image;
+	row = 1;
+	while (row < lines - 1 && *line != '\0') {
+		char *nl = strchr(line, '\n');
+		int n;
+
+		if (nl == NULL) {
+			mvaddnstr(row, 0, line, cols);
+			break;
+		}
+		n = (int)(nl - line);
+		if (n > cols)
+			n = cols;
+		mvaddnstr(row, 0, line, n);
+		line = nl + 1;
+		row++;
+	}
+	if (lines > 1) {
+		mvhline(lines - 1, 0, ' ', cols);
+		mvaddnstr(lines - 1, 0, ">", cols);
+		if (status != NULL && status[0] != '\0' && cols > 2)
+			mvaddnstr(lines - 1, 2, status, cols - 2);
+	}
+	refresh();
+}
+
+/* The text map is what a redirected stdout still shows. A terminal
+ * uses the same characters inside ncurses.
+ */
+static void draw_text(const struct view_image *view, uint64_t account,
+		      const char *status, int *text_first)
+{
+	if (status != NULL && status[0] != '\0')
+		printf("%s\n\n", status);
+	else if (!*text_first)
+		printf("\n");
+	print_map(view, account);
+	fflush(stdout);
+	fputs("> ", stderr);
+	fflush(stderr);
+	*text_first = 0;
+}
+
+static void display_suspend(struct play_state *st, int curses_up)
+{
+	if (curses_up)
+		endwin();
+	if (st->termios_ok)
+		tcsetattr(STDIN_FILENO, TCSANOW, &st->saved_termios);
+	pthread_mutex_lock(&st->mu);
+	st->suspend_ready = 1;
+	pthread_cond_broadcast(&st->cv);
+	while (st->suspend && atomic_load(&st->stop) == STOP_NONE)
+		pthread_cond_wait(&st->cv, &st->mu);
+	pthread_mutex_unlock(&st->mu);
+	if (atomic_load(&st->stop) != STOP_NONE)
+		return;
+	if (curses_up) {
+		reset_prog_mode();
+		set_play_termios(&st->saved_termios);
+	} else if (st->termios_ok) {
+		set_play_termios(&st->saved_termios);
+	}
+}
+
+static void *display_main(void *arg)
+{
+	struct play_state *st = arg;
+	struct view_image snap;
+	char status[32];
+	uint64_t seen = 0;
+	int text = !isatty(STDOUT_FILENO);
+	int curses_up = 0;
+	int text_first = 1;
+	int ready_sent = 0;
+
+	memset(&snap, 0, sizeof snap);
+	memset(status, 0, sizeof status);
+	if (!text) {
+		if (initscr() == NULL) {
+			text = 1;
+		} else {
+			cbreak();
+			noecho();
+			keypad(stdscr, TRUE);
+			curs_set(0);
+			curses_up = 1;
+			st->curses_started = 1;
+		}
+	}
+	pthread_mutex_lock(&st->mu);
+	st->curses_ready = 1;
+	pthread_cond_broadcast(&st->cv);
+	while (!st->termios_ready && atomic_load(&st->stop) == STOP_NONE)
+		pthread_cond_wait(&st->cv, &st->mu);
+	pthread_mutex_unlock(&st->mu);
+
+	while (atomic_load(&st->stop) == STOP_NONE) {
+		int do_draw = 0;
+		int resize = 0;
+		int suspend = 0;
+
+		pthread_mutex_lock(&st->mu);
+		while (atomic_load(&st->stop) == STOP_NONE && !st->resize &&
+		       !st->suspend && st->tick == seen)
+			pthread_cond_wait(&st->cv, &st->mu);
+		if (atomic_load(&st->stop) != STOP_NONE) {
+			pthread_mutex_unlock(&st->mu);
+			break;
+		}
+		suspend = st->suspend;
+		resize = st->resize;
+		st->resize = 0;
+		snap = st->shown;
+		memcpy(status, st->status, sizeof status);
+		if (st->tick != seen) {
+			seen = st->tick;
+			do_draw = 1;
+		}
+		pthread_mutex_unlock(&st->mu);
+		if (suspend) {
+			display_suspend(st, curses_up);
+			if (atomic_load(&st->stop) != STOP_NONE)
+				break;
+			seen = 0;
+			continue;
+		}
+		if (resize && curses_up)
+			fit_window();
+		if (curses_up && (do_draw || resize))
+			draw_curses(st, &snap, status);
+		else if (!curses_up && do_draw)
+			draw_text(&snap, st->account, status, &text_first);
+		if (!ready_sent) {
+			pthread_mutex_lock(&st->mu);
+			st->display_ready = 1;
+			pthread_cond_broadcast(&st->cv);
+			pthread_mutex_unlock(&st->mu);
+			ready_sent = 1;
+		}
+	}
+	/* The peer can close before the first wait returns. The map
+	 * still belongs on the screen, and on a redirected stdout.
+	 */
+	if (!ready_sent) {
+		pthread_mutex_lock(&st->mu);
+		snap = st->shown;
+		memcpy(status, st->status, sizeof status);
+		pthread_mutex_unlock(&st->mu);
+		if (curses_up)
+			draw_curses(st, &snap, status);
+		else
+			draw_text(&snap, st->account, status, &text_first);
+	}
+	if (curses_up)
+		endwin();
+	pthread_mutex_lock(&st->mu);
+	st->curses_ready = 1;
+	st->termios_ready = 1;
+	st->display_ready = 1;
+	pthread_cond_broadcast(&st->cv);
+	pthread_mutex_unlock(&st->mu);
+	return NULL;
+}
+
+/* 1 the thread should leave. 0 keep reading. A q replaces a
+ * failure already stored, so a quit typed as the peer closes
+ * still exits 0.
+ */
+static int handle_byte(struct play_state *st, unsigned char c)
+{
+	uint16_t id = 0;
+	int queued = 0;
+
+	if (c == 'q' || c == 'Q') {
+		request_stop(st, STOP_QUIT);
+		return 1;
+	}
+	if (c == 'l' || c == 'L')
+		id = (uint16_t)PROTO_ACTION_LEFT;
+	else if (c == 'r' || c == 'R')
+		id = (uint16_t)PROTO_ACTION_RIGHT;
+	else
 		return 0;
+	pthread_mutex_lock(&st->mu);
+	if (afforded(&st->shown, id) && st->qn < PLAY_QCAP) {
+		st->q[st->qt] = id;
+		st->qt = (st->qt + 1) % PLAY_QCAP;
+		st->qn++;
+		queued = 1;
 	}
-	buf[n] = '\0';
+	pthread_mutex_unlock(&st->mu);
+	if (queued)
+		wake_net(st);
 	return 0;
 }
 
-static void show_refused(const struct view_image *view, uint64_t account)
-{
-	printf("command refused\n\n");
-	print_map(view, account);
-	fflush(stdout);
-}
-
-/* One typed line. 0 handled it and the caller prompts again.
- * 1 the command was sent; the caller waits for the stream.
- * 2 quit. -1 the view failed. 3 is EOF, which quits without a line.
+/* Bytes already sitting in the terminal, without waiting. 1 means
+ * the input thread should exit.
  */
-static int take_command_line(int fd, uint64_t account, struct view_image *view)
+static int drain_keys(struct play_state *st)
 {
-	char line[32];
-	uint16_t id = 0;
-	int got;
-
-	got = read_command_line(line, sizeof line);
-	if (got < 0)
-		return -1;
-	if (got > 0)
-		return 3;
-	if (strcmp(line, "q") == 0 || strcmp(line, "Q") == 0) {
-		printf("end program\n");
-		fflush(stdout);
-		return 2;
-	}
-	if (strcmp(line, "r") == 0 || strcmp(line, "R") == 0)
-		id = GAME_ACTION_RIGHT;
-	else if (strcmp(line, "l") == 0 || strcmp(line, "L") == 0)
-		id = GAME_ACTION_LEFT;
-	if (id == 0 || !afforded(view, id)) {
-		show_refused(view, account);
-		return 0;
-	}
-	if (send_command(fd, account, id) != 0)
-		return -1;
-	return 1;
-}
-
-/* 0 the player quit or stdin is not a terminal. -1 the view failed.
- * A terminal reads the stream and the keyboard together. Silence
- * is a quiet world, not a failed command. A heartbeat has no reply.
- */
-static int play(int fd, uint64_t account, uint64_t expires_unix,
-		struct view_image *view)
-{
-	int64_t next_hb;
-	int need_prompt = 1;
-
-	print_map(view, account);
-	fflush(stdout);
-	if (!isatty(STDIN_FILENO))
-		return 0;
-	next_hb = heartbeat_deadline(expires_unix);
-	if (next_hb < 0)
-		return -1;
 	for (;;) {
-		struct pollfd pfd[2];
-		int64_t now;
-		int64_t left;
-		int timeout;
+		struct pollfd pfd;
+		unsigned char c;
+		ssize_t n;
 		int rc;
-		int got;
 
-		if (need_prompt) {
-			fputs("> ", stderr);
-			fflush(stderr);
-			need_prompt = 0;
-		}
-		now = mono_ms();
-		if (now < 0)
-			return -1;
-		if (now >= next_hb) {
-			if (send_heartbeat(fd) != 0)
-				return -1;
-			next_hb = now + GAME_HEARTBEAT_MS;
-			continue;
-		}
-		left = next_hb - now;
-		if (left > GAME_HEARTBEAT_MS)
-			left = GAME_HEARTBEAT_MS;
-		timeout = (int)left;
-		pfd[0].fd = STDIN_FILENO;
-		pfd[0].events = POLLIN;
-		pfd[0].revents = 0;
-		pfd[1].fd = fd;
-		pfd[1].events = POLLIN;
-		pfd[1].revents = 0;
-		rc = poll(pfd, 2, timeout);
+		pfd.fd = STDIN_FILENO;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		rc = poll(&pfd, 1, 0);
 		if (rc < 0) {
 			if (errno == EINTR)
 				continue;
-			return -1;
+			request_stop(st, STOP_FAIL);
+			return 1;
+		}
+		if (rc == 0)
+			return 0;
+		if (!(pfd.revents & POLLIN)) {
+			if (pfd.revents & POLLHUP)
+				request_stop(st, STOP_EOF);
+			return 1;
+		}
+		n = read(STDIN_FILENO, &c, 1);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			request_stop(st, STOP_FAIL);
+			return 1;
+		}
+		if (n == 0) {
+			request_stop(st, STOP_EOF);
+			return 1;
+		}
+		if (handle_byte(st, c))
+			return 1;
+	}
+}
+
+static void *input_main(void *arg)
+{
+	struct play_state *st = arg;
+
+	pthread_mutex_lock(&st->mu);
+	while (!st->curses_ready && atomic_load(&st->stop) == STOP_NONE)
+		pthread_cond_wait(&st->cv, &st->mu);
+	pthread_mutex_unlock(&st->mu);
+	if (st->termios_ok)
+		set_play_termios(&st->saved_termios);
+	pthread_mutex_lock(&st->mu);
+	st->termios_ready = 1;
+	pthread_cond_broadcast(&st->cv);
+	while (!st->display_ready && atomic_load(&st->stop) == STOP_NONE)
+		pthread_cond_wait(&st->cv, &st->mu);
+	pthread_mutex_unlock(&st->mu);
+	if (drain_keys(st))
+		goto done;
+
+	while (atomic_load(&st->stop) == STOP_NONE) {
+		struct pollfd pfd;
+		unsigned char c;
+		ssize_t n;
+		int rc;
+
+		pfd.fd = STDIN_FILENO;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		rc = poll(&pfd, 1, 100);
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			request_stop(st, STOP_FAIL);
+			break;
+		}
+		if (rc > 0 && (pfd.revents & POLLIN)) {
+			n = read(STDIN_FILENO, &c, 1);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				request_stop(st, STOP_FAIL);
+				break;
+			}
+			if (n == 0) {
+				request_stop(st, STOP_EOF);
+				break;
+			}
+			if (handle_byte(st, c))
+				break;
+			continue;
+		}
+		if (atomic_load(&st->stop) != STOP_NONE)
+			break;
+		if (rc == 0)
+			continue;
+		if (pfd.revents & (POLLERR | POLLNVAL)) {
+			request_stop(st, STOP_FAIL);
+			break;
+		}
+		if (pfd.revents & POLLHUP) {
+			request_stop(st, STOP_EOF);
+			break;
+		}
+	}
+	drain_keys(st);
+done:
+	pthread_mutex_lock(&st->mu);
+	st->termios_ready = 1;
+	st->display_ready = 1;
+	pthread_cond_broadcast(&st->cv);
+	pthread_mutex_unlock(&st->mu);
+	return NULL;
+}
+
+static void drain_wake(int fd)
+{
+	char sink[64];
+
+	for (;;) {
+		ssize_t n = read(fd, sink, sizeof sink);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (n == 0)
+			break;
+	}
+}
+
+static void publish_view(struct play_state *st, const struct view_image *live,
+			 int got)
+{
+	pthread_mutex_lock(&st->mu);
+	if (got == 1) {
+		st->shown = *live;
+		st->status[0] = '\0';
+	} else {
+		snprintf(st->status, sizeof st->status, "command refused");
+	}
+	st->tick++;
+	pthread_cond_signal(&st->cv);
+	pthread_mutex_unlock(&st->mu);
+}
+
+static void close_play_fd(struct play_state *st)
+{
+	if (st->fd < 0)
+		return;
+	close(st->fd);
+	st->fd = -1;
+	if (st->fd_owner != NULL)
+		*st->fd_owner = -1;
+}
+
+/* The socket, COMMAND frames, and HEARTBEAT frames belong to this
+ * thread. A snapshot is published only when take_snapshot kept it.
+ */
+static void *network_main(void *arg)
+{
+	struct play_state *st = arg;
+	struct view_image live;
+	int64_t next_hb;
+
+	live = st->shown;
+	next_hb = heartbeat_deadline(st->expires_unix);
+	if (next_hb < 0) {
+		request_stop(st, STOP_FAIL);
+		close_play_fd(st);
+		return NULL;
+	}
+	while (atomic_load(&st->stop) == STOP_NONE) {
+		struct pollfd pfd[2];
+		int64_t now;
+		int64_t left;
+		int wait_ms;
+		int rc;
+		uint16_t cmd = 0;
+		int have_cmd = 0;
+
+		now = mono_ms();
+		if (now < 0) {
+			request_stop(st, STOP_FAIL);
+			break;
+		}
+		if (now >= next_hb) {
+			if (send_heartbeat(st->fd) != 0) {
+				request_stop(st, STOP_FAIL);
+				break;
+			}
+			next_hb = now + GAME_HEARTBEAT_MS;
+			continue;
+		}
+		pthread_mutex_lock(&st->mu);
+		if (st->qn > 0) {
+			cmd = st->q[st->qh];
+			st->qh = (st->qh + 1) % PLAY_QCAP;
+			st->qn--;
+			have_cmd = 1;
+		}
+		pthread_mutex_unlock(&st->mu);
+		if (have_cmd) {
+			if (afforded(&live, cmd) &&
+			    send_command(st->fd, st->account, cmd) != 0) {
+				request_stop(st, STOP_FAIL);
+				break;
+			}
+			continue;
+		}
+		left = next_hb - now;
+		if (left > 200)
+			left = 200;
+		if (left < 1)
+			left = 1;
+		wait_ms = (int)left;
+		pfd[0].fd = st->fd;
+		pfd[0].events = POLLIN;
+		pfd[0].revents = 0;
+		pfd[1].fd = st->wake_r;
+		pfd[1].events = POLLIN;
+		pfd[1].revents = 0;
+		rc = poll(pfd, 2, wait_ms);
+		if (atomic_load(&st->stop) != STOP_NONE)
+			break;
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			request_stop(st, STOP_FAIL);
+			break;
 		}
 		if (rc == 0)
 			continue;
-		/* A quit typed as the peer closes still exits 0. The
-		 * socket is read after the line so that close is not
-		 * reported as a failed view.
-		 */
-		if (pfd[0].revents & (POLLERR | POLLNVAL))
-			return -1;
-		if (pfd[0].revents & POLLIN) {
-			got = take_command_line(fd, account, view);
-			if (got < 0)
-				return -1;
-			if (got == 2 || got == 3)
-				return 0;
-			if (got == 0)
-				need_prompt = 1;
-		} else if (pfd[0].revents & POLLHUP) {
-			return 0;
+		if (pfd[1].revents & POLLIN)
+			drain_wake(st->wake_r);
+		if (pfd[0].revents & (POLLERR | POLLNVAL)) {
+			request_stop(st, STOP_FAIL);
+			break;
 		}
-		if (pfd[1].revents & (POLLERR | POLLNVAL))
-			return -1;
-		if (pfd[1].revents & (POLLIN | POLLHUP)) {
-			got = take_frame(fd, view);
-			if (got < 0)
-				return -1;
-			if (got == 2) {
-				show_refused(view, account);
-				need_prompt = 1;
-			} else if (got == 1) {
-				printf("\n");
-				print_map(view, account);
-				fflush(stdout);
-				need_prompt = 1;
+		if (pfd[0].revents & (POLLIN | POLLHUP)) {
+			int got = take_frame(st->fd, &live);
+
+			if (got < 0) {
+				request_stop(st, STOP_FAIL);
+				break;
+			}
+			if (got == 0)
+				continue;
+			publish_view(st, &live, got);
+		}
+	}
+	close_play_fd(st);
+	return NULL;
+}
+
+static void handle_tstp(struct play_state *st)
+{
+	sigset_t tstp;
+
+	pthread_mutex_lock(&st->mu);
+	if (atomic_load(&st->stop) != STOP_NONE) {
+		pthread_mutex_unlock(&st->mu);
+		return;
+	}
+	st->suspend = 1;
+	st->suspend_ready = 0;
+	pthread_cond_broadcast(&st->cv);
+	while (!st->suspend_ready && atomic_load(&st->stop) == STOP_NONE)
+		pthread_cond_wait(&st->cv, &st->mu);
+	pthread_mutex_unlock(&st->mu);
+	if (atomic_load(&st->stop) != STOP_NONE)
+		return;
+	sigemptyset(&tstp);
+	sigaddset(&tstp, SIGTSTP);
+	pthread_sigmask(SIG_UNBLOCK, &tstp, NULL);
+	raise(SIGTSTP);
+	pthread_sigmask(SIG_BLOCK, &tstp, NULL);
+	if (st->termios_ok)
+		set_play_termios(&st->saved_termios);
+	pthread_mutex_lock(&st->mu);
+	st->suspend = 0;
+	st->resize = 1;
+	pthread_cond_broadcast(&st->cv);
+	pthread_mutex_unlock(&st->mu);
+}
+
+static void *signal_main(void *arg)
+{
+	struct play_state *st = arg;
+	sigset_t set;
+
+	sigemptyset(&set);
+	sigaddset(&set, SIGINT);
+	sigaddset(&set, SIGTERM);
+	sigaddset(&set, SIGHUP);
+	sigaddset(&set, SIGWINCH);
+	sigaddset(&set, SIGTSTP);
+	while (atomic_load(&st->stop) == STOP_NONE) {
+		int sig = 0;
+
+		if (sigwait(&set, &sig) != 0) {
+			request_stop(st, STOP_FAIL);
+			break;
+		}
+		if (atomic_load(&st->stop) != STOP_NONE)
+			break;
+		if (sig == SIGWINCH) {
+			pthread_mutex_lock(&st->mu);
+			st->resize = 1;
+			pthread_cond_signal(&st->cv);
+			pthread_mutex_unlock(&st->mu);
+			continue;
+		}
+		if (sig == SIGTSTP) {
+			handle_tstp(st);
+			continue;
+		}
+		request_stop(st, STOP_SIGNAL);
+		break;
+	}
+	drain_kick();
+	return NULL;
+}
+
+static void play_state_finish(struct play_state *st)
+{
+	if (st == NULL)
+		return;
+	if (st->curses_started && !isendwin())
+		endwin();
+	if (st->termios_ok)
+		tcsetattr(STDIN_FILENO, TCSANOW, &st->saved_termios);
+	if (st->mask_set)
+		pthread_sigmask(SIG_SETMASK, &st->old_mask, NULL);
+	if (st->wake_r >= 0)
+		close(st->wake_r);
+	if (st->wake_w >= 0)
+		close(st->wake_w);
+	if (st->cv_ok)
+		pthread_cond_destroy(&st->cv);
+	if (st->mu_ok)
+		pthread_mutex_destroy(&st->mu);
+	free(st);
+}
+
+/* 0 the player quit or stdin is not a terminal. -1 the view failed.
+ * Login has already applied the first snapshot. A terminal then
+ * starts the signal, display, input, and network threads. A
+ * redirected stdout keeps the text map; a terminal draws it with
+ * ncurses. Silence is a quiet world, not a failed command.
+ */
+static int play(int *fd_io, uint64_t account, uint64_t expires_unix,
+		const struct view_image *view, const char *username,
+		const char *gamename)
+{
+	struct play_state *st;
+	pthread_t sig_thread;
+	pthread_t disp_thread;
+	pthread_t input_thread;
+	pthread_t net_thread;
+	sigset_t block;
+	int wake[2];
+	int have_sig = 0;
+	int have_disp = 0;
+	int have_input = 0;
+	int have_net = 0;
+	int started = 0;
+	int why;
+	int rc;
+
+	if (!isatty(STDIN_FILENO)) {
+		print_map(view, account);
+		fflush(stdout);
+		return 0;
+	}
+	st = calloc(1, sizeof *st);
+	if (st == NULL)
+		return -1;
+	st->wake_r = -1;
+	st->wake_w = -1;
+	st->fd = *fd_io;
+	st->fd_owner = fd_io;
+	st->account = account;
+	st->expires_unix = expires_unix;
+	st->shown = *view;
+	st->tick = 1;
+	atomic_init(&st->stop, STOP_NONE);
+	if (username == NULL)
+		username = "";
+	if (gamename == NULL)
+		gamename = "";
+	snprintf(st->username, sizeof st->username, "%s", username);
+	snprintf(st->gamename, sizeof st->gamename, "%s", gamename);
+	if (pthread_mutex_init(&st->mu, NULL) != 0) {
+		free(st);
+		return -1;
+	}
+	st->mu_ok = 1;
+	if (pthread_cond_init(&st->cv, NULL) != 0) {
+		play_state_finish(st);
+		return -1;
+	}
+	st->cv_ok = 1;
+	if (pipe2(wake, O_CLOEXEC | O_NONBLOCK) != 0) {
+		play_state_finish(st);
+		return -1;
+	}
+	st->wake_r = wake[0];
+	st->wake_w = wake[1];
+	if (tcgetattr(STDIN_FILENO, &st->saved_termios) != 0) {
+		play_state_finish(st);
+		return -1;
+	}
+	st->termios_ok = 1;
+	sigemptyset(&block);
+	sigaddset(&block, SIGINT);
+	sigaddset(&block, SIGTERM);
+	sigaddset(&block, SIGHUP);
+	sigaddset(&block, SIGWINCH);
+	sigaddset(&block, SIGTSTP);
+	if (pthread_sigmask(SIG_BLOCK, &block, &st->old_mask) != 0) {
+		play_state_finish(st);
+		return -1;
+	}
+	st->mask_set = 1;
+	if (pthread_create(&sig_thread, NULL, signal_main, st) == 0) {
+		st->sig_thread = sig_thread;
+		st->have_sig = 1;
+		have_sig = 1;
+		if (pthread_create(&disp_thread, NULL, display_main, st) == 0) {
+			have_disp = 1;
+			if (pthread_create(&input_thread, NULL, input_main,
+					   st) == 0) {
+				have_input = 1;
+				if (pthread_create(&net_thread, NULL,
+						   network_main, st) == 0) {
+					have_net = 1;
+					started = 1;
+				}
 			}
 		}
 	}
+	if (!started)
+		request_stop(st, STOP_FAIL);
+	if (have_input)
+		pthread_join(input_thread, NULL);
+	if (have_net)
+		pthread_join(net_thread, NULL);
+	if (have_disp)
+		pthread_join(disp_thread, NULL);
+	if (have_sig)
+		pthread_join(sig_thread, NULL);
+	why = atomic_load(&st->stop);
+	if (started && why == STOP_QUIT) {
+		rc = 0;
+	} else if (started && (why == STOP_EOF || why == STOP_SIGNAL)) {
+		rc = 0;
+	} else {
+		rc = -1;
+	}
+	play_state_finish(st);
+	if (rc == 0 && why == STOP_QUIT) {
+		printf("end program\n");
+		fflush(stdout);
+	}
+	return rc;
 }
 
 static int password_text_ok(const char *text)
@@ -1819,6 +2528,8 @@ int main(int argc, char **argv)
 	char home[PATH_MAX];
 	char password[21];
 	char username_buf[21];
+	char shown_user[21];
+	char shown_game[33];
 	char game_host[256];
 	uint8_t key[PROTO_TOKEN_BYTES];
 	struct client_session session;
@@ -1974,6 +2685,21 @@ int main(int argc, char **argv)
 		explicit_bzero(key, sizeof key);
 		return 1;
 	}
+	memset(shown_user, 0, sizeof shown_user);
+	memset(shown_game, 0, sizeof shown_game);
+	if (username != NULL)
+		snprintf(shown_user, sizeof shown_user, "%s", username);
+	if (rows != NULL) {
+		size_t gi;
+
+		for (gi = 0; gi < list_n; gi++) {
+			if (rows[gi].id == catalog_id) {
+				snprintf(shown_game, sizeof shown_game, "%s",
+					 rows[gi].name);
+				break;
+			}
+		}
+	}
 	free(rows);
 	explicit_bzero(username_buf, sizeof username_buf);
 	status = client_session_open(&session, game_host, game_port, key, home);
@@ -1995,8 +2721,8 @@ int main(int argc, char **argv)
 	fflush(stdout);
 	fflush(stderr);
 	if (read_view(session.fd, &view) != 0 ||
-	    play(session.fd, session.account_id, session.expires_unix,
-		 &view) != 0) {
+	    play(&session.fd, session.account_id, session.expires_unix,
+		 &view, shown_user, shown_game) != 0) {
 		fprintf(stderr, "game: view failed\n");
 		client_session_close(&session);
 		return 1;
