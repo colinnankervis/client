@@ -259,6 +259,7 @@ static int ruleset3_fits(const struct view_image *view)
 	return 1;
 }
 
+/*
 static int material_at(const struct view_image *view, int32_t x, int32_t y)
 {
 	uint32_t i;
@@ -269,6 +270,7 @@ static int material_at(const struct view_image *view, int32_t x, int32_t y)
 	}
 	return -1;
 }
+*/
 
 /* One glyph. This body wins, then another body, then a one-digit
  * scenery id, then a one-digit material. Up is +y, so y 9 is the
@@ -277,22 +279,32 @@ static int material_at(const struct view_image *view, int32_t x, int32_t y)
 static char ruleset3_glyph(const struct view_image *view, uint64_t account,
 			   int32_t x, int32_t y)
 {
+	/*
 	int digit;
 	int material;
+	*/
 
 	if (self_here(view, account, x, y))
 		return '@';
 	if (other_body(view, account, x, y))
 		return '*';
+
+/* comment out scenery digits, replace with whitespace
 	digit = scenery_digit(view, x, y);
 	if (digit >= 0 && digit <= 9)
 		return (char)('0' + digit);
 	if (digit > 9)
 		return '?';
+
 	material = material_at(view, x, y);
 	if (material >= 0 && material <= 9)
 		return (char)('0' + material);
-	return '?';
+	return '?'; 
+*/
+
+
+	return ' ';
+
 }
 
 static int ruleset3_draw(char *dst, size_t cap, const struct view_image *view,
