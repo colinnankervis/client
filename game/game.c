@@ -7,15 +7,19 @@
  * three text lines, not a proto_frame. The game port is still the
  * session library: LGN1, then the daemon's view HELLO. A game name
  * is not placed on that frame. After the account line this process
- * reads the first snapshot and its action list. Later snapshots
- * arrive when the map generation changes. A snapshot is applied only
- * when its generation is newer. On a terminal, one thread draws the
- * view, one reads r, l, and q, and one owns the socket. q prints
+ * reads the first snapshot and its action list. The snapshot's
+ * ruleset id selects the drawing and the keys. Id 1 is ruleset1,
+ * one row and r and l. Id 3 is ruleset3, the 10 by 10 grid and
+ * w a s d. Later snapshots arrive when the map
+ * generation changes and keep that same id. A snapshot is applied
+ * only when its generation is newer. On a terminal, one thread draws
+ * the view, one reads the keys, and one owns the socket. q prints
  * "end program" and exits. A heartbeat goes out on its own; a move
  * does not refresh the server expiry.
  */
 
 #include "session/session.h"
+#include "game/ruleset.h"
 #include "login/login.h"
 #include "view/view.h"
 #include "queue/queue.h"
@@ -1273,65 +1277,6 @@ enum {
 _Static_assert(PROTO_ACTION_RIGHT == GAME_ACTION_RIGHT, "RIGHT id");
 _Static_assert(PROTO_ACTION_LEFT == GAME_ACTION_LEFT, "LEFT id");
 
-struct view_image {
-	struct proto_map_cell cells[PROTO_VIEW_MAX_CELLS];
-	struct proto_map_object objects[PROTO_VIEW_MAX_OBJECTS];
-	uint16_t actions[PROTO_VIEW_MAX_ACTIONS];
-	uint32_t cell_count;
-	uint32_t object_count;
-	uint32_t action_count;
-	uint64_t generation;
-	int have_generation;
-};
-
-/* A player body is PROTO_PLAYER_OBJECT_BASE plus the account.
- * Scenery ids from a map file stay below that base.
- */
-static int is_body(const struct proto_map_object *obj)
-{
-	return obj->object_id >= PROTO_PLAYER_OBJECT_BASE;
-}
-
-static uint64_t body_id(uint64_t account)
-{
-	if (account == 0 || account >= PROTO_PLAYER_OBJECT_BASE)
-		return 0;
-	return PROTO_PLAYER_OBJECT_BASE + account;
-}
-
-/* A drawn cell is one digit wide. A body may share a cell. A wider
- * scenery id or coordinate is refused.
- */
-static int view_fits(const struct view_image *view)
-{
-	uint32_t i;
-	uint32_t j;
-
-	for (i = 0; i < view->cell_count; i++) {
-		if (view->cells[i].x < 0 || view->cells[i].x > 9 ||
-		    view->cells[i].y < 0 || view->cells[i].y > 9 ||
-		    view->cells[i].material_id > 9)
-			return 0;
-	}
-	for (i = 0; i < view->object_count; i++) {
-		if (view->objects[i].x < 0 || view->objects[i].x > 9 ||
-		    view->objects[i].y < 0 || view->objects[i].y > 9)
-			return 0;
-		if (is_body(&view->objects[i]))
-			continue;
-		if (view->objects[i].object_id > 9)
-			return 0;
-		for (j = 0; j < i; j++) {
-			if (is_body(&view->objects[j]))
-				continue;
-			if (view->objects[i].x == view->objects[j].x &&
-			    view->objects[i].y == view->objects[j].y)
-				return 0;
-		}
-	}
-	return 1;
-}
-
 /* Cells, objects, then the action list. 0 stored a drawable view.
  * -1 is a bad view, including an id or coordinate past one digit.
  * The action ids are consumed even when this generation is not applied.
@@ -1340,11 +1285,17 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 			      struct view_image *view)
 {
 	struct proto_view_actions acts;
+	const struct ruleset_client *rules;
 	size_t id_bytes;
 	size_t pad;
 	uint16_t ignore;
 
 	memset(view, 0, sizeof *view);
+	if (snap->reserved != 0)
+		return -1;
+	rules = ruleset_for_id(snap->ruleset_id);
+	if (rules == NULL)
+		return -1;
 	if (snap->cell_count > PROTO_VIEW_MAX_CELLS ||
 	    snap->object_count > PROTO_VIEW_MAX_OBJECTS)
 		return -1;
@@ -1374,8 +1325,9 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 			return -1;
 	}
 	view->action_count = acts.count;
-	if (!view_fits(view))
+	if (rules->fits != NULL && !rules->fits(view))
 		return -1;
+	view->ruleset_id = snap->ruleset_id;
 	return 0;
 }
 
@@ -1388,6 +1340,8 @@ static int take_snapshot(int fd, const struct proto_view_snapshot *snap,
 	struct view_image next;
 
 	if (read_snapshot_body(fd, snap, &next) != 0)
+		return -1;
+	if (live->have_generation && snap->ruleset_id != live->ruleset_id)
 		return -1;
 	if (live->have_generation && snap->generation <= live->generation)
 		return 0;
@@ -1431,6 +1385,7 @@ static int take_frame(int fd, struct view_image *view)
 
 static int read_view(int fd, struct view_image *view)
 {
+	memset(view, 0, sizeof *view);
 	if (take_frame(fd, view) != 1)
 		return -1;
 	return 0;
@@ -1512,173 +1467,24 @@ static int64_t heartbeat_deadline(uint64_t expires_unix)
 	return now + GAME_HEARTBEAT_MS;
 }
 
-/* Scenery on this cell, as one digit. -1 when the cell has none. */
-static int scenery_digit(const struct view_image *view, int32_t x, int32_t y)
+static int render_view(const struct ruleset_client *rules, char *dst, size_t cap,
+		       const struct view_image *view, uint64_t account)
 {
-	uint32_t i;
-
-	for (i = 0; i < view->object_count; i++) {
-		if (is_body(&view->objects[i]))
-			continue;
-		if (view->objects[i].x == x && view->objects[i].y == y)
-			return (int)view->objects[i].object_id;
-	}
-	return -1;
-}
-
-static int self_here(const struct view_image *view, uint64_t account,
-		     int32_t x, int32_t y)
-{
-	uint64_t self = body_id(account);
-	uint32_t i;
-
-	if (self == 0)
-		return 0;
-	for (i = 0; i < view->object_count; i++) {
-		if (view->objects[i].object_id == self &&
-		    view->objects[i].x == x && view->objects[i].y == y)
-			return 1;
-	}
-	return 0;
-}
-
-static int other_body(const struct view_image *view, uint64_t account,
-		      int32_t x, int32_t y)
-{
-	uint64_t self = body_id(account);
-	uint32_t i;
-
-	for (i = 0; i < view->object_count; i++) {
-		if (!is_body(&view->objects[i]))
-			continue;
-		if (view->objects[i].object_id == self)
-			continue;
-		if (view->objects[i].x == x && view->objects[i].y == y)
-			return 1;
-	}
-	return 0;
-}
-
-/* The middle object line is scenery. '@' on the bottom line is this
- * account's body. '*' on the top line is some other body. Several
- * bodies may share a cell; the mark is presence, not a count.
- */
-struct text_buf {
-	char *data;
-	size_t len;
-	size_t cap;
-};
-
-static void text_putc(struct text_buf *b, char c)
-{
-	if (b->len + 1 < b->cap)
-		b->data[b->len++] = c;
-}
-
-static void text_puts(struct text_buf *b, const char *s)
-{
-	while (*s != '\0')
-		text_putc(b, *s++);
-}
-
-static void text_put_dec(struct text_buf *b, int sign, unsigned mag)
-{
-	char tmp[16];
-	int k;
-
-	if (sign)
-		k = snprintf(tmp, sizeof tmp, "-%u", mag);
-	else
-		k = snprintf(tmp, sizeof tmp, "%u", mag);
-	if (k > 0)
-		text_puts(b, tmp);
-}
-
-static void text_put_i32(struct text_buf *b, int32_t n)
-{
-	if (n < 0)
-		text_put_dec(b, 1, (unsigned)(-(int64_t)n));
-	else
-		text_put_dec(b, 0, (unsigned)n);
-}
-
-static void format_rule(struct text_buf *b, uint32_t ncells)
-{
-	uint32_t i;
-
-	text_putc(b, '+');
-	for (i = 0; i < ncells; i++)
-		text_puts(b, "---+");
-	text_putc(b, '\n');
-}
-
-static int format_map(char *dst, size_t cap, const struct view_image *view,
-		      uint64_t account)
-{
-	struct text_buf b;
-	uint32_t i;
-	int row;
-
-	b.data = dst;
-	b.len = 0;
-	b.cap = cap;
-	for (i = 0; i < view->cell_count; i++) {
-		if (i != 0)
-			text_putc(&b, ' ');
-		text_put_i32(&b, view->cells[i].x);
-		text_putc(&b, ',');
-		text_put_i32(&b, view->cells[i].y);
-	}
-	text_putc(&b, '\n');
-	format_rule(&b, view->cell_count);
-	text_putc(&b, '|');
-	for (i = 0; i < view->cell_count; i++) {
-		text_putc(&b, ' ');
-		text_put_dec(&b, 0, view->cells[i].material_id);
-		text_puts(&b, " |");
-	}
-	text_putc(&b, '\n');
-	format_rule(&b, view->cell_count);
-	for (row = 0; row < 3; row++) {
-		text_putc(&b, '|');
-		for (i = 0; i < view->cell_count; i++) {
-			int32_t x = view->cells[i].x;
-			int32_t y = view->cells[i].y;
-			int digit = -1;
-			int mark = 0;
-
-			if (row == 0)
-				mark = other_body(view, account, x, y);
-			else if (row == 1)
-				digit = scenery_digit(view, x, y);
-			else
-				mark = self_here(view, account, x, y);
-			if (row == 1 && digit >= 0) {
-				text_putc(&b, ' ');
-				text_put_i32(&b, digit);
-				text_puts(&b, " |");
-			} else if (row != 1 && mark) {
-				text_puts(&b, row == 0 ? " * |" : " @ |");
-			} else {
-				text_puts(&b, "   |");
-			}
-		}
-		text_putc(&b, '\n');
-	}
-	format_rule(&b, view->cell_count);
-	if (b.len + 1 >= b.cap)
+	if (rules == NULL || rules->draw == NULL)
 		return -1;
-	dst[b.len] = '\0';
-	return 0;
+	return rules->draw(dst, cap, view, account);
 }
 
-static void print_map(const struct view_image *view, uint64_t account)
+/* 0 wrote the ruleset's image. -1 the ruleset refused the buffer. */
+static int print_map(const struct ruleset_client *rules,
+		     const struct view_image *view, uint64_t account)
 {
 	char image[65536];
 
-	if (format_map(image, sizeof image, view, account) != 0)
-		return;
+	if (render_view(rules, image, sizeof image, view, account) != 0)
+		return -1;
 	fputs(image, stdout);
+	return 0;
 }
 
 static int afforded(const struct view_image *view, uint16_t id)
@@ -1721,6 +1527,7 @@ struct play_state {
 	uint64_t expires_unix;
 	char username[21];
 	char gamename[33];
+	const struct ruleset_client *rules;
 	struct view_image shown;
 	char status[32];
 	uint64_t tick;
@@ -1820,7 +1627,7 @@ static void draw_curses(const struct play_state *st,
 	int cols;
 	int lines;
 
-	if (format_map(image, sizeof image, view, st->account) != 0)
+	if (render_view(st->rules, image, sizeof image, view, st->account) != 0)
 		return;
 	cols = COLS;
 	lines = LINES;
@@ -1861,14 +1668,15 @@ static void draw_curses(const struct play_state *st,
 /* The text map is what a redirected stdout still shows. A terminal
  * uses the same characters inside ncurses.
  */
-static void draw_text(const struct view_image *view, uint64_t account,
+static void draw_text(const struct ruleset_client *rules,
+		      const struct view_image *view, uint64_t account,
 		      const char *status, int *text_first)
 {
 	if (status != NULL && status[0] != '\0')
 		printf("%s\n\n", status);
 	else if (!*text_first)
 		printf("\n");
-	print_map(view, account);
+	print_map(rules, view, account);
 	fflush(stdout);
 	fputs("> ", stderr);
 	fflush(stderr);
@@ -1964,7 +1772,8 @@ static void *display_main(void *arg)
 		if (curses_up && (do_draw || resize))
 			draw_curses(st, &snap, status);
 		else if (!curses_up && do_draw)
-			draw_text(&snap, st->account, status, &text_first);
+			draw_text(st->rules, &snap, st->account, status,
+				  &text_first);
 		if (!ready_sent) {
 			pthread_mutex_lock(&st->mu);
 			st->display_ready = 1;
@@ -1984,7 +1793,8 @@ static void *display_main(void *arg)
 		if (curses_up)
 			draw_curses(st, &snap, status);
 		else
-			draw_text(&snap, st->account, status, &text_first);
+			draw_text(st->rules, &snap, st->account, status,
+				  &text_first);
 	}
 	if (curses_up)
 		endwin();
@@ -2010,11 +1820,8 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		request_stop(st, STOP_QUIT);
 		return 1;
 	}
-	if (c == 'l' || c == 'L')
-		id = (uint16_t)PROTO_ACTION_LEFT;
-	else if (c == 'r' || c == 'R')
-		id = (uint16_t)PROTO_ACTION_RIGHT;
-	else
+	if (st->rules == NULL || st->rules->map_key == NULL ||
+	    !st->rules->map_key(c, &id))
 		return 0;
 	pthread_mutex_lock(&st->mu);
 	if (afforded(&st->shown, id) && st->qn < PLAY_QCAP) {
@@ -2388,6 +2195,7 @@ static int play(int *fd_io, uint64_t account, uint64_t expires_unix,
 		const struct view_image *view, const char *username,
 		const char *gamename)
 {
+	const struct ruleset_client *rules;
 	struct play_state *st;
 	pthread_t sig_thread;
 	pthread_t disp_thread;
@@ -2403,8 +2211,12 @@ static int play(int *fd_io, uint64_t account, uint64_t expires_unix,
 	int why;
 	int rc;
 
+	rules = ruleset_for_id(view->ruleset_id);
+	if (rules == NULL || rules->draw == NULL || rules->map_key == NULL)
+		return -1;
 	if (!isatty(STDIN_FILENO)) {
-		print_map(view, account);
+		if (print_map(rules, view, account) != 0)
+			return -1;
 		fflush(stdout);
 		return 0;
 	}
@@ -2418,6 +2230,7 @@ static int play(int *fd_io, uint64_t account, uint64_t expires_unix,
 	st->account = account;
 	st->expires_unix = expires_unix;
 	st->shown = *view;
+	st->rules = rules;
 	st->tick = 1;
 	atomic_init(&st->stop, STOP_NONE);
 	if (username == NULL)

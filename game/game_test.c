@@ -361,6 +361,7 @@ static void write_zero_view(int fd)
 
 	memset(&snap, 0, sizeof snap);
 	memset(&acts, 0, sizeof acts);
+	snap.ruleset_id = 1;
 	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
 	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
 }
@@ -458,6 +459,7 @@ static void put_body(struct proto_map_object *obj, uint64_t account, int32_t x)
 
 /* Two cells, (0,0) then (1,0), then objects in the given order, then
  * the action ids. generation is the snapshot's generation.
+ * ruleset_id 1 is ruleset1.
  */
 static void write_cast(int fd, uint64_t generation,
 		       const struct proto_map_object *objects, uint32_t nobj,
@@ -474,6 +476,7 @@ static void write_cast(int fd, uint64_t generation,
 	memset(&acts, 0, sizeof acts);
 	memset(cells, 0, sizeof cells);
 	snap.generation = generation;
+	snap.ruleset_id = 1;
 	snap.cell_count = 2;
 	snap.object_count = nobj;
 	cells[0].x = 0;
@@ -507,6 +510,83 @@ static void write_board(int fd, uint64_t generation, int32_t object_x,
 	put_scenery(&object, object_x);
 	write_cast(fd, generation, &object, 1, ids, nids);
 }
+
+/* ruleset3: the 100 cells (x, y) for x and y in 0..9, material 1.
+ * y increases in the outer loop. The drawer places cells by coordinate.
+ */
+static void write_grid10(int fd, uint64_t generation,
+			 const struct proto_map_object *objects, uint32_t nobj,
+			 const uint16_t *ids, uint32_t nids)
+{
+	struct proto_view_snapshot snap;
+	struct proto_view_actions acts;
+	struct proto_map_cell cells[100];
+	uint16_t pad = 0;
+	size_t id_bytes;
+	size_t pad_n;
+	int x;
+	int y;
+	uint32_t i;
+
+	memset(&snap, 0, sizeof snap);
+	memset(&acts, 0, sizeof acts);
+	memset(cells, 0, sizeof cells);
+	snap.generation = generation;
+	snap.ruleset_id = 3;
+	snap.cell_count = 100;
+	snap.object_count = nobj;
+	i = 0;
+	for (y = 0; y < 10; y++) {
+		for (x = 0; x < 10; x++) {
+			cells[i].x = x;
+			cells[i].y = y;
+			cells[i].material_id = 1;
+			i++;
+		}
+	}
+	acts.count = nids;
+	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
+	check(write_all(fd, cells, sizeof cells) == 0, "write 10x10 cells");
+	if (nobj != 0)
+		check(write_all(fd, objects, (size_t)nobj * sizeof objects[0]) == 0,
+		      "write 10x10 objects");
+	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
+	if (nids == 0)
+		return;
+	id_bytes = (size_t)nids * sizeof ids[0];
+	check(write_all(fd, ids, id_bytes) == 0, "write 10x10 action ids");
+	pad_n = (4u - (id_bytes % 4u)) % 4u;
+	if (pad_n != 0)
+		check(write_all(fd, &pad, pad_n) == 0, "write 10x10 action pad");
+}
+
+/* Material 1. This body is at (0,0). y 9 is the top row. */
+static const char grid_home[] =
+	"9 1111111111\n"
+	"8 1111111111\n"
+	"7 1111111111\n"
+	"6 1111111111\n"
+	"5 1111111111\n"
+	"4 1111111111\n"
+	"3 1111111111\n"
+	"2 1111111111\n"
+	"1 1111111111\n"
+	"0 @111111111\n"
+	"  0123456789\n";
+
+/* The body stepped to (1,0). */
+static const char grid_east[] =
+	"9 1111111111\n"
+	"8 1111111111\n"
+	"7 1111111111\n"
+	"6 1111111111\n"
+	"5 1111111111\n"
+	"4 1111111111\n"
+	"3 1111111111\n"
+	"2 1111111111\n"
+	"1 1111111111\n"
+	"0 1@11111111\n"
+	"  0123456789\n";
 
 static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
 			  uint16_t action_id)
@@ -1503,7 +1583,9 @@ done:
  * 5 and 6 are counts above the maximum. 7 is the two-cell map and
  * closes without a command. 8 is a coordinate past one digit.
  * 9 and 10 are the body sharing (0,0) with scenery, in either order.
- * 11 adds another body on that cell.
+ * 11 adds another body on that cell. 12 is ruleset id 0. 13 is a
+ * non-zero snapshot reserved field. 14 is ruleset id 3, the 10 by 10
+ * grid. Drawn ruleset1 maps use ruleset id 1.
  */
 static void test_web_session(int kind)
 {
@@ -1638,6 +1720,7 @@ static void test_web_session(int kind)
 		struct proto_view_snapshot snap;
 
 		memset(&snap, 0, sizeof snap);
+		snap.ruleset_id = 1;
 		snap.cell_count = PROTO_VIEW_MAX_CELLS + 1;
 		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
 			       &snap, sizeof snap);
@@ -1647,6 +1730,7 @@ static void test_web_session(int kind)
 
 		memset(&snap, 0, sizeof snap);
 		memset(&acts, 0, sizeof acts);
+		snap.ruleset_id = 1;
 		acts.count = PROTO_VIEW_MAX_ACTIONS + 1;
 		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
 			       &snap, sizeof snap);
@@ -1688,6 +1772,7 @@ static void test_web_session(int kind)
 		memset(&snap, 0, sizeof snap);
 		memset(&acts, 0, sizeof acts);
 		memset(&cell, 0, sizeof cell);
+		snap.ruleset_id = 1;
 		snap.cell_count = 1;
 		cell.x = 10;
 		cell.y = 0;
@@ -1697,10 +1782,35 @@ static void test_web_session(int kind)
 		check(write_all(game_fd, &cell, sizeof cell) == 0, "write wide cell");
 		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
 			       &acts, sizeof acts);
+	} else if (kind == 12 || kind == 13) {
+		struct proto_view_snapshot snap;
+		struct proto_view_actions acts;
+
+		memset(&snap, 0, sizeof snap);
+		memset(&acts, 0, sizeof acts);
+		if (kind == 13) {
+			snap.ruleset_id = 1;
+			snap.reserved = 1;
+		}
+		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
+			       &snap, sizeof snap);
+		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
+			       &acts, sizeof acts);
+	} else if (kind == 14) {
+		struct proto_map_object body;
+		uint16_t ids[4];
+
+		ids[0] = (uint16_t)PROTO_ACTION_W;
+		ids[1] = (uint16_t)PROTO_ACTION_A;
+		ids[2] = (uint16_t)PROTO_ACTION_S;
+		ids[3] = (uint16_t)PROTO_ACTION_D;
+		put_body(&body, account, 0);
+		write_grid10(game_fd, 1, &body, 1, ids, 4);
 	} else {
 		write_zero_view(game_fd);
 	}
-	if (kind == 0 || kind == 7 || kind == 9 || kind == 10 || kind == 11) {
+	if (kind == 0 || kind == 7 || kind == 9 || kind == 10 || kind == 11 ||
+	    kind == 14) {
 		uint8_t sink;
 		ssize_t got;
 
@@ -1737,6 +1847,15 @@ static void test_web_session(int kind)
 		check(n > 0 && (size_t)n < sizeof expect && strcmp(cap.out, expect) == 0,
 		      what);
 		check(strcmp(cap.err, "account 8\n") == 0, "map stderr account");
+	} else if (kind == 14) {
+		char expect[512];
+		int n;
+
+		n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", grid_home);
+		check(cap.status == 0, "ruleset3 exits 0");
+		check(n > 0 && (size_t)n < sizeof expect && strcmp(cap.out, expect) == 0,
+		      "ruleset3 grid");
+		check(strcmp(cap.err, "account 8\n") == 0, "ruleset3 stderr");
 	} else {
 		check(cap.status == 1, "view failure exits 1");
 		check(strcmp(cap.out, "account 8 game 16\n") == 0, "view failure account");
@@ -2355,7 +2474,8 @@ static void check_transcript(const struct captured *cap, const char *body,
  * silence, then q. 3 is a pushed generation with no command.
  * 4 repeats generation 1, which is ignored, then applies generation 2.
  * 5 is QUEUE_FULL, which ends the view. 6 moves the body and leaves
- * scenery 1 where it is.
+ * scenery 1 where it is. 7 is ruleset3: r sends nothing, d steps
+ * east, and the 10 by 10 grid is redrawn.
  */
 static void test_play(int kind)
 {
@@ -2473,6 +2593,16 @@ static void test_play(int kind)
 		put_body(&objs[0], account, 0);
 		put_scenery(&objs[1], 0);
 		write_cast(game_fd, 1, objs, 2, both, 2);
+	} else if (kind == 7) {
+		struct proto_map_object body;
+		uint16_t ids[4];
+
+		ids[0] = (uint16_t)PROTO_ACTION_W;
+		ids[1] = (uint16_t)PROTO_ACTION_A;
+		ids[2] = (uint16_t)PROTO_ACTION_S;
+		ids[3] = (uint16_t)PROTO_ACTION_D;
+		put_body(&body, account, 0);
+		write_grid10(game_fd, 1, &body, 1, ids, 4);
 	} else if (kind == 0) {
 		write_board(game_fd, 1, 0, right_only, 1);
 	} else {
@@ -2488,6 +2618,43 @@ static void test_play(int kind)
 			check(0, "play local refuse");
 			goto done;
 		}
+	}
+	if (kind == 7) {
+		struct proto_map_object body;
+
+		if (write_fd_all(master, "r\n") != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "d\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play ruleset3 east");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D);
+		put_body(&body, account, 1);
+		write_grid10(game_fd, 2, &body, 1, NULL, 0);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    write_fd_all(master, "q\n") != 0) {
+			check(0, "play ruleset3 quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play ruleset3 client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play ruleset3 closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play ruleset3 child");
+		finished = 1;
+		snprintf(transcript, sizeof transcript, "%s\n%send program\n",
+			 grid_home, grid_east);
+		check(cap.status == 0, "play ruleset3 exits 0");
+		check_transcript(&cap, transcript, "play ruleset3 transcript");
+		check(strstr(cap.err, "game: view failed\n") == NULL,
+		      "play ruleset3 stays up");
+		goto done;
 	}
 	if (kind == 3 || kind == 4) {
 		if (kind == 4)
@@ -2704,6 +2871,9 @@ int main(int argc, char **argv)
 	test_web_session(9);
 	test_web_session(10);
 	test_web_session(11);
+	test_web_session(12);
+	test_web_session(13);
+	test_web_session(14);
 	test_play(0);
 	test_play(1);
 	test_play(2);
@@ -2711,6 +2881,7 @@ int main(int argc, char **argv)
 	test_play(4);
 	test_play(5);
 	test_play(6);
+	test_play(7);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);
