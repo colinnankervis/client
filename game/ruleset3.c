@@ -1,10 +1,10 @@
-/* ruleset1 draws one row in wire order and maps r and l to RIGHT
- * and LEFT. ruleset3 draws the 10 by 10 grid and maps w a s d to
- * up, left, down, and right. Snapshot id 1 is the name "ruleset1".
- * Snapshot id 3 is the name "ruleset3".
+/* ruleset3. A 10 by 10 grid. A cell shows this body, another body,
+ * a one-digit scenery id, or the cell's material id. w a s d map
+ * to up, left, down, and right. The only exported symbol is
+ * client_ruleset3_export. docs/architecture/ruleset.md.
  */
 
-#include "game/ruleset.h"
+#include "game/ruleset3.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -60,52 +60,6 @@ static uint64_t body_id(uint64_t account)
 	return PROTO_PLAYER_OBJECT_BASE + account;
 }
 
-/* A drawn cell is one digit wide. A body may share a cell. A wider
- * scenery id or coordinate is refused.
- */
-static int ruleset1_fits(const struct view_image *view)
-{
-	uint32_t i;
-	uint32_t j;
-
-	for (i = 0; i < view->cell_count; i++) {
-		if (view->cells[i].x < 0 || view->cells[i].x > 9 ||
-		    view->cells[i].y < 0 || view->cells[i].y > 9 ||
-		    view->cells[i].material_id > 9)
-			return 0;
-	}
-	for (i = 0; i < view->object_count; i++) {
-		if (view->objects[i].x < 0 || view->objects[i].x > 9 ||
-		    view->objects[i].y < 0 || view->objects[i].y > 9)
-			return 0;
-		if (is_body(&view->objects[i]))
-			continue;
-		if (view->objects[i].object_id > 9)
-			return 0;
-		for (j = 0; j < i; j++) {
-			if (is_body(&view->objects[j]))
-				continue;
-			if (view->objects[i].x == view->objects[j].x &&
-			    view->objects[i].y == view->objects[j].y)
-				return 0;
-		}
-	}
-	return 1;
-}
-
-static int scenery_digit(const struct view_image *view, int32_t x, int32_t y)
-{
-	uint32_t i;
-
-	for (i = 0; i < view->object_count; i++) {
-		if (is_body(&view->objects[i]))
-			continue;
-		if (view->objects[i].x == x && view->objects[i].y == y)
-			return (int)view->objects[i].object_id;
-	}
-	return -1;
-}
-
 static int self_here(const struct view_image *view, uint64_t account,
 		     int32_t x, int32_t y)
 {
@@ -139,91 +93,17 @@ static int other_body(const struct view_image *view, uint64_t account,
 	return 0;
 }
 
-static void format_rule(struct text_buf *b, uint32_t ncells)
+static int scenery_digit(const struct view_image *view, int32_t x, int32_t y)
 {
 	uint32_t i;
 
-	text_putc(b, '+');
-	for (i = 0; i < ncells; i++)
-		text_puts(b, "---+");
-	text_putc(b, '\n');
-}
-
-/* The middle object line is scenery. '@' on the bottom line is this
- * account's body. '*' on the top line is some other body. Several
- * bodies may share a cell; the mark is presence, not a count.
- */
-static int ruleset1_draw(char *dst, size_t cap, const struct view_image *view,
-			 uint64_t account)
-{
-	struct text_buf b;
-	uint32_t i;
-	int row;
-
-	b.data = dst;
-	b.len = 0;
-	b.cap = cap;
-	for (i = 0; i < view->cell_count; i++) {
-		if (i != 0)
-			text_putc(&b, ' ');
-		text_put_i32(&b, view->cells[i].x);
-		text_putc(&b, ',');
-		text_put_i32(&b, view->cells[i].y);
+	for (i = 0; i < view->object_count; i++) {
+		if (is_body(&view->objects[i]))
+			continue;
+		if (view->objects[i].x == x && view->objects[i].y == y)
+			return (int)view->objects[i].object_id;
 	}
-	text_putc(&b, '\n');
-	format_rule(&b, view->cell_count);
-	text_putc(&b, '|');
-	for (i = 0; i < view->cell_count; i++) {
-		text_putc(&b, ' ');
-		text_put_dec(&b, 0, view->cells[i].material_id);
-		text_puts(&b, " |");
-	}
-	text_putc(&b, '\n');
-	format_rule(&b, view->cell_count);
-	for (row = 0; row < 3; row++) {
-		text_putc(&b, '|');
-		for (i = 0; i < view->cell_count; i++) {
-			int32_t x = view->cells[i].x;
-			int32_t y = view->cells[i].y;
-			int digit = -1;
-			int mark = 0;
-
-			if (row == 0)
-				mark = other_body(view, account, x, y);
-			else if (row == 1)
-				digit = scenery_digit(view, x, y);
-			else
-				mark = self_here(view, account, x, y);
-			if (row == 1 && digit >= 0) {
-				text_putc(&b, ' ');
-				text_put_i32(&b, digit);
-				text_puts(&b, " |");
-			} else if (row != 1 && mark) {
-				text_puts(&b, row == 0 ? " * |" : " @ |");
-			} else {
-				text_puts(&b, "   |");
-			}
-		}
-		text_putc(&b, '\n');
-	}
-	format_rule(&b, view->cell_count);
-	if (b.len + 1 >= b.cap)
-		return -1;
-	dst[b.len] = '\0';
-	return 0;
-}
-
-static int ruleset1_map_key(unsigned char key, uint16_t *action_id)
-{
-	if (key == 'l' || key == 'L') {
-		*action_id = (uint16_t)PROTO_ACTION_LEFT;
-		return 1;
-	}
-	if (key == 'r' || key == 'R') {
-		*action_id = (uint16_t)PROTO_ACTION_RIGHT;
-		return 1;
-	}
-	return 0;
+	return -1;
 }
 
 /* Every pair (x, y) for x and y in 0..9, once each. An object must
@@ -340,30 +220,16 @@ static int ruleset3_map_key(unsigned char key, uint16_t *action_id)
 	return 0;
 }
 
-static const struct ruleset_client rulesets[] = {
-	{
-		.name = "ruleset1",
-		.id = 1,
-		.draw = ruleset1_draw,
-		.map_key = ruleset1_map_key,
-		.fits = ruleset1_fits
-	},
-	{
-		.name = "ruleset3",
-		.id = 3,
-		.draw = ruleset3_draw,
-		.map_key = ruleset3_map_key,
-		.fits = ruleset3_fits
-	}
+static const struct ruleset_client ruleset3_export = {
+	CLIENT_RULESET_VERSION,
+	"ruleset3",
+	3,
+	ruleset3_draw,
+	ruleset3_map_key,
+	ruleset3_fits
 };
 
-const struct ruleset_client *ruleset_for_id(uint32_t id)
+const struct ruleset_client *client_ruleset3_export(void)
 {
-	size_t i;
-
-	for (i = 0; i < sizeof rulesets / sizeof rulesets[0]; i++) {
-		if (rulesets[i].id == id)
-			return &rulesets[i];
-	}
-	return NULL;
+	return &ruleset3_export;
 }

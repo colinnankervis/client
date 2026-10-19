@@ -1,13 +1,11 @@
-/* ruleset1 draws one row in wire order and maps r and l to RIGHT
- * and LEFT. ruleset3 draws the 10 by 10 grid and maps w a s d to
- * up, left, down, and right. Snapshot id 1 is the name "ruleset1".
- * Snapshot id 3 is the name "ruleset3".
+/* ruleset1. One row in wire order. r and l map to RIGHT and LEFT.
+ * The only exported symbol is client_ruleset1_export.
+ * docs/architecture/ruleset.md.
  */
 
 #include "game/ruleset.h"
 
 #include <stdio.h>
-#include <string.h>
 
 struct text_buf {
 	char *data;
@@ -226,156 +224,16 @@ static int ruleset1_map_key(unsigned char key, uint16_t *action_id)
 	return 0;
 }
 
-/* Every pair (x, y) for x and y in 0..9, once each. An object must
- * sit on that grid. The client does not apply the move.
- */
-static int ruleset3_fits(const struct view_image *view)
-{
-	unsigned char seen[10 * 10];
-	uint32_t i;
-
-	if (view->cell_count != 100)
-		return 0;
-	memset(seen, 0, sizeof seen);
-	for (i = 0; i < view->cell_count; i++) {
-		int32_t x = view->cells[i].x;
-		int32_t y = view->cells[i].y;
-		unsigned slot;
-
-		if (x < 0 || y < 0 || x >= 10 || y >= 10)
-			return 0;
-		slot = (unsigned)y * 10u + (unsigned)x;
-		if (seen[slot])
-			return 0;
-		seen[slot] = 1;
-	}
-	for (i = 0; i < view->object_count; i++) {
-		int32_t x = view->objects[i].x;
-		int32_t y = view->objects[i].y;
-
-		if (x < 0 || y < 0 || x >= 10 || y >= 10)
-			return 0;
-	}
-	return 1;
-}
-
-/*
-static int material_at(const struct view_image *view, int32_t x, int32_t y)
-{
-	uint32_t i;
-
-	for (i = 0; i < view->cell_count; i++) {
-		if (view->cells[i].x == x && view->cells[i].y == y)
-			return (int)view->cells[i].material_id;
-	}
-	return -1;
-}
-*/
-
-/* One glyph. This body wins, then another body, then a one-digit
- * scenery id, then a one-digit material. Up is +y, so y 9 is the
- * first row.
- */
-static char ruleset3_glyph(const struct view_image *view, uint64_t account,
-			   int32_t x, int32_t y)
-{
-	/*
-	int digit;
-	int material;
-	*/
-
-	if (self_here(view, account, x, y))
-		return '@';
-	if (other_body(view, account, x, y))
-		return '*';
-
-/* comment out scenery digits, replace with whitespace
-	digit = scenery_digit(view, x, y);
-	if (digit >= 0 && digit <= 9)
-		return (char)('0' + digit);
-	if (digit > 9)
-		return '?';
-
-	material = material_at(view, x, y);
-	if (material >= 0 && material <= 9)
-		return (char)('0' + material);
-	return '?'; 
-*/
-
-
-	return ' ';
-
-}
-
-static int ruleset3_draw(char *dst, size_t cap, const struct view_image *view,
-			 uint64_t account)
-{
-	struct text_buf b;
-	int y;
-	int x;
-
-	b.data = dst;
-	b.len = 0;
-	b.cap = cap;
-	for (y = 9; y >= 0; y--) {
-		text_put_i32(&b, y);
-		text_putc(&b, ' ');
-		for (x = 0; x < 10; x++)
-			text_putc(&b, ruleset3_glyph(view, account, x, y));
-		text_putc(&b, '\n');
-	}
-	text_puts(&b, "  0123456789\n");
-	if (b.len + 1 >= b.cap)
-		return -1;
-	dst[b.len] = '\0';
-	return 0;
-}
-
-static int ruleset3_map_key(unsigned char key, uint16_t *action_id)
-{
-	if (key == 'w' || key == 'W') {
-		*action_id = (uint16_t)PROTO_ACTION_W;
-		return 1;
-	}
-	if (key == 'a' || key == 'A') {
-		*action_id = (uint16_t)PROTO_ACTION_A;
-		return 1;
-	}
-	if (key == 's' || key == 'S') {
-		*action_id = (uint16_t)PROTO_ACTION_S;
-		return 1;
-	}
-	if (key == 'd' || key == 'D') {
-		*action_id = (uint16_t)PROTO_ACTION_D;
-		return 1;
-	}
-	return 0;
-}
-
-static const struct ruleset_client rulesets[] = {
-	{
-		.name = "ruleset1",
-		.id = 1,
-		.draw = ruleset1_draw,
-		.map_key = ruleset1_map_key,
-		.fits = ruleset1_fits
-	},
-	{
-		.name = "ruleset3",
-		.id = 3,
-		.draw = ruleset3_draw,
-		.map_key = ruleset3_map_key,
-		.fits = ruleset3_fits
-	}
+static const struct ruleset_client ruleset1_export = {
+	CLIENT_RULESET_VERSION,
+	"ruleset1",
+	1,
+	ruleset1_draw,
+	ruleset1_map_key,
+	ruleset1_fits
 };
 
-const struct ruleset_client *ruleset_for_id(uint32_t id)
+const struct ruleset_client *client_ruleset1_export(void)
 {
-	size_t i;
-
-	for (i = 0; i < sizeof rulesets / sizeof rulesets[0]; i++) {
-		if (rulesets[i].id == id)
-			return &rulesets[i];
-	}
-	return NULL;
+	return &ruleset1_export;
 }
