@@ -19,7 +19,7 @@
  */
 
 #include "session/session.h"
-#include "game/ruleset.h"
+#include "game/ruleset3.h"
 #include "login/login.h"
 #include "view/view.h"
 #include "queue/queue.h"
@@ -1276,6 +1276,30 @@ enum {
 
 _Static_assert(PROTO_ACTION_RIGHT == GAME_ACTION_RIGHT, "RIGHT id");
 _Static_assert(PROTO_ACTION_LEFT == GAME_ACTION_LEFT, "LEFT id");
+
+/* The linked libraries are named here. A library that is not linked
+ * is not called, and its snapshot id has no presentation.
+ */
+static const struct ruleset_client *ruleset_for_id(uint32_t id)
+{
+	const struct ruleset_client *offer[2];
+	int i;
+
+	offer[0] = client_ruleset1_export();
+	offer[1] = client_ruleset3_export();
+	for (i = 0; i < 2; i++) {
+		const struct ruleset_client *rules = offer[i];
+
+		if (rules == NULL || rules->version != CLIENT_RULESET_VERSION)
+			continue;
+		if (rules->name == NULL || rules->draw == NULL ||
+		    rules->map_key == NULL || rules->fits == NULL)
+			continue;
+		if (rules->id == id)
+			return rules;
+	}
+	return NULL;
+}
 
 /* Cells, objects, then the action list. 0 stored a drawable view.
  * -1 is a bad view, including an id or coordinate past one digit.

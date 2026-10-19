@@ -1,11 +1,14 @@
-/* Client presentation for a ruleset.
+/* Presentation contract for a client ruleset.
  *
- * The snapshot carries ruleset_id, not the name. 0 names no ruleset.
- * 1 is the name "ruleset1". 3 is the name "ruleset3". This table
- * maps that name to a draw
- * function and a key-to-action mapper. It does not load a map, apply
- * a command, or decide which actions are legal. Those stay on the
- * server. The ACTIONS list is what the client may send.
+ * The simulation contract stays in protocol rulesets/ruleset1.h.
+ * This header does not redefine struct sim_ruleset. A ruleset
+ * includes this header. The UNIX framework does not define a
+ * second copy. docs/architecture/ruleset.md.
+ *
+ * The snapshot carries ruleset_id, not the name. 0 names no
+ * ruleset. 1 is ruleset1. 3 is ruleset3. Registration is the
+ * explicit export. There is no constructor and no linker-only
+ * table.
  */
 
 #ifndef GAME_RULESET_H
@@ -15,6 +18,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+#define CLIENT_RULESET_VERSION 1u
 
 struct view_image {
 	struct proto_map_cell cells[PROTO_VIEW_MAX_CELLS];
@@ -42,6 +47,7 @@ typedef int (*ruleset_map_fn)(unsigned char key, uint16_t *action_id);
 typedef int (*ruleset_fits_fn)(const struct view_image *view);
 
 struct ruleset_client {
+	uint32_t version;
 	const char *name;
 	uint32_t id;
 	ruleset_draw_fn draw;
@@ -49,7 +55,6 @@ struct ruleset_client {
 	ruleset_fits_fn fits;
 };
 
-/* NULL when the id names no entry. */
-const struct ruleset_client *ruleset_for_id(uint32_t id);
+const struct ruleset_client *client_ruleset1_export(void);
 
 #endif
