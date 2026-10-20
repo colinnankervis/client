@@ -511,12 +511,12 @@ static void write_board(int fd, uint64_t generation, int32_t object_x,
 	write_cast(fd, generation, &object, 1, ids, nids);
 }
 
-/* ruleset3: the 100 cells (x, y) for x and y in 0..9, material 1.
+/* The 100 cells (x, y) for x and y in 0..9, material 1.
  * y increases in the outer loop. The drawer places cells by coordinate.
  */
-static void write_grid10(int fd, uint64_t generation,
-			 const struct proto_map_object *objects, uint32_t nobj,
-			 const uint16_t *ids, uint32_t nids)
+static void write_grid_as(int fd, uint64_t generation, uint32_t ruleset_id,
+			  const struct proto_map_object *objects, uint32_t nobj,
+			  const uint16_t *ids, uint32_t nids)
 {
 	struct proto_view_snapshot snap;
 	struct proto_view_actions acts;
@@ -532,7 +532,7 @@ static void write_grid10(int fd, uint64_t generation,
 	memset(&acts, 0, sizeof acts);
 	memset(cells, 0, sizeof cells);
 	snap.generation = generation;
-	snap.ruleset_id = 3;
+	snap.ruleset_id = ruleset_id;
 	snap.cell_count = 100;
 	snap.object_count = nobj;
 	i = 0;
@@ -558,6 +558,13 @@ static void write_grid10(int fd, uint64_t generation,
 	pad_n = (4u - (id_bytes % 4u)) % 4u;
 	if (pad_n != 0)
 		check(write_all(fd, &pad, pad_n) == 0, "write 10x10 action pad");
+}
+
+static void write_grid10(int fd, uint64_t generation,
+			 const struct proto_map_object *objects, uint32_t nobj,
+			 const uint16_t *ids, uint32_t nids)
+{
+	write_grid_as(fd, generation, 3, objects, nobj, ids, nids);
 }
 
 /* Material 1. This body is at (0,0). y 9 is the top row. */
@@ -1585,7 +1592,8 @@ done:
  * 9 and 10 are the body sharing (0,0) with scenery, in either order.
  * 11 adds another body on that cell. 12 is ruleset id 0. 13 is a
  * non-zero snapshot reserved field. 14 is ruleset id 3, the 10 by 10
- * grid. Drawn ruleset1 maps use ruleset id 1.
+ * grid. 15 is ruleset id 4, the same grid. Drawn ruleset1 maps
+ * use ruleset id 1.
  */
 static void test_web_session(int kind)
 {
@@ -1806,11 +1814,21 @@ static void test_web_session(int kind)
 		ids[3] = (uint16_t)PROTO_ACTION_D;
 		put_body(&body, account, 0);
 		write_grid10(game_fd, 1, &body, 1, ids, 4);
+	} else if (kind == 15) {
+		struct proto_map_object body;
+		uint16_t ids[4];
+
+		ids[0] = (uint16_t)PROTO_ACTION_W;
+		ids[1] = (uint16_t)PROTO_ACTION_A;
+		ids[2] = (uint16_t)PROTO_ACTION_S;
+		ids[3] = (uint16_t)PROTO_ACTION_D;
+		put_body(&body, account, 0);
+		write_grid_as(game_fd, 1, 4, &body, 1, ids, 4);
 	} else {
 		write_zero_view(game_fd);
 	}
 	if (kind == 0 || kind == 7 || kind == 9 || kind == 10 || kind == 11 ||
-	    kind == 14) {
+	    kind == 14 || kind == 15) {
 		uint8_t sink;
 		ssize_t got;
 
@@ -1856,6 +1874,15 @@ static void test_web_session(int kind)
 		check(n > 0 && (size_t)n < sizeof expect && strcmp(cap.out, expect) == 0,
 		      "ruleset3 grid");
 		check(strcmp(cap.err, "account 8\n") == 0, "ruleset3 stderr");
+	} else if (kind == 15) {
+		char expect[512];
+		int n;
+
+		n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", grid_home);
+		check(cap.status == 0, "ruleset4 exits 0");
+		check(n > 0 && (size_t)n < sizeof expect && strcmp(cap.out, expect) == 0,
+		      "ruleset4 grid");
+		check(strcmp(cap.err, "account 8\n") == 0, "ruleset4 stderr");
 	} else {
 		check(cap.status == 1, "view failure exits 1");
 		check(strcmp(cap.out, "account 8 game 16\n") == 0, "view failure account");
@@ -2475,7 +2502,8 @@ static void check_transcript(const struct captured *cap, const char *body,
  * 4 repeats generation 1, which is ignored, then applies generation 2.
  * 5 is QUEUE_FULL, which ends the view. 6 moves the body and leaves
  * scenery 1 where it is. 7 is ruleset3: r sends nothing, d steps
- * east, and the 10 by 10 grid is redrawn.
+ * east, and the 10 by 10 grid is redrawn. 8 is the same play on
+ * ruleset id 4.
  */
 static void test_play(int kind)
 {
@@ -2603,6 +2631,16 @@ static void test_play(int kind)
 		ids[3] = (uint16_t)PROTO_ACTION_D;
 		put_body(&body, account, 0);
 		write_grid10(game_fd, 1, &body, 1, ids, 4);
+	} else if (kind == 8) {
+		struct proto_map_object body;
+		uint16_t ids[4];
+
+		ids[0] = (uint16_t)PROTO_ACTION_W;
+		ids[1] = (uint16_t)PROTO_ACTION_A;
+		ids[2] = (uint16_t)PROTO_ACTION_S;
+		ids[3] = (uint16_t)PROTO_ACTION_D;
+		put_body(&body, account, 0);
+		write_grid_as(game_fd, 1, 4, &body, 1, ids, 4);
 	} else if (kind == 0) {
 		write_board(game_fd, 1, 0, right_only, 1);
 	} else {
@@ -2654,6 +2692,43 @@ static void test_play(int kind)
 		check_transcript(&cap, transcript, "play ruleset3 transcript");
 		check(strstr(cap.err, "game: view failed\n") == NULL,
 		      "play ruleset3 stays up");
+		goto done;
+	}
+	if (kind == 8) {
+		struct proto_map_object body;
+
+		if (write_fd_all(master, "r\n") != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "d\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play ruleset4 east");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D);
+		put_body(&body, account, 1);
+		write_grid_as(game_fd, 2, 4, &body, 1, NULL, 0);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    write_fd_all(master, "q\n") != 0) {
+			check(0, "play ruleset4 quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play ruleset4 client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play ruleset4 closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play ruleset4 child");
+		finished = 1;
+		snprintf(transcript, sizeof transcript, "%s\n%send program\n",
+			 grid_home, grid_east);
+		check(cap.status == 0, "play ruleset4 exits 0");
+		check_transcript(&cap, transcript, "play ruleset4 transcript");
+		check(strstr(cap.err, "game: view failed\n") == NULL,
+		      "play ruleset4 stays up");
 		goto done;
 	}
 	if (kind == 3 || kind == 4) {
@@ -2874,6 +2949,7 @@ int main(int argc, char **argv)
 	test_web_session(12);
 	test_web_session(13);
 	test_web_session(14);
+	test_web_session(15);
 	test_play(0);
 	test_play(1);
 	test_play(2);
@@ -2882,6 +2958,7 @@ int main(int argc, char **argv)
 	test_play(5);
 	test_play(6);
 	test_play(7);
+	test_play(8);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

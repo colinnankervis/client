@@ -44,12 +44,15 @@ Design
 - Each ruleset lives in its own static library. That library
   exports only its `client_rulesetN_export` function. ruleset1
   exports `client_ruleset1_export` and no other symbol. ruleset3
-  exports `client_ruleset3_export` and no other symbol.
-  `game/ruleset3.h` declares that function and includes
-  `game/ruleset.h`. It does not define a second struct.
+  exports `client_ruleset3_export` and no other symbol. ruleset4
+  exports `client_ruleset4_export` and no other symbol.
+  `game/ruleset3.h` and `game/ruleset4.h` each declare their
+  function and include `game/ruleset.h`. They do not define a
+  second struct.
 
 The snapshot carries a small id, not the name. 0 names no ruleset.
-1 is ruleset1. 3 is ruleset3. HELLO does not carry the id.
+1 is ruleset1. 3 is ruleset3. 4 is ruleset4. HELLO does not carry
+the id.
 
 
 ruleset1
@@ -70,6 +73,15 @@ cell shows its material id. `w`, `a`, `s`, and `d` map to W, A, S,
 and D. The library is `build/libruleset3.a`, built from
 `game/ruleset3.c`. `game/ruleset3_space.c` is the same grid with a
 space for an empty cell. It is not linked.
+
+
+ruleset4
+--------
+
+`client_ruleset4_export` returns the presentation for snapshot id 4.
+The picture and the keys are the same as ruleset3: the 10 by 10
+grid, and `w`, `a`, `s`, and `d`. The library is
+`build/libruleset4.a`, built from `game/ruleset4.c`.
 
 
 Out of scope

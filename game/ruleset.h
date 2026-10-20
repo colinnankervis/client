@@ -6,7 +6,8 @@
  * second copy. docs/architecture/ruleset.md.
  *
  * The snapshot carries ruleset_id, not the name. 0 names no
- * ruleset. 1 is ruleset1. 3 is ruleset3. Registration is the
+ * ruleset. 1 is ruleset1. 3 is ruleset3. 4 is ruleset4.
+ * Registration is the
  * explicit export. There is no constructor and no linker-only
  * table.
  */

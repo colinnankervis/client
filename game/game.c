@@ -9,8 +9,8 @@
  * is not placed on that frame. After the account line this process
  * reads the first snapshot and its action list. The snapshot's
  * ruleset id selects the drawing and the keys. Id 1 is ruleset1,
- * one row and r and l. Id 3 is ruleset3, the 10 by 10 grid and
- * w a s d. Later snapshots arrive when the map
+ * one row and r and l. Id 3 is ruleset3 and id 4 is ruleset4, the
+ * 10 by 10 grid and w a s d. Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
  * only when its generation is newer. On a terminal, one thread draws
  * the view, one reads the keys, and one owns the socket. q prints
@@ -20,6 +20,7 @@
 
 #include "session/session.h"
 #include "game/ruleset3.h"
+#include "game/ruleset4.h"
 #include "login/login.h"
 #include "view/view.h"
 #include "queue/queue.h"
@@ -1282,12 +1283,13 @@ _Static_assert(PROTO_ACTION_LEFT == GAME_ACTION_LEFT, "LEFT id");
  */
 static const struct ruleset_client *ruleset_for_id(uint32_t id)
 {
-	const struct ruleset_client *offer[2];
+	const struct ruleset_client *offer[3];
 	int i;
 
 	offer[0] = client_ruleset1_export();
 	offer[1] = client_ruleset3_export();
-	for (i = 0; i < 2; i++) {
+	offer[2] = client_ruleset4_export();
+	for (i = 0; i < 3; i++) {
 		const struct ruleset_client *rules = offer[i];
 
 		if (rules == NULL || rules->version != CLIENT_RULESET_VERSION)
