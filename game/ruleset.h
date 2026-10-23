@@ -6,10 +6,16 @@
  * second copy. docs/architecture/ruleset.md.
  *
  * The snapshot carries ruleset_id, not the name. 0 names no
- * ruleset. 1 is ruleset1. 3 is ruleset3. 4 is ruleset4.
- * Registration is the
- * explicit export. There is no constructor and no linker-only
- * table.
+ * ruleset. 5 is ruleset5, the presentation this tree links.
+ * Another id is another library and another offer. Registration
+ * is the explicit export. There is no constructor and no
+ * linker-only table.
+ *
+ * The framework fills sim_tick from the snapshot header. On
+ * ruleset5 it also fills the name table and the affordance sets
+ * that follow the objects. The sets kept are this account's.
+ * Result lines and the cargo flag are session notes. A later
+ * snapshot keeps them.
  */
 
 #ifndef GAME_RULESET_H
@@ -22,6 +28,27 @@
 
 #define CLIENT_RULESET_VERSION 1u
 
+/* Recent PROTO_VIEW_RESULT rows. The newest is the last. */
+#define VIEW_RESULT_CAP 8u
+
+struct view_name {
+	uint64_t object_id;
+	char text[PROTO_VIEW_NAME_MAX + 1];
+};
+
+struct view_result {
+	uint16_t action_id;
+	uint16_t result_code;
+	uint32_t detail;
+};
+
+/* One action from this account's published affordance set. */
+struct view_afford {
+	uint16_t action_id;
+	uint16_t target_count;
+	struct proto_afford_target targets[PROTO_MAP5_AFFORD_TARGETS];
+};
+
 struct view_image {
 	struct proto_map_cell cells[PROTO_VIEW_MAX_CELLS];
 	struct proto_map_object objects[PROTO_VIEW_MAX_OBJECTS];
@@ -32,6 +59,14 @@ struct view_image {
 	uint64_t generation;
 	int have_generation;
 	uint32_t ruleset_id;
+	uint64_t sim_tick;
+	struct view_name names[PROTO_VIEW_MAX_OBJECTS];
+	uint32_t name_count;
+	struct view_result results[VIEW_RESULT_CAP];
+	uint32_t result_count;
+	int holding_cargo;
+	struct view_afford affords[PROTO_MAP5_AFFORD_ACTIONS];
+	uint32_t afford_count;
 };
 
 /* 0 wrote a NUL-terminated image. -1 the buffer was too small. */
@@ -55,7 +90,5 @@ struct ruleset_client {
 	ruleset_map_fn map_key;
 	ruleset_fits_fn fits;
 };
-
-const struct ruleset_client *client_ruleset1_export(void);
 
 #endif

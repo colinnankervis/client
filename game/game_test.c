@@ -354,169 +354,243 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 	check(write_all(fd, msg, sizeof frame + n) == 0, "write view");
 }
 
-static void write_zero_view(int fd)
+/* One row of a plains pipe grid. A player at (px, py) is a.
+ * Scenery at (sx, 0) is ?. The player covers the scenery.
+ * A negative coordinate omits that object.
+ */
+static void plains_row(char *row, int y, int px, int py, int sx)
 {
-	struct proto_view_snapshot snap;
-	struct proto_view_actions acts;
+	int x;
 
-	memset(&snap, 0, sizeof snap);
-	memset(&acts, 0, sizeof acts);
-	snap.ruleset_id = 1;
-	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
-	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
+	row[0] = (char)('0' + y);
+	row[1] = ' ';
+	for (x = 0; x < 10; x++) {
+		char glyph = ' ';
+
+		if (sx == x && y == 0)
+			glyph = '?';
+		if (px == x && py == y)
+			glyph = 'a';
+		row[2 + x] = glyph;
+	}
+	row[12] = '\n';
+	row[13] = '\0';
 }
 
-static const char zero_map[] =
-	"\n"
-	"+\n"
-	"|\n"
-	"+\n"
-	"|\n"
-	"|\n"
-	"|\n"
-	"+\n";
+/* One ruleset5 pipe screen. afford includes its trailing newline.
+ * status NULL omits that line. 0 appended the screen.
+ */
+static int append_screen(char *dst, size_t cap, size_t *used,
+			 unsigned tick, int px, int py, int sx,
+			 const char *status, const char *afford)
+{
+	char row[16];
+	size_t n = *used;
+	int y;
+	int k;
 
-static const char left_map[] =
-	"0,0 1,0\n"
-	"+---+---+\n"
-	"| 1 | 2 |\n"
-	"+---+---+\n"
-	"|   |   |\n"
-	"| 1 |   |\n"
-	"|   |   |\n"
-	"+---+---+\n";
+	if (n >= cap)
+		return -1;
+	k = snprintf(dst + n, cap - n, "tick %u\n", tick);
+	if (k < 0 || n + (size_t)k >= cap)
+		return -1;
+	n += (size_t)k;
+	if (status != NULL && status[0] != '\0') {
+		k = snprintf(dst + n, cap - n, "%s\n", status);
+		if (k < 0 || n + (size_t)k >= cap)
+			return -1;
+		n += (size_t)k;
+	}
+	for (y = 9; y >= 0; y--) {
+		plains_row(row, y, px, py, sx);
+		if (n + 13 >= cap)
+			return -1;
+		memcpy(dst + n, row, 13);
+		n += 13;
+	}
+	k = snprintf(dst + n, cap - n,
+		     "  0123456789\n"
+		     "affordances\n"
+		     "%s"
+		     "results\n"
+		     "cargo: empty\n",
+		     afford);
+	if (k < 0 || n + (size_t)k >= cap)
+		return -1;
+	*used = n + (size_t)k;
+	dst[*used] = '\0';
+	return 0;
+}
 
-static const char right_map[] =
-	"0,0 1,0\n"
-	"+---+---+\n"
-	"| 1 | 2 |\n"
-	"+---+---+\n"
-	"|   |   |\n"
-	"|   | 1 |\n"
-	"|   |   |\n"
-	"+---+---+\n";
-
-/* Scenery 1 and this account's body share (0,0). */
-static const char home_map[] =
-	"0,0 1,0\n"
-	"+---+---+\n"
-	"| 1 | 2 |\n"
-	"+---+---+\n"
-	"|   |   |\n"
-	"| 1 |   |\n"
-	"| @ |   |\n"
-	"+---+---+\n";
-
-/* The body stepped to (1,0). Scenery 1 stayed. */
-static const char moved_map[] =
-	"0,0 1,0\n"
-	"+---+---+\n"
-	"| 1 | 2 |\n"
-	"+---+---+\n"
-	"|   |   |\n"
-	"| 1 |   |\n"
-	"|   | @ |\n"
-	"+---+---+\n";
-
-/* Another body shares (0,0) with the scenery. This body is at (1,0). */
-static const char crowd_map[] =
-	"0,0 1,0\n"
-	"+---+---+\n"
-	"| 1 | 2 |\n"
-	"+---+---+\n"
-	"| * |   |\n"
-	"| 1 |   |\n"
-	"|   | @ |\n"
-	"+---+---+\n";
+static void write_plains(int fd, uint64_t generation, uint64_t sim_tick,
+			 int player_x, int player_y, int scenery_x,
+			 const uint16_t *ids, uint32_t nids);
 
 static void check_account_out(const struct captured *cap, int quit, const char *what)
 {
-	char expect[256];
-	int n;
+	char expect[512];
+	size_t n = 0;
+	int k;
 
-	n = snprintf(expect, sizeof expect, "account 8 game 16\n%s%s", zero_map,
-		     quit ? "end program\n" : "");
-	check(n > 0 && (size_t)n < sizeof expect && strcmp(cap->out, expect) == 0,
-	      what);
+	k = snprintf(expect, sizeof expect, "account 8 game 16\n");
+	check(k > 0, "account expect");
+	if (k <= 0)
+		return;
+	n = (size_t)k;
+	if (append_screen(expect, sizeof expect, &n, 1, -1, -1, -1, NULL,
+			  "none\n") != 0) {
+		check(0, "account screen");
+		return;
+	}
+	if (quit) {
+		k = snprintf(expect + n, sizeof expect - n, "end program\n");
+		check(k > 0 && n + (size_t)k < sizeof expect, "account quit");
+		if (k <= 0 || n + (size_t)k >= sizeof expect)
+			return;
+	}
+	check(strcmp(cap->out, expect) == 0, what);
 }
 
-static void put_scenery(struct proto_map_object *obj, int32_t x)
+static void write_name_record(int fd, uint64_t object_id, const char *text)
 {
-	memset(obj, 0, sizeof *obj);
-	obj->object_id = 1;
-	obj->x = x;
-	obj->y = 0;
-}
-
-static void put_body(struct proto_map_object *obj, uint64_t account, int32_t x)
-{
-	memset(obj, 0, sizeof *obj);
-	obj->object_id = PROTO_PLAYER_OBJECT_BASE + account;
-	obj->x = x;
-	obj->y = 0;
-	obj->designation_id = 10;
-}
-
-/* Two cells, (0,0) then (1,0), then objects in the given order, then
- * the action ids. generation is the snapshot's generation.
- * ruleset_id 1 is ruleset1.
- */
-static void write_cast(int fd, uint64_t generation,
-		       const struct proto_map_object *objects, uint32_t nobj,
-		       const uint16_t *ids, uint32_t nids)
-{
-	struct proto_view_snapshot snap;
-	struct proto_view_actions acts;
-	struct proto_map_cell cells[2];
-	uint16_t pad = 0;
-	size_t id_bytes;
+	struct proto_view_name name;
+	unsigned char pad[4];
+	size_t len;
 	size_t pad_n;
 
-	memset(&snap, 0, sizeof snap);
-	memset(&acts, 0, sizeof acts);
-	memset(cells, 0, sizeof cells);
-	snap.generation = generation;
-	snap.ruleset_id = 1;
-	snap.cell_count = 2;
-	snap.object_count = nobj;
-	cells[0].x = 0;
-	cells[0].y = 0;
-	cells[0].material_id = 1;
-	cells[1].x = 1;
-	cells[1].y = 0;
-	cells[1].material_id = 2;
-	acts.count = nids;
-	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
-	check(write_all(fd, cells, sizeof cells) == 0, "write cells");
-	if (nobj != 0)
-		check(write_all(fd, objects, (size_t)nobj * sizeof objects[0]) == 0,
-		      "write objects");
-	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
-	if (nids == 0)
-		return;
-	id_bytes = (size_t)nids * sizeof ids[0];
-	check(write_all(fd, ids, id_bytes) == 0, "write action ids");
-	pad_n = (4u - (id_bytes % 4u)) % 4u;
+	memset(&name, 0, sizeof name);
+	memset(pad, 0, sizeof pad);
+	len = strlen(text);
+	name.object_id = object_id;
+	name.len = (uint16_t)len;
+	check(write_all(fd, &name, sizeof name) == 0, "write name");
+	if (len != 0)
+		check(write_all(fd, text, len) == 0, "write name bytes");
+	pad_n = (4u - (len % 4u)) % 4u;
 	if (pad_n != 0)
-		check(write_all(fd, &pad, pad_n) == 0, "write action pad");
+		check(write_all(fd, pad, pad_n) == 0, "write name pad");
 }
 
-/* Scenery object 1 at object_x, and the action ids. */
-static void write_board(int fd, uint64_t generation, int32_t object_x,
-			const uint16_t *ids, uint32_t nids)
+static void write_name_table(int fd, const uint64_t *ids, const char *const *texts,
+			     uint32_t count)
 {
-	struct proto_map_object object;
+	struct proto_view_names hdr;
+	uint32_t i;
 
-	put_scenery(&object, object_x);
-	write_cast(fd, generation, &object, 1, ids, nids);
+	memset(&hdr, 0, sizeof hdr);
+	hdr.count = count;
+	check(write_all(fd, &hdr, sizeof hdr) == 0, "write name table");
+	for (i = 0; i < count; i++)
+		write_name_record(fd, ids[i], texts[i]);
 }
 
-/* The 100 cells (x, y) for x and y in 0..9, material 1.
- * y increases in the outer loop. The drawer places cells by coordinate.
+static int afford_delta(uint16_t id, int32_t *dx, int32_t *dy)
+{
+	if (id == (uint16_t)PROTO_ACTION_W) {
+		*dx = 0;
+		*dy = 1;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_D) {
+		*dx = 1;
+		*dy = 0;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_S) {
+		*dx = 0;
+		*dy = -1;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_A) {
+		*dx = -1;
+		*dy = 0;
+		return 1;
+	}
+	return 0;
+}
+
+/* Affordance sets follow the name table. actor_id is the account.
+ * Each movement id in the action list is one target at the player's
+ * cell plus that delta. An actor with no movement id is omitted.
  */
-static void write_grid_as(int fd, uint64_t generation, uint32_t ruleset_id,
-			  const struct proto_map_object *objects, uint32_t nobj,
-			  const uint16_t *ids, uint32_t nids)
+static void write_affords(int fd, const struct proto_map_object *objects,
+			  uint32_t nobj, const uint16_t *ids, uint32_t nids)
+{
+	struct proto_view_affords hdr;
+	uint32_t players = 0;
+	uint32_t i;
+
+	for (i = 0; i < nobj; i++) {
+		uint32_t moves = 0;
+		uint32_t k;
+
+		if (objects[i].object_id < PROTO_PLAYER_OBJECT_BASE)
+			continue;
+		for (k = 0; k < nids; k++) {
+			int32_t dx;
+			int32_t dy;
+
+			if (afford_delta(ids[k], &dx, &dy))
+				moves++;
+		}
+		if (moves > 0)
+			players++;
+	}
+	memset(&hdr, 0, sizeof hdr);
+	hdr.actor_count = players;
+	check(write_all(fd, &hdr, sizeof hdr) == 0, "write affords");
+	for (i = 0; i < nobj; i++) {
+		struct proto_view_afford_actor actor;
+		uint32_t moves = 0;
+		uint32_t k;
+
+		if (objects[i].object_id < PROTO_PLAYER_OBJECT_BASE)
+			continue;
+		for (k = 0; k < nids; k++) {
+			int32_t dx;
+			int32_t dy;
+
+			if (afford_delta(ids[k], &dx, &dy))
+				moves++;
+		}
+		if (moves == 0)
+			continue;
+		memset(&actor, 0, sizeof actor);
+		actor.actor_id = objects[i].object_id - PROTO_PLAYER_OBJECT_BASE;
+		actor.action_count = (uint16_t)moves;
+		check(write_all(fd, &actor, sizeof actor) == 0, "write afford actor");
+		for (k = 0; k < nids; k++) {
+			struct proto_view_afford_action act;
+			struct proto_afford_target target;
+			int32_t dx;
+			int32_t dy;
+
+			if (!afford_delta(ids[k], &dx, &dy))
+				continue;
+			memset(&act, 0, sizeof act);
+			memset(&target, 0, sizeof target);
+			act.action_id = ids[k];
+			act.target_count = 1;
+			target.entity_id = 0;
+			target.x = objects[i].x + dx;
+			target.y = objects[i].y + dy;
+			check(write_all(fd, &act, sizeof act) == 0, "write afford action");
+			check(write_all(fd, &target, sizeof target) == 0,
+			      "write afford target");
+		}
+	}
+}
+
+/* One ruleset5 observation: cells, objects, the name table, the
+ * affordance sets, then actions. terrain[y][x] is the cell's
+ * terrain id. y is the outer index.
+ */
+static void write_ruleset5(int fd, uint64_t generation, uint64_t sim_tick,
+			   const uint32_t terrain[10][10],
+			   const struct proto_map_object *objects, uint32_t nobj,
+			   const uint16_t *ids, uint32_t nids,
+			   const uint64_t *name_ids, const char *const *names,
+			   uint32_t nnames)
 {
 	struct proto_view_snapshot snap;
 	struct proto_view_actions acts;
@@ -532,7 +606,8 @@ static void write_grid_as(int fd, uint64_t generation, uint32_t ruleset_id,
 	memset(&acts, 0, sizeof acts);
 	memset(cells, 0, sizeof cells);
 	snap.generation = generation;
-	snap.ruleset_id = ruleset_id;
+	snap.ruleset_id = 5;
+	snap.sim_tick = sim_tick;
 	snap.cell_count = 100;
 	snap.object_count = nobj;
 	i = 0;
@@ -540,60 +615,142 @@ static void write_grid_as(int fd, uint64_t generation, uint32_t ruleset_id,
 		for (x = 0; x < 10; x++) {
 			cells[i].x = x;
 			cells[i].y = y;
-			cells[i].material_id = 1;
+			cells[i].material_id = terrain[y][x];
 			i++;
 		}
 	}
 	acts.count = nids;
 	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
-	check(write_all(fd, cells, sizeof cells) == 0, "write 10x10 cells");
+	check(write_all(fd, cells, sizeof cells) == 0, "write ruleset5 cells");
 	if (nobj != 0)
 		check(write_all(fd, objects, (size_t)nobj * sizeof objects[0]) == 0,
-		      "write 10x10 objects");
+		      "write ruleset5 objects");
+	write_name_table(fd, name_ids, names, nnames);
+	write_affords(fd, objects, nobj, ids, nids);
 	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
 	if (nids == 0)
 		return;
 	id_bytes = (size_t)nids * sizeof ids[0];
-	check(write_all(fd, ids, id_bytes) == 0, "write 10x10 action ids");
+	check(write_all(fd, ids, id_bytes) == 0, "write ruleset5 action ids");
 	pad_n = (4u - (id_bytes % 4u)) % 4u;
 	if (pad_n != 0)
-		check(write_all(fd, &pad, pad_n) == 0, "write 10x10 action pad");
+		check(write_all(fd, &pad, pad_n) == 0, "write ruleset5 action pad");
 }
 
-static void write_grid10(int fd, uint64_t generation,
-			 const struct proto_map_object *objects, uint32_t nobj,
+static void write_result_frame(int fd, uint16_t action_id, uint16_t code,
+			       uint32_t detail)
+{
+	struct proto_view_result body;
+
+	memset(&body, 0, sizeof body);
+	body.actor_id = 8;
+	body.action_id = action_id;
+	body.result_code = code;
+	body.detail = detail;
+	body.target_id = 1;
+	write_view_msg(fd, PROTO_VIEW_RESULT, PROTO_VIEW_MAGIC, &body, sizeof body);
+}
+
+static void fill_plains(uint32_t terrain[10][10])
+{
+	int x;
+	int y;
+
+	for (y = 0; y < 10; y++) {
+		for (x = 0; x < 10; x++)
+			terrain[y][x] = PROTO_TERRAIN_PLAINS;
+	}
+}
+
+static void put_entity(struct proto_map_object *obj, uint64_t id, int32_t x,
+		       int32_t y, uint32_t designation)
+{
+	memset(obj, 0, sizeof *obj);
+	obj->object_id = id;
+	obj->x = x;
+	obj->y = y;
+	obj->designation_id = designation;
+}
+
+/* Account 8 on plains. player_x < 0 omits the body. scenery_x < 0
+ * omits object 1. The name table is empty. Movement ids in the
+ * action list become affordance targets.
+ */
+static void write_plains(int fd, uint64_t generation, uint64_t sim_tick,
+			 int player_x, int player_y, int scenery_x,
 			 const uint16_t *ids, uint32_t nids)
 {
-	write_grid_as(fd, generation, 3, objects, nobj, ids, nids);
+	struct proto_map_object objs[2];
+	uint32_t terrain[10][10];
+	uint32_t nobj = 0;
+
+	fill_plains(terrain);
+	memset(objs, 0, sizeof objs);
+	if (scenery_x >= 0)
+		put_entity(&objs[nobj++], 1, scenery_x, 0, 99);
+	if (player_x >= 0)
+		put_entity(&objs[nobj++], PROTO_PLAYER_OBJECT_BASE + 8,
+			   player_x, player_y, 30);
+	write_ruleset5(fd, generation, sim_tick, terrain, objs, nobj, ids, nids,
+		       NULL, NULL, 0);
 }
 
-/* Material 1. This body is at (0,0). y 9 is the top row. */
-static const char grid_home[] =
-	"9 1111111111\n"
-	"8 1111111111\n"
-	"7 1111111111\n"
-	"6 1111111111\n"
-	"5 1111111111\n"
-	"4 1111111111\n"
-	"3 1111111111\n"
-	"2 1111111111\n"
-	"1 1111111111\n"
-	"0 @111111111\n"
-	"  0123456789\n";
+static void write_plains_cells(int fd, struct proto_map_cell cells[100], int spoil)
+{
+	struct proto_view_snapshot snap;
+	int x;
+	int y;
+	uint32_t i;
 
-/* The body stepped to (1,0). */
-static const char grid_east[] =
-	"9 1111111111\n"
-	"8 1111111111\n"
-	"7 1111111111\n"
-	"6 1111111111\n"
-	"5 1111111111\n"
-	"4 1111111111\n"
-	"3 1111111111\n"
-	"2 1111111111\n"
-	"1 1111111111\n"
-	"0 1@11111111\n"
-	"  0123456789\n";
+	memset(&snap, 0, sizeof snap);
+	memset(cells, 0, 100 * sizeof cells[0]);
+	snap.generation = 1;
+	snap.ruleset_id = 5;
+	snap.sim_tick = 1;
+	snap.cell_count = 100;
+	i = 0;
+	for (y = 0; y < 10; y++) {
+		for (x = 0; x < 10; x++) {
+			cells[i].x = x;
+			cells[i].y = y;
+			cells[i].material_id = PROTO_TERRAIN_PLAINS;
+			i++;
+		}
+	}
+	if (spoil)
+		cells[0].x = 10;
+	write_view_msg(fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC, &snap, sizeof snap);
+	check(write_all(fd, cells, 100 * sizeof cells[0]) == 0, "write plains cells");
+}
+
+static void write_empty_tail(int fd, uint32_t action_count)
+{
+	struct proto_view_actions acts;
+
+	memset(&acts, 0, sizeof acts);
+	acts.count = action_count;
+	write_name_table(fd, NULL, NULL, 0);
+	write_affords(fd, NULL, 0, NULL, 0);
+	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
+}
+
+/* A cell at x 10. The observation is otherwise an empty plains grid. */
+static void write_off_grid(int fd)
+{
+	struct proto_map_cell cells[100];
+
+	write_plains_cells(fd, cells, 1);
+	write_empty_tail(fd, 0);
+}
+
+/* Action count above the maximum, after a readable ruleset5 prefix. */
+static void write_too_many_actions(int fd)
+{
+	struct proto_map_cell cells[100];
+
+	write_plains_cells(fd, cells, 0);
+	write_empty_tail(fd, PROTO_VIEW_MAX_ACTIONS + 1);
+}
 
 static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
 			  uint16_t action_id)
@@ -1548,7 +1705,7 @@ static void test_web_prompt_login(void)
 	}
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
-	write_zero_view(game_fd);
+	write_plains(game_fd, 1, 1, -1, -1, -1, NULL, 0);
 	if (write_fd_all(master, "q\n") != 0)
 		check(0, "prompt quit");
 	close(game_fd);
@@ -1585,15 +1742,11 @@ done:
 	remove_tree(home, account);
 }
 
-/* 0 is a zero snapshot and a zero action list. 1 closes before HELLO.
+/* 0 is an empty ruleset5 plains snapshot. 1 closes before HELLO.
  * 2 is a short read. 3 is a wrong magic. 4 is a wrong type.
- * 5 and 6 are counts above the maximum. 7 is the two-cell map and
- * closes without a command. 8 is a coordinate past one digit.
- * 9 and 10 are the body sharing (0,0) with scenery, in either order.
- * 11 adds another body on that cell. 12 is ruleset id 0. 13 is a
- * non-zero snapshot reserved field. 14 is ruleset id 3, the 10 by 10
- * grid. 15 is ruleset id 4, the same grid. Drawn ruleset1 maps
- * use ruleset id 1.
+ * 5 and 6 are counts above the maximum. 8 is a coordinate outside
+ * the 10 by 10 grid. 12 is ruleset id 0. 13 is a non-zero snapshot
+ * reserved field. 16 is the ruleset5 glyph grid.
  */
 static void test_web_session(int kind)
 {
@@ -1728,68 +1881,14 @@ static void test_web_session(int kind)
 		struct proto_view_snapshot snap;
 
 		memset(&snap, 0, sizeof snap);
-		snap.ruleset_id = 1;
+		snap.ruleset_id = 5;
 		snap.cell_count = PROTO_VIEW_MAX_CELLS + 1;
 		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
 			       &snap, sizeof snap);
 	} else if (kind == 6) {
-		struct proto_view_snapshot snap;
-		struct proto_view_actions acts;
-
-		memset(&snap, 0, sizeof snap);
-		memset(&acts, 0, sizeof acts);
-		snap.ruleset_id = 1;
-		acts.count = PROTO_VIEW_MAX_ACTIONS + 1;
-		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
-			       &snap, sizeof snap);
-		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
-			       &acts, sizeof acts);
-	} else if (kind == 7) {
-		uint16_t ids[2];
-
-		ids[0] = 1;
-		ids[1] = 2;
-		write_board(game_fd, 1, 0, ids, 2);
-	} else if (kind == 9 || kind == 10 || kind == 11) {
-		struct proto_map_object objs[3];
-		uint16_t ids[2];
-		uint32_t nobj;
-
-		ids[0] = 1;
-		ids[1] = 2;
-		if (kind == 11) {
-			put_scenery(&objs[0], 0);
-			put_body(&objs[1], account + 1, 0);
-			put_body(&objs[2], account, 1);
-			nobj = 3;
-		} else if (kind == 9) {
-			put_scenery(&objs[0], 0);
-			put_body(&objs[1], account, 0);
-			nobj = 2;
-		} else {
-			put_body(&objs[0], account, 0);
-			put_scenery(&objs[1], 0);
-			nobj = 2;
-		}
-		write_cast(game_fd, 1, objs, nobj, ids, 2);
+		write_too_many_actions(game_fd);
 	} else if (kind == 8) {
-		struct proto_view_snapshot snap;
-		struct proto_view_actions acts;
-		struct proto_map_cell cell;
-
-		memset(&snap, 0, sizeof snap);
-		memset(&acts, 0, sizeof acts);
-		memset(&cell, 0, sizeof cell);
-		snap.ruleset_id = 1;
-		snap.cell_count = 1;
-		cell.x = 10;
-		cell.y = 0;
-		cell.material_id = 1;
-		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
-			       &snap, sizeof snap);
-		check(write_all(game_fd, &cell, sizeof cell) == 0, "write wide cell");
-		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
-			       &acts, sizeof acts);
+		write_off_grid(game_fd);
 	} else if (kind == 12 || kind == 13) {
 		struct proto_view_snapshot snap;
 		struct proto_view_actions acts;
@@ -1797,38 +1896,46 @@ static void test_web_session(int kind)
 		memset(&snap, 0, sizeof snap);
 		memset(&acts, 0, sizeof acts);
 		if (kind == 13) {
-			snap.ruleset_id = 1;
+			snap.ruleset_id = 5;
 			snap.reserved = 1;
 		}
 		write_view_msg(game_fd, PROTO_VIEW_SNAPSHOT, PROTO_VIEW_MAGIC,
 			       &snap, sizeof snap);
 		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
 			       &acts, sizeof acts);
-	} else if (kind == 14) {
-		struct proto_map_object body;
+	} else if (kind == 16) {
+		struct proto_map_object objs[13];
+		uint32_t terrain[10][10];
 		uint16_t ids[4];
+		uint64_t name_ids[2];
+		const char *name_text[2];
+		uint32_t i;
 
 		ids[0] = (uint16_t)PROTO_ACTION_W;
 		ids[1] = (uint16_t)PROTO_ACTION_A;
 		ids[2] = (uint16_t)PROTO_ACTION_S;
 		ids[3] = (uint16_t)PROTO_ACTION_D;
-		put_body(&body, account, 0);
-		write_grid10(game_fd, 1, &body, 1, ids, 4);
-	} else if (kind == 15) {
-		struct proto_map_object body;
-		uint16_t ids[4];
-
-		ids[0] = (uint16_t)PROTO_ACTION_W;
-		ids[1] = (uint16_t)PROTO_ACTION_A;
-		ids[2] = (uint16_t)PROTO_ACTION_S;
-		ids[3] = (uint16_t)PROTO_ACTION_D;
-		put_body(&body, account, 0);
-		write_grid_as(game_fd, 1, 4, &body, 1, ids, 4);
+		fill_plains(terrain);
+		terrain[0][0] = PROTO_TERRAIN_WATER;
+		terrain[0][1] = PROTO_TERRAIN_COAST;
+		terrain[0][3] = PROTO_TERRAIN_FOREST;
+		terrain[0][4] = PROTO_TERRAIN_MOUNTAIN;
+		put_entity(&objs[0], 1, 5, 0, 99);
+		put_entity(&objs[1], 2, 6, 0, 20);
+		put_entity(&objs[2], 3, 7, 0, 4);
+		for (i = 0; i < 10; i++)
+			put_entity(&objs[3 + i], PROTO_PLAYER_OBJECT_BASE + (i + 1),
+				   (int32_t)i, 1, 30);
+		name_ids[0] = 1;
+		name_ids[1] = 3;
+		name_text[0] = "deer";
+		name_text[1] = "stone";
+		write_ruleset5(game_fd, 1, 42, terrain, objs, 13, ids, 4,
+			       name_ids, name_text, 2);
 	} else {
-		write_zero_view(game_fd);
+		write_plains(game_fd, 1, 1, -1, -1, -1, NULL, 0);
 	}
-	if (kind == 0 || kind == 7 || kind == 9 || kind == 10 || kind == 11 ||
-	    kind == 14 || kind == 15) {
+	if (kind == 0 || kind == 16) {
 		uint8_t sink;
 		ssize_t got;
 
@@ -1846,43 +1953,59 @@ static void test_web_session(int kind)
 		check(cap.status == 0, "web hello exits 0");
 		check_account_out(&cap, 0, "web account line");
 		check(strcmp(cap.err, "account 8\n") == 0, "web stderr account");
-	} else if (kind == 7 || kind == 9 || kind == 10 || kind == 11) {
-		const char *map = left_map;
-		const char *what = "two-cell map";
-		char expect[256];
-		int n;
+	} else if (kind == 16) {
+		char expect[1024];
+		char row[16];
+		char glyphs[10];
+		size_t n = 0;
+		int y;
+		int k;
 
-		if (kind == 9 || kind == 10) {
-			map = home_map;
-			what = kind == 9 ? "body shares the cell" :
-					   "body order does not matter";
-		} else if (kind == 11) {
-			map = crowd_map;
-			what = "other body is a star";
+		k = snprintf(expect, sizeof expect, "account 8 game 16\ntick 42\n");
+		check(k > 0, "ruleset5 expect head");
+		n = (size_t)k;
+		for (y = 9; y >= 0; y--) {
+			memset(glyphs, ' ', sizeof glyphs);
+			if (y == 1)
+				memcpy(glyphs, "abcdefghij", 10);
+			if (y == 0) {
+				glyphs[0] = '~';
+				glyphs[1] = '.';
+				glyphs[3] = ':';
+				glyphs[4] = '^';
+				glyphs[5] = 'D';
+				glyphs[6] = 'H';
+				glyphs[7] = '?';
+			}
+			row[0] = (char)('0' + y);
+			row[1] = ' ';
+			memcpy(row + 2, glyphs, 10);
+			row[12] = '\n';
+			row[13] = '\0';
+			check(n + 13 < sizeof expect, "ruleset5 expect room");
+			memcpy(expect + n, row, 13);
+			n += 13;
 		}
-		n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", map);
-		check(cap.status == 0, "map exits 0");
-		check(n > 0 && (size_t)n < sizeof expect && strcmp(cap.out, expect) == 0,
-		      what);
-		check(strcmp(cap.err, "account 8\n") == 0, "map stderr account");
-	} else if (kind == 14) {
-		char expect[512];
-		int n;
-
-		n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", grid_home);
-		check(cap.status == 0, "ruleset3 exits 0");
-		check(n > 0 && (size_t)n < sizeof expect && strcmp(cap.out, expect) == 0,
-		      "ruleset3 grid");
-		check(strcmp(cap.err, "account 8\n") == 0, "ruleset3 stderr");
-	} else if (kind == 15) {
-		char expect[512];
-		int n;
-
-		n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", grid_home);
-		check(cap.status == 0, "ruleset4 exits 0");
-		check(n > 0 && (size_t)n < sizeof expect && strcmp(cap.out, expect) == 0,
-		      "ruleset4 grid");
-		check(strcmp(cap.err, "account 8\n") == 0, "ruleset4 stderr");
+		k = snprintf(expect + n, sizeof expect - n,
+			     "  0123456789\n"
+			     "affordances\n"
+			     "N -> (7,2)\n"
+			     "E -> (8,1)\n"
+			     "S -> (7,0)\n"
+			     "W -> (6,1)\n"
+			     "results\ncargo: empty\n");
+		check(k > 0 && n + (size_t)k < sizeof expect, "ruleset5 expect tail");
+		n += (size_t)k;
+		expect[n] = '\0';
+		check(cap.status == 0, "ruleset5 exits 0");
+		if (strcmp(cap.out, expect) != 0) {
+			fprintf(stderr, "got (%zu):\n%s\nwant:\n%s\n", cap.out_n,
+				cap.out, expect);
+			check(0, "ruleset5 grid");
+		} else {
+			check(1, "ruleset5 grid");
+		}
+		check(strcmp(cap.err, "account 8\n") == 0, "ruleset5 stderr");
 	} else {
 		check(cap.status == 1, "view failure exits 1");
 		check(strcmp(cap.out, "account 8 game 16\n") == 0, "view failure account");
@@ -2173,7 +2296,7 @@ static void test_web_game(int kind)
 	}
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
-	write_zero_view(game_fd);
+	write_plains(game_fd, 1, 1, -1, -1, -1, NULL, 0);
 	close(game_fd);
 	game_fd = -1;
 	if (finish_child(&child, &cap, 2000) != 0)
@@ -2365,7 +2488,7 @@ static void test_web_pick(int kind)
 	}
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
-	write_zero_view(game_fd);
+	write_plains(game_fd, 1, 1, -1, -1, -1, NULL, 0);
 	if (write_fd_all(master, "q\n") != 0)
 		check(0, "pick quit");
 	close(game_fd);
@@ -2495,15 +2618,18 @@ static void check_transcript(const struct captured *cap, const char *body,
 	check(1, what);
 }
 
-/* 0 plays l, B, an empty line, R, l, and Q. Keys that are not
- * afforded send nothing and do not redraw. A newer generation
- * redraws the map. 1 is NOT_ALLOWED, then q. 2 sends R and gets
- * silence, then q. 3 is a pushed generation with no command.
- * 4 repeats generation 1, which is ignored, then applies generation 2.
- * 5 is QUEUE_FULL, which ends the view. 6 moves the body and leaves
- * scenery 1 where it is. 7 is ruleset3: r sends nothing, d steps
- * east, and the 10 by 10 grid is redrawn. 8 is the same play on
- * ruleset id 4.
+/* Every play kind is a ruleset5 plains grid, except kind 9, which
+ * is the water and harvest picture. 0 plays w, B, an empty line,
+ * d, w, and Q. Keys that are not afforded send nothing and do not
+ * redraw. A newer generation redraws the map. 1 is NOT_ALLOWED,
+ * then q. 2 sends d and gets silence, then q. 3 is a pushed
+ * generation with no command. 4 repeats generation 1, which is
+ * ignored, then applies generation 2. 5 is QUEUE_FULL, which ends
+ * the view. 6 moves the body and leaves the scenery where it is.
+ * 9: r sends nothing, a into water is rejected, h harvests, and the
+ * glyph stays on its cell. The affordance lines name the four
+ * destinations, then read none when the next snapshot lists no
+ * move, and w sends nothing.
  */
 static void test_play(int kind)
 {
@@ -2520,8 +2646,8 @@ static void test_play(int kind)
 	struct captured cap;
 	uint16_t http_port = 0;
 	uint16_t game_port = 0;
-	uint16_t right_only[1];
-	uint16_t both[2];
+	uint16_t east_only[1];
+	uint16_t north_only[1];
 	int http_l = -1;
 	int game_l = -1;
 	int list_fd = -1;
@@ -2539,9 +2665,8 @@ static void test_play(int kind)
 	const uint64_t game = 16;
 	char *av[10];
 
-	right_only[0] = 1;
-	both[0] = 1;
-	both[1] = 2;
+	east_only[0] = (uint16_t)PROTO_ACTION_D;
+	north_only[0] = (uint16_t)PROTO_ACTION_W;
 	with_home(home);
 	if (home[0] == '\0')
 		return;
@@ -2616,125 +2741,169 @@ static void test_play(int kind)
 	check_login_frame(msg, n, key);
 	write_hello(game_fd, account, game, 0);
 	if (kind == 6) {
+		write_plains(game_fd, 1, 1, 0, 0, 0, east_only, 1);
+	} else if (kind == 9) {
 		struct proto_map_object objs[2];
-
-		put_body(&objs[0], account, 0);
-		put_scenery(&objs[1], 0);
-		write_cast(game_fd, 1, objs, 2, both, 2);
-	} else if (kind == 7) {
-		struct proto_map_object body;
-		uint16_t ids[4];
+		uint32_t terrain[10][10];
+		uint16_t ids[5];
+		uint64_t name_id;
+		const char *name_text;
 
 		ids[0] = (uint16_t)PROTO_ACTION_W;
 		ids[1] = (uint16_t)PROTO_ACTION_A;
 		ids[2] = (uint16_t)PROTO_ACTION_S;
 		ids[3] = (uint16_t)PROTO_ACTION_D;
-		put_body(&body, account, 0);
-		write_grid10(game_fd, 1, &body, 1, ids, 4);
-	} else if (kind == 8) {
-		struct proto_map_object body;
-		uint16_t ids[4];
-
-		ids[0] = (uint16_t)PROTO_ACTION_W;
-		ids[1] = (uint16_t)PROTO_ACTION_A;
-		ids[2] = (uint16_t)PROTO_ACTION_S;
-		ids[3] = (uint16_t)PROTO_ACTION_D;
-		put_body(&body, account, 0);
-		write_grid_as(game_fd, 1, 4, &body, 1, ids, 4);
-	} else if (kind == 0) {
-		write_board(game_fd, 1, 0, right_only, 1);
+		ids[4] = (uint16_t)PROTO_ACTION_HARVEST;
+		fill_plains(terrain);
+		terrain[0][0] = PROTO_TERRAIN_WATER;
+		terrain[0][2] = PROTO_TERRAIN_MOUNTAIN;
+		put_entity(&objs[0], 1, 1, 0, 10);
+		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		name_id = 1;
+		name_text = "deer";
+		write_ruleset5(game_fd, 1, 7, terrain, objs, 2, ids, 5, &name_id,
+			       &name_text, 1);
 	} else {
-		write_board(game_fd, 1, 0, both, 2);
+		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
 	if (wait_marks(child.err_fd, master, &cap, marks) != 0) {
 		check(0, "play first prompt");
 		goto done;
 	}
 	if (kind == 0) {
-		if (write_fd_all(master, "l\nB\n\n") != 0 ||
+		if (write_fd_all(master, "w\nB\n\n") != 0 ||
 		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play local refuse");
 			goto done;
 		}
 	}
-	if (kind == 7) {
-		struct proto_map_object body;
+	if (kind == 9) {
+		struct proto_map_object objs[2];
+		uint32_t terrain[10][10];
+		uint16_t ids[5];
+		uint64_t name_id;
+		const char *name_text;
+		char grid[256];
+		size_t gn;
+		int y;
 
+		ids[0] = (uint16_t)PROTO_ACTION_W;
+		ids[1] = (uint16_t)PROTO_ACTION_A;
+		ids[2] = (uint16_t)PROTO_ACTION_S;
+		ids[3] = (uint16_t)PROTO_ACTION_D;
+		ids[4] = (uint16_t)PROTO_ACTION_HARVEST;
+		fill_plains(terrain);
+		terrain[0][0] = PROTO_TERRAIN_WATER;
+		terrain[0][2] = PROTO_TERRAIN_MOUNTAIN;
+		gn = 0;
+		for (y = 9; y >= 0; y--) {
+			char glyphs[10];
+			int i;
+
+			memset(glyphs, ' ', sizeof glyphs);
+			if (y == 0) {
+				glyphs[0] = '~';
+				glyphs[1] = 'a';
+				glyphs[2] = '^';
+			}
+			grid[gn++] = (char)('0' + y);
+			grid[gn++] = ' ';
+			for (i = 0; i < 10; i++)
+				grid[gn++] = glyphs[i];
+			grid[gn++] = '\n';
+		}
+		memcpy(grid + gn, "  0123456789\n", 13);
+		gn += 13;
+		grid[gn] = '\0';
 		if (write_fd_all(master, "r\n") != 0 ||
 		    !stayed_quiet(game_fd, 120) ||
-		    write_fd_all(master, "d\n") != 0 ||
+		    write_fd_all(master, "a\n") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
-			check(0, "play ruleset3 east");
+			check(0, "play ruleset5 water");
 			goto done;
 		}
-		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D);
-		put_body(&body, account, 1);
-		write_grid10(game_fd, 2, &body, 1, NULL, 0);
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_A);
+		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_A,
+				   (uint16_t)PROTO_RESULT_REJECTED, PROTO_TERRAIN_WATER);
+		put_entity(&objs[0], 1, 1, 0, 10);
+		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		name_id = 1;
+		name_text = "deer";
+		write_ruleset5(game_fd, 2, 8, terrain, objs, 2, ids, 5, &name_id,
+			       &name_text, 1);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-		    write_fd_all(master, "q\n") != 0) {
-			check(0, "play ruleset3 quit");
+		    write_fd_all(master, "h\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play ruleset5 harvest");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_HARVEST);
+		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_HARVEST,
+				   (uint16_t)PROTO_RESULT_OK, 0);
+		ids[0] = (uint16_t)PROTO_ACTION_HARVEST;
+		write_ruleset5(game_fd, 3, 9, terrain, objs, 2, ids, 1, &name_id,
+			       &name_text, 1);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+			check(0, "play ruleset5 redraw");
+			goto done;
+		}
+		if (write_fd_all(master, "w\n") != 0 || !stayed_quiet(game_fd, 120)) {
+			check(0, "play ruleset5 unafforded move");
+			goto done;
+		}
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play ruleset5 quit");
 			goto done;
 		}
 		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
-			check(0, "play ruleset3 client did not close");
+			check(0, "play ruleset5 client did not close");
 		else {
 			uint8_t sink;
 			ssize_t got = recv(game_fd, &sink, 1, 0);
 
-			check(got == 0, "play ruleset3 closed");
+			check(got == 0, "play ruleset5 closed");
 		}
 		if (finish_child(&child, &cap, 2000) != 0)
-			check(0, "play ruleset3 child");
+			check(0, "play ruleset5 child");
 		finished = 1;
-		snprintf(transcript, sizeof transcript, "%s\n%send program\n",
-			 grid_home, grid_east);
-		check(cap.status == 0, "play ruleset3 exits 0");
-		check_transcript(&cap, transcript, "play ruleset3 transcript");
+		if (snprintf(transcript, sizeof transcript,
+			     "tick 7\n%s"
+			     "affordances\n"
+			     "N -> (1,1)\n"
+			     "E -> (2,0)\n"
+			     "S -> (1,-1)\n"
+			     "W -> (0,0)\n"
+			     "results\ncargo: empty\n"
+			     "\ntick 8\n%s"
+			     "affordances\n"
+			     "N -> (1,1)\n"
+			     "E -> (2,0)\n"
+			     "S -> (1,-1)\n"
+			     "W -> (0,0)\n"
+			     "results\nA rejected water\ncargo: empty\n"
+			     "\ntick 9\n%s"
+			     "affordances\n"
+			     "none\n"
+			     "results\nA rejected water\nharvest ok\n"
+			     "cargo: holding\nend program\n",
+			     grid, grid, grid) >= (int)sizeof transcript)
+			check(0, "play ruleset5 transcript fits");
+		check(cap.status == 0, "play ruleset5 exits 0");
+		check_transcript(&cap, transcript, "play ruleset5 transcript");
+		check(strstr(cap.out, "0 ~a^") != NULL, "play ruleset5 glyph stayed");
 		check(strstr(cap.err, "game: view failed\n") == NULL,
-		      "play ruleset3 stays up");
-		goto done;
-	}
-	if (kind == 8) {
-		struct proto_map_object body;
-
-		if (write_fd_all(master, "r\n") != 0 ||
-		    !stayed_quiet(game_fd, 120) ||
-		    write_fd_all(master, "d\n") != 0 ||
-		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
-			check(0, "play ruleset4 east");
-			goto done;
-		}
-		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D);
-		put_body(&body, account, 1);
-		write_grid_as(game_fd, 2, 4, &body, 1, NULL, 0);
-		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-		    write_fd_all(master, "q\n") != 0) {
-			check(0, "play ruleset4 quit");
-			goto done;
-		}
-		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
-			check(0, "play ruleset4 client did not close");
-		else {
-			uint8_t sink;
-			ssize_t got = recv(game_fd, &sink, 1, 0);
-
-			check(got == 0, "play ruleset4 closed");
-		}
-		if (finish_child(&child, &cap, 2000) != 0)
-			check(0, "play ruleset4 child");
-		finished = 1;
-		snprintf(transcript, sizeof transcript, "%s\n%send program\n",
-			 grid_home, grid_east);
-		check(cap.status == 0, "play ruleset4 exits 0");
-		check_transcript(&cap, transcript, "play ruleset4 transcript");
-		check(strstr(cap.err, "game: view failed\n") == NULL,
-		      "play ruleset4 stays up");
+		      "play ruleset5 stays up");
 		goto done;
 	}
 	if (kind == 3 || kind == 4) {
+		size_t tn = 0;
+		int px2 = kind == 4 ? 1 : 2;
+		const char *afford2 = kind == 4 ? "E -> (2,0)\n" : "E -> (3,0)\n";
+		int k;
+
 		if (kind == 4)
-			write_board(game_fd, 1, 1, both, 2);
-		write_board(game_fd, 2, kind == 4 ? 0 : 1, both, 2);
+			write_plains(game_fd, 1, 99, 2, 0, -1, east_only, 1);
+		write_plains(game_fd, 2, 2, px2, 0, -1, east_only, 1);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 		    !socket_quiet(game_fd) ||
 		    write_fd_all(master, "q\n") != 0) {
@@ -2752,21 +2921,38 @@ static void test_play(int kind)
 		if (finish_child(&child, &cap, 2000) != 0)
 			check(0, "play push child");
 		finished = 1;
-		snprintf(transcript, sizeof transcript, "%s\n%send program\n",
-			 left_map, kind == 4 ? left_map : right_map);
+		if (append_screen(transcript, sizeof transcript, &tn, 1, 1, 0, -1,
+				  NULL, "E -> (2,0)\n") != 0 ||
+		    tn + 1 >= sizeof transcript) {
+			check(0, "play push screen");
+		} else {
+			transcript[tn++] = '\n';
+			transcript[tn] = '\0';
+			k = 0;
+			if (append_screen(transcript, sizeof transcript, &tn, 2, px2, 0,
+					  -1, NULL, afford2) != 0)
+				check(0, "play push next");
+			else
+				k = snprintf(transcript + tn, sizeof transcript - tn,
+					     "end program\n");
+			if (k < 0 || tn + (size_t)k >= sizeof transcript)
+				check(0, "play push end");
+		}
 		check(cap.status == 0, "play push exits 0");
 		check_transcript(&cap, transcript, "play push transcript");
 		check(strstr(cap.err, "game: view failed\n") == NULL,
 		      "play push stays up");
 		goto done;
 	}
-	if (write_fd_all(master, "R\n") != 0 ||
+	if (write_fd_all(master, "d\n") != 0 ||
 	    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
-		check(0, "play read right");
+		check(0, "play read east");
 		goto done;
 	}
-	check_command(cmd, cmd_n, account, 1);
+	check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D);
 	if (kind == 2) {
+		size_t tn = 0;
+		int k;
 		uint8_t sink;
 		ssize_t got;
 
@@ -2783,7 +2969,12 @@ static void test_play(int kind)
 		if (finish_child(&child, &cap, 2000) != 0)
 			check(0, "play silence child");
 		finished = 1;
-		snprintf(transcript, sizeof transcript, "%send program\n", left_map);
+		if (append_screen(transcript, sizeof transcript, &tn, 1, 1, 0, -1,
+				  NULL, "E -> (2,0)\n") != 0)
+			check(0, "play silence screen");
+		k = snprintf(transcript + tn, sizeof transcript - tn, "end program\n");
+		if (k < 0 || tn + (size_t)k >= sizeof transcript)
+			check(0, "play silence end");
 		check(cap.status == 0, "play silence exits 0");
 		check_transcript(&cap, transcript, "play silence transcript");
 		check(strstr(cap.err, "game: view failed\n") == NULL,
@@ -2791,12 +2982,18 @@ static void test_play(int kind)
 		goto done;
 	}
 	if (kind == 5) {
-		write_reject(game_fd, PROTO_VIEW_REJECT_QUEUE_FULL, 1);
+		size_t tn = 0;
+
+		write_reject(game_fd, PROTO_VIEW_REJECT_QUEUE_FULL,
+			     (uint16_t)PROTO_ACTION_D);
 		if (finish_child(&child, &cap, 2000) != 0)
 			check(0, "play full child");
 		finished = 1;
+		if (append_screen(transcript, sizeof transcript, &tn, 1, 1, 0, -1,
+				  NULL, "E -> (2,0)\n") != 0)
+			check(0, "play full screen");
 		check(cap.status == 1, "play full exits 1");
-		check_transcript(&cap, left_map, "play full transcript");
+		check_transcript(&cap, transcript, "play full transcript");
 		check(strstr(cap.out, "command refused\n") == NULL,
 		      "play full is not a refusal");
 		check(strstr(cap.err, "game: view failed\n") != NULL,
@@ -2804,10 +3001,13 @@ static void test_play(int kind)
 		goto done;
 	}
 	if (kind == 1) {
+		size_t tn = 0;
+		int k = 0;
 		uint8_t sink;
 		ssize_t got;
 
-		write_reject(game_fd, PROTO_VIEW_REJECT_NOT_ALLOWED, 1);
+		write_reject(game_fd, PROTO_VIEW_REJECT_NOT_ALLOWED,
+			     (uint16_t)PROTO_ACTION_D);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 		    !socket_quiet(game_fd) ||
 		    write_fd_all(master, "q\n") != 0) {
@@ -2823,8 +3023,22 @@ static void test_play(int kind)
 		if (finish_child(&child, &cap, 2000) != 0)
 			check(0, "play reject child");
 		finished = 1;
-		snprintf(transcript, sizeof transcript,
-			 "%scommand refused\n\n%send program\n", left_map, left_map);
+		if (append_screen(transcript, sizeof transcript, &tn, 1, 1, 0, -1,
+				  NULL, "E -> (2,0)\n") != 0 ||
+		    tn + 1 >= sizeof transcript) {
+			check(0, "play reject screen");
+		} else {
+			transcript[tn++] = '\n';
+			transcript[tn] = '\0';
+			if (append_screen(transcript, sizeof transcript, &tn, 1, 1, 0,
+					  -1, "command refused", "E -> (2,0)\n") != 0)
+				check(0, "play reject status");
+			else
+				k = snprintf(transcript + tn, sizeof transcript - tn,
+					     "end program\n");
+			if (k < 0 || tn + (size_t)k >= sizeof transcript)
+				check(0, "play reject end");
+		}
 		check(cap.status == 0, "play reject exits 0");
 		check_transcript(&cap, transcript, "play reject transcript");
 		check(strstr(cap.err, "game: command refused\n") == NULL,
@@ -2832,11 +3046,10 @@ static void test_play(int kind)
 		goto done;
 	}
 	if (kind == 6) {
-		struct proto_map_object objs[2];
+		size_t tn = 0;
+		int k = 0;
 
-		put_scenery(&objs[0], 0);
-		put_body(&objs[1], account, 1);
-		write_cast(game_fd, 2, objs, 2, both, 2);
+		write_plains(game_fd, 2, 2, 1, 0, 0, east_only, 1);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 		    write_fd_all(master, "Q\n") != 0) {
 			check(0, "play body quit");
@@ -2853,21 +3066,35 @@ static void test_play(int kind)
 		if (finish_child(&child, &cap, 2000) != 0)
 			check(0, "play body child");
 		finished = 1;
-		snprintf(transcript, sizeof transcript, "%s\n%send program\n",
-			 home_map, moved_map);
+		if (append_screen(transcript, sizeof transcript, &tn, 1, 0, 0, 0,
+				  NULL, "E -> (1,0)\n") != 0 ||
+		    tn + 1 >= sizeof transcript) {
+			check(0, "play body screen");
+		} else {
+			transcript[tn++] = '\n';
+			transcript[tn] = '\0';
+			if (append_screen(transcript, sizeof transcript, &tn, 2, 1, 0, 0,
+					  NULL, "E -> (2,0)\n") != 0)
+				check(0, "play body next");
+			else
+				k = snprintf(transcript + tn, sizeof transcript - tn,
+					     "end program\n");
+			if (k < 0 || tn + (size_t)k >= sizeof transcript)
+				check(0, "play body end");
+		}
 		check(cap.status == 0, "play body exits 0");
 		check_transcript(&cap, transcript, "play body transcript");
 		goto done;
 	}
-	write_board(game_fd, 2, 1, both, 2);
+	write_plains(game_fd, 2, 2, 2, 0, -1, north_only, 1);
 	if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-	    write_fd_all(master, "l\n") != 0 ||
+	    write_fd_all(master, "w\n") != 0 ||
 	    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
-		check(0, "play read left");
+		check(0, "play read north");
 		goto done;
 	}
-	check_command(cmd, cmd_n, account, 2);
-	write_board(game_fd, 3, 0, both, 2);
+	check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_W);
+	write_plains(game_fd, 3, 3, 1, 0, -1, east_only, 1);
 	if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 	    write_fd_all(master, "Q\n") != 0) {
 		check(0, "play quit");
@@ -2887,12 +3114,36 @@ static void test_play(int kind)
 	if (finish_child(&child, &cap, 2000) != 0)
 		check(0, "play child");
 	finished = 1;
-	snprintf(transcript, sizeof transcript,
-		 "%s"
-		 "\n%s"
-		 "\n%s"
-		 "end program\n",
-		 left_map, right_map, left_map);
+	{
+		size_t tn = 0;
+		int k = 0;
+
+		if (append_screen(transcript, sizeof transcript, &tn, 1, 1, 0, -1,
+				  NULL, "E -> (2,0)\n") != 0 ||
+		    tn + 1 >= sizeof transcript) {
+			check(0, "play screen");
+		} else {
+			transcript[tn++] = '\n';
+			transcript[tn] = '\0';
+			if (append_screen(transcript, sizeof transcript, &tn, 2, 2, 0,
+					  -1, NULL, "N -> (2,1)\n") != 0 ||
+			    tn + 1 >= sizeof transcript) {
+				check(0, "play north screen");
+			} else {
+				transcript[tn++] = '\n';
+				transcript[tn] = '\0';
+				if (append_screen(transcript, sizeof transcript, &tn, 3,
+						  1, 0, -1, NULL, "E -> (2,0)\n") != 0)
+					check(0, "play last screen");
+				else
+					k = snprintf(transcript + tn,
+						     sizeof transcript - tn,
+						     "end program\n");
+				if (k < 0 || tn + (size_t)k >= sizeof transcript)
+					check(0, "play end");
+			}
+		}
+	}
 	check(cap.status == 0, "play exits 0");
 	check_transcript(&cap, transcript, "play transcript");
 	check(strstr(cap.err, "account 8\n") != NULL, "play stderr account");
@@ -2941,15 +3192,10 @@ int main(int argc, char **argv)
 	test_web_session(4);
 	test_web_session(5);
 	test_web_session(6);
-	test_web_session(7);
 	test_web_session(8);
-	test_web_session(9);
-	test_web_session(10);
-	test_web_session(11);
 	test_web_session(12);
 	test_web_session(13);
-	test_web_session(14);
-	test_web_session(15);
+	test_web_session(16);
 	test_play(0);
 	test_play(1);
 	test_play(2);
@@ -2957,8 +3203,7 @@ int main(int argc, char **argv)
 	test_play(4);
 	test_play(5);
 	test_play(6);
-	test_play(7);
-	test_play(8);
+	test_play(9);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);
