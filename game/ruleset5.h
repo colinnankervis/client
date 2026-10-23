@@ -7,7 +7,7 @@
 #ifndef GAME_RULESET5_H
 #define GAME_RULESET5_H
 
-#include "game/ruleset.h"
+#include "game/ruleset_contract.h"
 
 const struct ruleset_client *client_ruleset5_export(void);
 

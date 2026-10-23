@@ -13,7 +13,7 @@ build:
 build/session_test: session/session.c session/session_test.c session/session.h | build
 	$(CC) $(CFLAGS) -o $@ session/session.c session/session_test.c $(LDFLAGS)
 
-build/libruleset5.a: game/ruleset5.c game/ruleset5.h game/ruleset.h | build
+build/libruleset5.a: game/ruleset5.c game/ruleset5.h game/ruleset_contract.h | build
 	$(CC) $(CFLAGS) -c -o build/ruleset5.o game/ruleset5.c
 	ar rcs $@ build/ruleset5.o
 

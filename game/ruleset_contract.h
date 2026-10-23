@@ -1,6 +1,6 @@
 /* Presentation contract for a client ruleset.
  *
- * The simulation contract stays in protocol rulesets/ruleset1.h.
+ * The simulation contract stays in protocol rulesets/ruleset_contract.h.
  * This header does not redefine struct sim_ruleset. A ruleset
  * includes this header. The UNIX framework does not define a
  * second copy. docs/architecture/ruleset.md.
@@ -18,8 +18,8 @@
  * snapshot keeps them.
  */
 
-#ifndef GAME_RULESET_H
-#define GAME_RULESET_H
+#ifndef GAME_RULESET_CONTRACT_H
+#define GAME_RULESET_CONTRACT_H
 
 #include "view/view.h"
 
