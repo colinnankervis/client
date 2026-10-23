@@ -403,3 +403,52 @@ user session, not a service.
 The Door is not the login path. The client POSTs the website game
 list, picks one catalog id, and POSTs /join.php. The port selects
 the game. The session file stays accounts/<account_id>/session.
+
+
+15. ruleset5 on the screen
+--------------------------
+
+The lab binary links ncurses for the play screen. A ruleset5
+snapshot uses that screen as five regions.
+
+The top bar is the username, the game name, and `tick` plus the
+snapshot's `sim_tick`. The number stays on the bar. A later
+snapshot replaces it when the generation is newer.
+
+The map is the 10 by 10 grid from `game/ruleset5.c`. Terrain comes
+from `proto_map_cell.material_id`, which is `terrain_id` on this
+ruleset: `~` water, `.` coast, a space for plains, `:` forest,
+`^` mountain. Entities cover the terrain. Deer (`deer`, or
+designation 10) is `D`. Hall (`hall`, or designation 20) is `H`.
+Players sort by object id and take `a` through `z`. A player past
+the twenty-sixth is `@`. Any other object is `?`. The name table after
+the object list is how a name becomes an id. Harvest and deposit
+use that id as `target_id`. Movement still sends target 1.
+
+To the right of the map, a fixed pane is titled Affordances.
+Each snapshot clears that pane and draws it again from the
+affordance sets that follow the name table. The sets kept are
+this account's. W is north, D is east, S is south, and A is
+west. Each published target is one line, `N -> (x,y)`. An empty
+movement set reads `none`. Harvest and deposit stay off the
+pane. The pane is advisory. A movement key whose action has no
+target in the latest set is not sent. The result line is the
+outcome when a command is applied. A move the server reports as
+not in the set reads `not afforded`.
+
+Under the map, a reversed block is reserved for command results.
+Each `PROTO_VIEW_RESULT` adds one line: the action, then the
+outcome. A move the server rejected for water or mountain reads
+`rejected water` or `rejected mountain`. The client does not step
+the glyph. The next snapshot is what moves it. Admission
+`REJECT` is still the `command refused` note on the prompt line.
+It is not a line in this block.
+
+One line under the block is cargo. It reads `cargo: empty` or
+`cargo: holding`. Harvest success sets holding. A deposit result
+of empty clears it. The public object list does not carry a
+quantity, so the line does not print one.
+
+A pipe has no curses window. It prints the same words in order:
+the tick line, the grid, `affordances`, each affordance line or
+`none`, `results`, each result line, and the cargo line.

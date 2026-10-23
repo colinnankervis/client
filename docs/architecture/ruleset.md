@@ -42,46 +42,62 @@ Design
   refuses a different version. The version is the shape of this
   struct, not the snapshot's ruleset id.
 - Each ruleset lives in its own static library. That library
-  exports only its `client_rulesetN_export` function. ruleset1
-  exports `client_ruleset1_export` and no other symbol. ruleset3
-  exports `client_ruleset3_export` and no other symbol. ruleset4
-  exports `client_ruleset4_export` and no other symbol.
-  `game/ruleset3.h` and `game/ruleset4.h` each declare their
-  function and include `game/ruleset.h`. They do not define a
-  second struct.
+  exports only its `client_rulesetN_export` function. ruleset5
+  exports `client_ruleset5_export` and no other symbol.
+  `game/ruleset5.h` declares that function and includes
+  `game/ruleset.h`. It does not define a second struct.
 
 The snapshot carries a small id, not the name. 0 names no ruleset.
-1 is ruleset1. 3 is ruleset3. 4 is ruleset4. HELLO does not carry
-the id.
+5 is ruleset5. An id with no linked presentation fails the view.
+HELLO does not carry the id. The header also carries `sim_tick`.
+A ruleset5 snapshot appends a name table after the objects.
+`PROTO_VIEW_RESULT` is a separate frame. The framework reads both.
+A ruleset file does not.
 
 
-ruleset1
+ruleset5
 --------
 
-`client_ruleset1_export` returns the presentation for snapshot id 1.
-The picture is one row in wire order. `r` and `l` map to RIGHT and
-LEFT. The library is `build/libruleset1.a`.
+`client_ruleset5_export` returns the presentation for snapshot id 5.
+The picture is the 10 by 10 grid, with y 9 on the top row. The
+cell's `material_id` is `terrain_id`. 1 is `~` (water), 2 is `.`
+(coast), 3 is a space (plains),
+4 is `:` (forest), and 5 is `^` (mountain). An entity covers the
+terrain. Players are objects at or above `PROTO_PLAYER_OBJECT_BASE`.
+They sort by `object_id`. The first twenty-six are `a` through `z`.
+Any further player is `@`. The same set keeps the same letters. A deer
+is `D`: the name table says `deer`, or the designation is 10. A
+hall is `H`: the name is `hall`, or the designation is 20. A name
+wins when it disagrees with the designation. Anything else is `?`.
+`w`, `a`, `s`, and `d` map to W, A, S, and D. `h` maps to HARVEST
+(9) and `j` maps to DEPOSIT (10). The command still uses x 0 and
+y 0. Movement keeps target 1. Harvest and deposit put the named
+entity on this body's cell in `target_id`, or 0 when that entity
+is absent. The library is `build/libruleset5.a`, built from
+`game/ruleset5.c`.
 
-
-ruleset3
---------
-
-`client_ruleset3_export` returns the presentation for snapshot id 3.
-The picture is the 10 by 10 grid, with y 9 on the top row. `@` is
-this body, `*` is another body, a digit is scenery, and an empty
-cell shows its material id. `w`, `a`, `s`, and `d` map to W, A, S,
-and D. The library is `build/libruleset3.a`, built from
-`game/ruleset3.c`. `game/ruleset3_space.c` is the same grid with a
-space for an empty cell. It is not linked.
-
-
-ruleset4
---------
-
-`client_ruleset4_export` returns the presentation for snapshot id 4.
-The picture and the keys are the same as ruleset3: the 10 by 10
-grid, and `w`, `a`, `s`, and `d`. The library is
-`build/libruleset4.a`, built from `game/ruleset4.c`.
+The framework prints `sim_tick` on the top bar, keeps a result
+block, keeps one cargo line, and keeps a fixed Affordances pane
+to the right of the map. Each snapshot clears that pane and
+draws this account's affordance set. That set follows the name
+table: `proto_view_affords`, then each actor, each action, and
+each `proto_afford_target`. W, D, S, and A are north, east,
+south, and west. A published target is one line, `N -> (x,y)`.
+An empty movement set reads `none`. Harvest and deposit stay
+off the pane. A movement key with no target in that set is not
+sent. A result of `PROTO_RESULT_NOT_AFFORDED` reads
+`not afforded`. A pipe prints the same words:
+`tick`, the grid, `affordances`, `results`, and `cargo: empty`
+or `cargo: holding`.
+`PROTO_VIEW_RESULT` feeds the block. A move into water or mountain
+is `rejected water` or `rejected mountain`, and the glyph stays
+where the snapshot left it. Harvest success sets cargo to holding.
+A deposit result of empty clears it. A successful deposit does not,
+because the wire does not carry a count. The name table is
+`proto_view_names` and then each `proto_view_name`, its bytes, and
+pad to 4. A snapshot id other than 5 does not carry the name
+table or the affordance sets. The view fails when that id has
+no linked presentation.
 
 
 Out of scope
