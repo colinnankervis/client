@@ -2,7 +2,7 @@ Client ruleset presentation
 ===========================
 
 The simulation contract stays in the protocol repository,
-`rulesets/ruleset1.h`, and is described in that repository's
+`rulesets/ruleset_contract.h`, and is described in that repository's
 `docs/architecture/ruleset.md`. This note does not redefine
 `struct sim_ruleset`. The client does not call `load`, `apply`, or
 `legal_actions`. The ACTIONS frame is the list of ids this player
@@ -20,9 +20,9 @@ Design
 ------
 
 - Keep the simulation interface in protocol. A ruleset may include
-  `rulesets/ruleset1.h`. The client does not define a second
+  `rulesets/ruleset_contract.h`. The client does not define a second
   `struct sim_ruleset`.
-- Keep the presentation interface in one header. `game/ruleset.h`
+- Keep the presentation interface in one header. `game/ruleset_contract.h`
   is that contract. A ruleset includes it. The framework does not
   define a second `struct ruleset_client`.
 - Registration is data-driven and optional. The entry point is
@@ -33,7 +33,7 @@ Design
 - Hide private state. Drawing helpers stay static in the ruleset
   file. The framework calls `draw`, `map_key`, and `fits`. The
   ruleset does not include the terminal, the socket, or ncurses.
-  The dependency arrow points from the ruleset to `game/ruleset.h`
+  The dependency arrow points from the ruleset to `game/ruleset_contract.h`
   and to protocol records (`proto_map_cell`, `proto_map_object`,
   and the action ids in `queue/queue.h`). A protocol header does
   not include a client ruleset.
@@ -45,7 +45,7 @@ Design
   exports only its `client_rulesetN_export` function. ruleset5
   exports `client_ruleset5_export` and no other symbol.
   `game/ruleset5.h` declares that function and includes
-  `game/ruleset.h`. It does not define a second struct.
+  `game/ruleset_contract.h`. It does not define a second struct.
 
 The snapshot carries a small id, not the name. 0 names no ruleset.
 5 is ruleset5. An id with no linked presentation fails the view.
