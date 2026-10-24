@@ -70,10 +70,10 @@ is `D`: the name table says `deer`, or the designation is 10. A
 hall is `H`: the name is `hall`, or the designation is 20. A name
 wins when it disagrees with the designation. Anything else is `?`.
 `w`, `a`, `s`, and `d` map to W, A, S, and D. `h` maps to HARVEST
-(9) and `j` maps to DEPOSIT (10). The command still uses x 0 and
-y 0. Movement keeps target 1. Harvest and deposit put the named
-entity on this body's cell in `target_id`, or 0 when that entity
-is absent. The library is `build/libruleset5.a`, built from
+(9) and `g` maps to DEPOSIT (10). The command still uses x 0 and
+y 0. Movement keeps target 1. Harvest and deposit put the one
+published entity in `target_id`. Zero targets, or more than one,
+send nothing. The library is `build/libruleset5.a`, built from
 `game/ruleset5.c`.
 
 The framework prints `sim_tick` on the top bar, keeps a result
@@ -82,18 +82,20 @@ to the right of the map. Each snapshot clears that pane and
 draws this account's affordance set. That set follows the name
 table: `proto_view_affords`, then each actor, each action, and
 each `proto_afford_target`. W, D, S, and A are north, east,
-south, and west. A published target is one line, `N -> (x,y)`.
-An empty movement set reads `none`. Harvest and deposit stay
-off the pane. A movement key with no target in that set is not
-sent. A result of `PROTO_RESULT_NOT_AFFORDED` reads
+south, and west. A published move is one line, `N -> (x,y)`.
+A harvest target is `h <name> (x,y)`, and a deposit target is
+`g <name> (x,y)`. The name is the table entry for that entity,
+or the entity id when the table has none. An empty set reads
+`none`. A movement key with no target in that set is not sent.
+`h` and `g` are sent only when that action has exactly one
+target. A result of `PROTO_RESULT_NOT_AFFORDED` reads
 `not afforded`. A pipe prints the same words:
 `tick`, the grid, `affordances`, `results`, and `cargo: empty`
 or `cargo: holding`.
 `PROTO_VIEW_RESULT` feeds the block. A move into water or mountain
 is `rejected water` or `rejected mountain`, and the glyph stays
 where the snapshot left it. Harvest success sets cargo to holding.
-A deposit result of empty clears it. A successful deposit does not,
-because the wire does not carry a count. The name table is
+A deposit result of ok or empty clears it. The name table is
 `proto_view_names` and then each `proto_view_name`, its bytes, and
 pad to 4. A snapshot id other than 5 does not carry the name
 table or the affordance sets. The view fails when that id has
