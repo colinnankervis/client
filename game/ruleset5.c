@@ -1,7 +1,7 @@
 /* ruleset5. A 10 by 10 grid. A cell shows terrain unless an
  * entity stands on it. Players sort by object id and take the
  * letters a through z; a later player is @. A deer is D and a
- * hall is H. w a s d move. h harvests and j deposits. The only
+ * hall is H. w a s d move. h harvests and g deposits. The only
  * exported symbol is client_ruleset5_export.
  * docs/architecture/ruleset.md.
  */
@@ -324,7 +324,7 @@ static int ruleset5_map_key(unsigned char key, uint16_t *action_id)
 		*action_id = (uint16_t)PROTO_ACTION_HARVEST;
 		return 1;
 	}
-	if (key == 'j' || key == 'J') {
+	if (key == 'g' || key == 'G') {
 		*action_id = (uint16_t)PROTO_ACTION_DEPOSIT;
 		return 1;
 	}

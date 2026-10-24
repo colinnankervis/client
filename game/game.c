@@ -10,7 +10,7 @@
  * reads the first snapshot and its action list. The snapshot's
  * ruleset id selects the drawing and the keys. Id 5 is ruleset5:
  * the 10 by 10 grid, terrain glyphs, a pane of the movement
- * affordances, and w a s d h j. An id with no linked presentation
+ * affordances, and w a s d h g. An id with no linked presentation
  * fails the view. Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
  * only when its generation is newer. On a terminal, one thread draws
@@ -1458,8 +1458,8 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 }
 
 /* Harvest success means this body holds cargo. A deposit that
- * finds nothing means it does not. A successful deposit removes
- * one item, and the count is not on the wire, so the flag stays.
+ * succeeds hands that item over. A deposit that finds nothing
+ * means the body was already empty. Either result clears the flag.
  */
 static void note_result(struct view_image *view, const struct proto_view_result *row)
 {
@@ -1478,7 +1478,8 @@ static void note_result(struct view_image *view, const struct proto_view_result 
 	    row->result_code == PROTO_RESULT_OK)
 		view->holding_cargo = 1;
 	else if (row->action_id == PROTO_ACTION_DEPOSIT &&
-		 row->result_code == PROTO_RESULT_EMPTY)
+		 (row->result_code == PROTO_RESULT_OK ||
+		  row->result_code == PROTO_RESULT_EMPTY))
 		view->holding_cargo = 0;
 }
 
@@ -1568,78 +1569,35 @@ static int read_view(int fd, struct view_image *view, uint64_t account)
 	}
 }
 
-/* 1 and *x,*y are this account's published cell. */
-static int actor_cell(const struct view_image *view, uint64_t account,
-		      int32_t *x, int32_t *y)
+/* Movement keeps target 1. Harvest and deposit use the one
+ * published entity. Zero targets, or more than one, are not a
+ * command: this cut has no picker.
+ */
+static int one_entity(const struct view_image *view, uint16_t id, uint64_t *entity)
 {
-	uint64_t self;
 	uint32_t i;
 
-	if (account == 0 || account >= PROTO_PLAYER_OBJECT_BASE)
-		return 0;
-	self = PROTO_PLAYER_OBJECT_BASE + account;
-	for (i = 0; i < view->object_count; i++) {
-		if (view->objects[i].object_id != self)
+	for (i = 0; i < view->afford_count; i++) {
+		if (view->affords[i].action_id != id)
 			continue;
-		*x = view->objects[i].x;
-		*y = view->objects[i].y;
+		if (view->affords[i].target_count != 1)
+			return 0;
+		if (entity != NULL)
+			*entity = view->affords[i].targets[0].entity_id;
 		return 1;
 	}
 	return 0;
 }
 
-/* Movement keeps target 1. Harvest and deposit name an entity
- * on this body's cell. Harvest with no deer sends 0, and the
- * server looks on that cell. Deposit with no hall sends 0.
- */
-static uint64_t entity_here(const struct view_image *view, int32_t x, int32_t y,
-			    int want_hall)
+static uint64_t command_target(const struct view_image *view, uint16_t action_id)
 {
-	uint32_t i;
-
-	for (i = 0; i < view->object_count; i++) {
-		const struct proto_map_object *obj = &view->objects[i];
-		const char *name = NULL;
-		uint32_t n;
-
-		if (obj->object_id >= PROTO_PLAYER_OBJECT_BASE)
-			continue;
-		if (obj->x != x || obj->y != y)
-			continue;
-		for (n = 0; n < view->name_count; n++) {
-			if (view->names[n].object_id == obj->object_id) {
-				name = view->names[n].text;
-				break;
-			}
-		}
-		if (want_hall) {
-			if (name != NULL && strcmp(name, "hall") == 0)
-				return obj->object_id;
-			if ((name == NULL || strcmp(name, "deer") != 0) &&
-			    obj->designation_id == 20u)
-				return obj->object_id;
-		} else {
-			if (name != NULL && strcmp(name, "deer") == 0)
-				return obj->object_id;
-			if ((name == NULL || strcmp(name, "hall") != 0) &&
-			    obj->designation_id == 10u)
-				return obj->object_id;
-		}
-	}
-	return 0;
-}
-
-static uint64_t command_target(const struct view_image *view, uint64_t account,
-			       uint16_t action_id)
-{
-	int32_t x = 0;
-	int32_t y = 0;
+	uint64_t entity = 0;
 
 	if (action_id != PROTO_ACTION_HARVEST && action_id != PROTO_ACTION_DEPOSIT)
 		return 1;
-	if (!actor_cell(view, account, &x, &y))
+	if (!one_entity(view, action_id, &entity))
 		return 0;
-	return entity_here(view, x, y, action_id == PROTO_ACTION_DEPOSIT);
+	return entity;
 }
 
 static int send_command(int fd, uint64_t actor, uint16_t action_id, uint64_t target)
@@ -1749,17 +1707,21 @@ static int afforded(const struct view_image *view, uint16_t id)
 	return 0;
 }
 
-/* Published movement targets. W is north, D east, S south, A west.
- * The cell on the line is the target from this account's set.
+/* Published targets. W is north, D east, S south, A west.
+ * The cell on a movement line is that destination. Harvest and
+ * deposit follow, one line per published entity: the key, the
+ * name or the id, and the cell. AFFORD_CAP is the lines the pane
+ * and the pipe keep. This cut is four moves plus one deer and
+ * one hall.
  */
-enum { AFFORD_CAP = 4, AFFORD_TEXT = 24 };
+enum { MOVE_N = 4, AFFORD_CAP = 6, AFFORD_TEXT = 48 };
 
 struct afford_move {
 	uint16_t id;
 	const char *compass;
 };
 
-static const struct afford_move afford_moves[AFFORD_CAP] = {
+static const struct afford_move afford_moves[MOVE_N] = {
 	{ PROTO_ACTION_W, "N" },
 	{ PROTO_ACTION_D, "E" },
 	{ PROTO_ACTION_S, "S" },
@@ -1770,15 +1732,63 @@ static int is_move(uint16_t id)
 {
 	int i;
 
-	for (i = 0; i < AFFORD_CAP; i++) {
+	for (i = 0; i < MOVE_N; i++) {
 		if (afford_moves[i].id == id)
 			return 1;
 	}
 	return 0;
 }
 
-/* Lines in compass order, one per published target. 0 means this
- * account's movement set is empty.
+static const struct view_afford *afford_row(const struct view_image *view, uint16_t id)
+{
+	uint32_t a;
+
+	for (a = 0; a < view->afford_count; a++) {
+		if (view->affords[a].action_id == id)
+			return &view->affords[a];
+	}
+	return NULL;
+}
+
+/* Name from the snapshot table, otherwise the entity id. */
+static void entity_label(const struct view_image *view, uint64_t id,
+			 char *dst, size_t cap)
+{
+	uint32_t i;
+
+	if (dst == NULL || cap == 0)
+		return;
+	for (i = 0; i < view->name_count; i++) {
+		if (view->names[i].object_id != id || view->names[i].text[0] == '\0')
+			continue;
+		snprintf(dst, cap, "%s", view->names[i].text);
+		return;
+	}
+	snprintf(dst, cap, "%llu", (unsigned long long)id);
+}
+
+static int append_entity_lines(const struct view_image *view, uint16_t id,
+			       const char *key, char lines[][AFFORD_TEXT], int cap, int n)
+{
+	const struct view_afford *row;
+	uint16_t t;
+
+	row = afford_row(view, id);
+	if (row == NULL)
+		return n;
+	for (t = 0; t < row->target_count && n < cap; t++) {
+		char label[PROTO_VIEW_NAME_MAX + 1];
+
+		entity_label(view, row->targets[t].entity_id, label, sizeof label);
+		snprintf(lines[n], AFFORD_TEXT, "%s %s (%d,%d)", key, label,
+			 (int)row->targets[t].x, (int)row->targets[t].y);
+		n++;
+	}
+	return n;
+}
+
+/* Movement lines in compass order, then harvest, then deposit.
+ * 0 means this account's set published nothing.
  */
 static int format_affordances(const struct view_image *view,
 			      char lines[][AFFORD_TEXT], int cap)
@@ -1788,17 +1798,11 @@ static int format_affordances(const struct view_image *view,
 
 	if (cap < 1)
 		return 0;
-	for (i = 0; i < AFFORD_CAP && n < cap; i++) {
-		const struct view_afford *row = NULL;
-		uint32_t a;
+	for (i = 0; i < MOVE_N && n < cap; i++) {
+		const struct view_afford *row;
 		uint16_t t;
 
-		for (a = 0; a < view->afford_count; a++) {
-			if (view->affords[a].action_id == afford_moves[i].id) {
-				row = &view->affords[a];
-				break;
-			}
-		}
+		row = afford_row(view, afford_moves[i].id);
 		if (row == NULL)
 			continue;
 		for (t = 0; t < row->target_count && n < cap; t++) {
@@ -1808,6 +1812,10 @@ static int format_affordances(const struct view_image *view,
 			n++;
 		}
 	}
+	n = append_entity_lines(view, (uint16_t)PROTO_ACTION_HARVEST, "h",
+				lines, cap, n);
+	n = append_entity_lines(view, (uint16_t)PROTO_ACTION_DEPOSIT, "g",
+				lines, cap, n);
 	return n;
 }
 
@@ -1822,13 +1830,16 @@ static int move_in_set(const struct view_image *view, uint16_t id)
 	return 0;
 }
 
-/* Harvest and deposit follow the id list. A ruleset5 move is sent
- * only when that action has a target in the latest set.
+/* A ruleset5 move is sent only when that action has a target.
+ * Harvest and deposit are sent only when the set names exactly
+ * one entity. Zero targets send nothing.
  */
 static int command_allowed(const struct view_image *view, uint16_t id)
 {
 	if (!afforded(view, id))
 		return 0;
+	if (id == PROTO_ACTION_HARVEST || id == PROTO_ACTION_DEPOSIT)
+		return one_entity(view, id, NULL);
 	if (view->ruleset_id == 5u && is_move(id))
 		return move_in_set(view, id);
 	return 1;
@@ -2026,10 +2037,11 @@ static void format_result(char *dst, size_t cap, const struct view_result *row)
 
 enum { RESULT_ROWS = 4 };
 
-/* Fixed pane to the right of the 12-column map. Title plus four
- * movement lines. The result block is drawn after this pane.
+/* Fixed pane to the right of the 12-column map. Title plus the
+ * movement, harvest, and deposit lines. The result block is
+ * drawn after this pane.
  */
-enum { AFFORD_COL = 14, AFFORD_WIDTH = 16, AFFORD_LINES = 5 };
+enum { AFFORD_COL = 14, AFFORD_WIDTH = 22, AFFORD_LINES = 7 };
 
 static void write_affordance_text(const struct view_image *view)
 {
@@ -2597,7 +2609,7 @@ static void *network_main(void *arg)
 		}
 		pthread_mutex_unlock(&st->mu);
 		if (have_cmd) {
-			uint64_t target = command_target(&live, st->account, cmd);
+			uint64_t target = command_target(&live, cmd);
 
 			if (command_allowed(&live, cmd) &&
 			    send_command(st->fd, st->account, cmd, target) != 0) {

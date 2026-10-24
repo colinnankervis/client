@@ -37,7 +37,7 @@ static void check(int cond, const char *what)
 
 struct captured {
 	int status;
-	char out[1024];
+	char out[2048];
 	char err[1024];
 	size_t out_n;
 	size_t err_n;
@@ -509,9 +509,66 @@ static int afford_delta(uint16_t id, int32_t *dx, int32_t *dy)
 	return 0;
 }
 
+/* One published target, or 0 when this id has none. Movement is
+ * the player's cell plus the delta and entity 0. Harvest is the
+ * first deer (designation 10). Deposit is the first hall
+ * (designation 20).
+ */
+static int afford_target_for(uint16_t id, const struct proto_map_object *player,
+			     const struct proto_map_object *objects, uint32_t nobj,
+			     struct proto_afford_target *target)
+{
+	int32_t dx;
+	int32_t dy;
+	uint32_t kind;
+	uint32_t i;
+
+	memset(target, 0, sizeof *target);
+	if (afford_delta(id, &dx, &dy)) {
+		target->x = player->x + dx;
+		target->y = player->y + dy;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_HARVEST)
+		kind = 10u;
+	else if (id == (uint16_t)PROTO_ACTION_DEPOSIT)
+		kind = 20u;
+	else
+		return 0;
+	if (objects == NULL)
+		return 0;
+	for (i = 0; i < nobj; i++) {
+		if (objects[i].object_id >= PROTO_PLAYER_OBJECT_BASE)
+			continue;
+		if (objects[i].designation_id != kind)
+			continue;
+		target->entity_id = objects[i].object_id;
+		target->x = objects[i].x;
+		target->y = objects[i].y;
+		return 1;
+	}
+	return 0;
+}
+
+static uint32_t afford_action_count(const struct proto_map_object *player,
+				    const struct proto_map_object *objects,
+				    uint32_t nobj, const uint16_t *ids, uint32_t nids)
+{
+	uint32_t n = 0;
+	uint32_t k;
+
+	for (k = 0; k < nids; k++) {
+		struct proto_afford_target target;
+
+		if (afford_target_for(ids[k], player, objects, nobj, &target))
+			n++;
+	}
+	return n;
+}
+
 /* Affordance sets follow the name table. actor_id is the account.
- * Each movement id in the action list is one target at the player's
- * cell plus that delta. An actor with no movement id is omitted.
+ * Each id in the action list that has a target is one record.
+ * An actor with no such id is omitted.
  */
 static void write_affords(int fd, const struct proto_map_object *objects,
 			  uint32_t nobj, const uint16_t *ids, uint32_t nids)
@@ -521,19 +578,9 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 	uint32_t i;
 
 	for (i = 0; i < nobj; i++) {
-		uint32_t moves = 0;
-		uint32_t k;
-
 		if (objects[i].object_id < PROTO_PLAYER_OBJECT_BASE)
 			continue;
-		for (k = 0; k < nids; k++) {
-			int32_t dx;
-			int32_t dy;
-
-			if (afford_delta(ids[k], &dx, &dy))
-				moves++;
-		}
-		if (moves > 0)
+		if (afford_action_count(&objects[i], objects, nobj, ids, nids) > 0)
 			players++;
 	}
 	memset(&hdr, 0, sizeof hdr);
@@ -541,39 +588,27 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 	check(write_all(fd, &hdr, sizeof hdr) == 0, "write affords");
 	for (i = 0; i < nobj; i++) {
 		struct proto_view_afford_actor actor;
-		uint32_t moves = 0;
+		uint32_t nacts;
 		uint32_t k;
 
 		if (objects[i].object_id < PROTO_PLAYER_OBJECT_BASE)
 			continue;
-		for (k = 0; k < nids; k++) {
-			int32_t dx;
-			int32_t dy;
-
-			if (afford_delta(ids[k], &dx, &dy))
-				moves++;
-		}
-		if (moves == 0)
+		nacts = afford_action_count(&objects[i], objects, nobj, ids, nids);
+		if (nacts == 0)
 			continue;
 		memset(&actor, 0, sizeof actor);
 		actor.actor_id = objects[i].object_id - PROTO_PLAYER_OBJECT_BASE;
-		actor.action_count = (uint16_t)moves;
+		actor.action_count = (uint16_t)nacts;
 		check(write_all(fd, &actor, sizeof actor) == 0, "write afford actor");
 		for (k = 0; k < nids; k++) {
 			struct proto_view_afford_action act;
 			struct proto_afford_target target;
-			int32_t dx;
-			int32_t dy;
 
-			if (!afford_delta(ids[k], &dx, &dy))
+			if (!afford_target_for(ids[k], &objects[i], objects, nobj, &target))
 				continue;
 			memset(&act, 0, sizeof act);
-			memset(&target, 0, sizeof target);
 			act.action_id = ids[k];
 			act.target_count = 1;
-			target.entity_id = 0;
-			target.x = objects[i].x + dx;
-			target.y = objects[i].y + dy;
 			check(write_all(fd, &act, sizeof act) == 0, "write afford action");
 			check(write_all(fd, &target, sizeof target) == 0,
 			      "write afford target");
@@ -753,7 +788,7 @@ static void write_too_many_actions(int fd)
 }
 
 static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
-			  uint16_t action_id)
+			  uint16_t action_id, uint64_t target)
 {
 	struct proto_frame frame;
 	struct proto_view_command cmd;
@@ -775,7 +810,7 @@ static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
 	check(cmd.action.reserved1 == 0, "command reserved1");
 	check(cmd.action.x == 0, "command x");
 	check(cmd.action.y == 0, "command y");
-	check(cmd.action.target_id == 1, "command target");
+	check(cmd.action.target_id == target, "command target");
 }
 
 static void write_reject(int fd, uint16_t reason, uint32_t action_id)
@@ -2605,7 +2640,7 @@ static int stayed_quiet(int fd, int ms)
 static void check_transcript(const struct captured *cap, const char *body,
 			     const char *what)
 {
-	char expect[1024];
+	char expect[2048];
 	int n;
 
 	n = snprintf(expect, sizeof expect, "account 8 game 16\n%s", body);
@@ -2626,10 +2661,12 @@ static void check_transcript(const struct captured *cap, const char *body,
  * generation with no command. 4 repeats generation 1, which is
  * ignored, then applies generation 2. 5 is QUEUE_FULL, which ends
  * the view. 6 moves the body and leaves the scenery where it is.
- * 9: r sends nothing, a into water is rejected, h harvests, and the
- * glyph stays on its cell. The affordance lines name the four
- * destinations, then read none when the next snapshot lists no
- * move, and w sends nothing.
+ * 9: r and g send nothing, a into water is rejected, h
+ * harvests the published deer, and the glyph stays on its cell.
+ * The affordance lines name the four destinations and the deer.
+ * The next snapshot lists the hall. w and h send nothing. g
+ * deposits at that hall. A deposit ok clears the holding line.
+ * Full and not afforded stay in the result block.
  */
 static void test_play(int kind)
 {
@@ -2638,7 +2675,7 @@ static void test_play(int kind)
 	char body[256];
 	char hex[65];
 	char req[2048];
-	char transcript[1024];
+	char transcript[2048];
 	uint8_t key[PROTO_TOKEN_BYTES];
 	uint8_t msg[128];
 	uint8_t cmd[sizeof(struct proto_frame) + sizeof(struct proto_view_command)];
@@ -2771,7 +2808,7 @@ static void test_play(int kind)
 		goto done;
 	}
 	if (kind == 0) {
-		if (write_fd_all(master, "w\nB\n\n") != 0 ||
+		if (write_fd_all(master, "w\nB\n\nh\ng\n") != 0 ||
 		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play local refuse");
 			goto done;
@@ -2784,6 +2821,8 @@ static void test_play(int kind)
 		uint64_t name_id;
 		const char *name_text;
 		char grid[256];
+		char hall_grid[256];
+		char *hall_row;
 		size_t gn;
 		int y;
 
@@ -2815,14 +2854,19 @@ static void test_play(int kind)
 		memcpy(grid + gn, "  0123456789\n", 13);
 		gn += 13;
 		grid[gn] = '\0';
-		if (write_fd_all(master, "r\n") != 0 ||
+		memcpy(hall_grid, grid, gn + 1);
+		hall_row = strstr(hall_grid, "0 ~a^");
+		check(hall_row != NULL, "play ruleset5 hall row");
+		if (hall_row != NULL)
+			hall_row[4] = 'H';
+		if (write_fd_all(master, "r\ng\n") != 0 ||
 		    !stayed_quiet(game_fd, 120) ||
 		    write_fd_all(master, "a\n") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 			check(0, "play ruleset5 water");
 			goto done;
 		}
-		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_A);
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_A, 1);
 		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_A,
 				   (uint16_t)PROTO_RESULT_REJECTED, PROTO_TERRAIN_WATER);
 		put_entity(&objs[0], 1, 1, 0, 10);
@@ -2837,18 +2881,40 @@ static void test_play(int kind)
 			check(0, "play ruleset5 harvest");
 			goto done;
 		}
-		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_HARVEST);
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_HARVEST, 1);
 		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_HARVEST,
 				   (uint16_t)PROTO_RESULT_OK, 0);
-		ids[0] = (uint16_t)PROTO_ACTION_HARVEST;
+		put_entity(&objs[0], 2, 2, 0, 20);
+		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		name_id = 2;
+		name_text = "hall";
+		ids[0] = (uint16_t)PROTO_ACTION_DEPOSIT;
 		write_ruleset5(game_fd, 3, 9, terrain, objs, 2, ids, 1, &name_id,
 			       &name_text, 1);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 			check(0, "play ruleset5 redraw");
 			goto done;
 		}
-		if (write_fd_all(master, "w\n") != 0 || !stayed_quiet(game_fd, 120)) {
+		if (write_fd_all(master, "w\nh\n") != 0 || !stayed_quiet(game_fd, 120)) {
 			check(0, "play ruleset5 unafforded move");
+			goto done;
+		}
+		if (write_fd_all(master, "g\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play ruleset5 deposit");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_DEPOSIT, 2);
+		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_DEPOSIT,
+				   (uint16_t)PROTO_RESULT_OK, 0);
+		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_HARVEST,
+				   (uint16_t)PROTO_RESULT_FULL, 0);
+		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_DEPOSIT,
+				   (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		write_ruleset5(game_fd, 4, 10, terrain, objs, 2, ids, 1, &name_id,
+			       &name_text, 1);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+			check(0, "play ruleset5 deposit redraw");
 			goto done;
 		}
 		if (write_fd_all(master, "q\n") != 0) {
@@ -2873,6 +2939,7 @@ static void test_play(int kind)
 			     "E -> (2,0)\n"
 			     "S -> (1,-1)\n"
 			     "W -> (0,0)\n"
+			     "h deer (1,0)\n"
 			     "results\ncargo: empty\n"
 			     "\ntick 8\n%s"
 			     "affordances\n"
@@ -2880,17 +2947,25 @@ static void test_play(int kind)
 			     "E -> (2,0)\n"
 			     "S -> (1,-1)\n"
 			     "W -> (0,0)\n"
+			     "h deer (1,0)\n"
 			     "results\nA rejected water\ncargo: empty\n"
 			     "\ntick 9\n%s"
 			     "affordances\n"
-			     "none\n"
+			     "g hall (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
-			     "cargo: holding\nend program\n",
-			     grid, grid, grid) >= (int)sizeof transcript)
+			     "cargo: holding\n"
+			     "\ntick 10\n%s"
+			     "affordances\n"
+			     "g hall (2,0)\n"
+			     "results\nA rejected water\nharvest ok\n"
+			     "deposit ok\nharvest full\ndeposit not afforded\n"
+			     "cargo: empty\nend program\n",
+			     grid, grid, hall_grid, hall_grid) >= (int)sizeof transcript)
 			check(0, "play ruleset5 transcript fits");
 		check(cap.status == 0, "play ruleset5 exits 0");
 		check_transcript(&cap, transcript, "play ruleset5 transcript");
 		check(strstr(cap.out, "0 ~a^") != NULL, "play ruleset5 glyph stayed");
+		check(strstr(cap.out, "0 ~aH") != NULL, "play ruleset5 hall glyph");
 		check(strstr(cap.err, "game: view failed\n") == NULL,
 		      "play ruleset5 stays up");
 		goto done;
@@ -2949,7 +3024,7 @@ static void test_play(int kind)
 		check(0, "play read east");
 		goto done;
 	}
-	check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D);
+	check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D, 1);
 	if (kind == 2) {
 		size_t tn = 0;
 		int k;
@@ -3093,7 +3168,7 @@ static void test_play(int kind)
 		check(0, "play read north");
 		goto done;
 	}
-	check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_W);
+	check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_W, 1);
 	write_plains(game_fd, 3, 3, 1, 0, -1, east_only, 1);
 	if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 	    write_fd_all(master, "Q\n") != 0) {
