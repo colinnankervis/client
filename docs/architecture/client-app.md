@@ -147,7 +147,8 @@ line to stderr and exit 2. A missing argument to a flag does the same.
         One line to stdout. Exit 0.
 
     --config PATH
-        Config file. Overrides the file in the home directory.
+        Key file, including the file name. Required when present.
+        A missing argument exits 2.
 
     --cache PATH
         Cache directory. Overrides the cache under the home directory.
@@ -160,6 +161,14 @@ line to stderr and exit 2. A missing argument to a flag does the same.
         Game account this process will log in as. Selects
         accounts/<id>/ before the prompt. Two launches can name two
         accounts. The server still accepts or rejects the login.
+
+The key file is `--config`, otherwise `CLIENT_CONFIG` when that
+variable is set and not empty, otherwise `./client.conf`. The
+program opens that one path. A missing file prints
+`game: cannot read config PATH` and exits 1. A file that does
+not parse prints `game: bad config PATH` and exits 1. `--help`
+and `--version` do not open it. A usage error exits 2 before
+the file is opened.
 
 The interactive program needs no flags. A command on the argument
 list runs that command and exits, which is the script form. No
@@ -177,7 +186,7 @@ the current directory.
     GAME_HOME
         The directory this note calls ~/.game.d. An absolute path.
         Overrides the default of $HOME/.game.d. A flag is not
-        required; --config, --cache, and --log override the pieces.
+        required; --cache and --log override those pieces.
 
     PATH
         Left alone. The program does not search PATH for its config
@@ -228,10 +237,11 @@ an account directory the same way. A missing directory is not an
 error from the person; the program makes it. A directory it cannot
 create is an error on stderr and exit 1.
 
-The current directory is not a config location. A launch from a
-window manager has whatever cwd the script left. Relative paths in
-the program's own files are a bug. Paths from the person are used as
-given.
+The key file is the exception. With no `--config` flag and no
+`CLIENT_CONFIG` variable, the program reads `./client.conf`.
+A launch from a window manager has whatever cwd the script left.
+Relative paths in the program's own files are a bug. Paths from
+the person are used as given.
 
 XDG_CONFIG_HOME, XDG_CACHE_HOME, and XDG_STATE_HOME are the other
 layout: config under ~/.config, cache under ~/.cache, logs under
@@ -244,7 +254,8 @@ directory is not.
 8. Config
 ---------
 
-A missing config file is the compiled default. The program may write
+The key file in section 5 is required. The host file below is
+separate. A missing host file is the compiled default. The program may write
 that default on first run. A config file that does not parse is an
 error on stderr and exit 1. Do not start from a half-read file.
 
@@ -415,43 +426,75 @@ The top bar is the username, the game name, and `tick` plus the
 snapshot's `sim_tick`. The number stays on the bar. A later
 snapshot replaces it when the generation is newer.
 
-The map is the 10 by 10 grid from `game/ruleset5.c`. Terrain comes
+The map is the 10 by 10 grid from `game/ruleset5.c`. Row numbers
+and the column axis are not drawn. Terrain comes
 from `proto_map_cell.material_id`, which is `terrain_id` on this
 ruleset: `~` water, `.` coast, a space for plains, `:` forest,
 `^` mountain. Entities cover the terrain. Deer (`deer`, or
 designation 10) is `D`. Hall (`hall`, or designation 20) is `H`.
 Players sort by object id and take `a` through `z`. A player past
 the twenty-sixth is `@`. Any other object is `?`. The name table after
-the object list is how a name becomes an id. Harvest and deposit
-use the one published affordance entity as `target_id`. Movement
-still sends target 1.
+the object list names positioned entities. Harvest uses the one
+published harvest entity as `target_id`. Deposit uses the selected
+cargo id. Movement still sends target 1.
 
 To the right of the map, a fixed pane is titled Affordances.
 Each snapshot clears that pane and draws it again from the
 affordance sets that follow the name table. The sets kept are
 this account's. W is north, D is east, S is south, and A is
 west. Each published move is one line, `N -> (x,y)`. A harvest
-target is `h <name> (x,y)` and a deposit target is
-`g <name> (x,y)`, using the name table or the entity id. An
-empty set reads `none`. The pane is advisory. A movement key
-whose action has no target in the latest set is not sent. `h`
-and `g` send only when that action has exactly one target. The
+target is the configured character, the name, and the cell. With
+the sample file that is `h <name> (x,y)`, using the name table
+or the entity id. A deposit target uses the cargo array or the
+decimal id, at the hall cell. With the sample file that is
+`j <cargo name> (x,y)`. There can be more
+than one deposit line. An empty set reads `none`. The pane is
+advisory. A movement key whose action has no target in the
+latest set is not sent. The harvest key sends when that action
+has exactly one target. The deposit key sends when the set lists
+deposit with at least one target and the selected id is one of
+them. The sample binds those keys to `h` and `j`. Digit keys `1`
+through `8` select that cargo line when the byte is not a bound
+key. They are not commands. The
 result line is the outcome when a command is applied. A move the
 server reports as not in the set reads `not afforded`.
 
-Under the map, a reversed block is reserved for command results.
-Each `PROTO_VIEW_RESULT` adds one line: the action, then the
-outcome. A move the server rejected for water or mountain reads
-`rejected water` or `rejected mountain`. The client does not step
-the glyph. The next snapshot is what moves it. Admission
-`REJECT` is still the `command refused` note on the prompt line.
-It is not a line in this block.
+Under the map, a reversed block holds command results. Up to
+four rows sit above the prompt. Each `PROTO_VIEW_RESULT`
+adds one line: the action, then the outcome. A move the server
+rejected for water or mountain reads `rejected water` or
+`rejected mountain`. The client does not step the glyph. The
+next snapshot is what moves it. Admission `REJECT` is still the
+`command refused` note on the prompt line. It is not a line in
+this block.
 
-One line under the block is cargo. It reads `cargo: empty` or
-`cargo: holding`. Harvest success sets holding. A deposit result
-of ok or empty clears it. The public object list does not carry a
-quantity, so the line does not print one.
+The curses cargo pane starts one column past the right edge of
+the Affordances pane, on the row under the status bar. That edge
+is the longest line in the pane. Its heading is
+reverse video. An empty pack titles that heading `cargo: empty`.
+A full pack titles it `cargo: full`. A pack with at least one
+free slot titles it `cargo:`. Item lines are regular video, in
+snapshot order, and the pane grows by one row per carried item
+so every slot can show. A short screen keeps the heading and
+clips the highest indexes. An empty pack on the pipe is
+
+    cargo:
+    empty
+
+A pack with items marks the selected line with `>` and indents
+the others by two spaces. Kind, quantity, and id are decimal.
+A name length of 0 prints the decimal id in the name position:
+
+    cargo:
+    > meat kind 11 qty 1 id 1000
+      hide kind 12 qty 1 id 1001
+
+The next snapshot replaces the pack, including the first snapshot
+after login and after reconnect. A result updates the result
+block and leaves the pack as that snapshot published it. A
+missing cargo section fails the frame.
 
 A pipe has no curses window. It prints the same words in order:
 the tick line, the grid, `affordances`, each affordance line or
-`none`, `results`, each result line, and the cargo line.
+`none`, `results`, each result line, `cargo:`, and either
+`empty` or one line per item.

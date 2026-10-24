@@ -354,16 +354,15 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 	check(write_all(fd, msg, sizeof frame + n) == 0, "write view");
 }
 
-/* One row of a plains pipe grid. A player at (px, py) is a.
- * Scenery at (sx, 0) is ?. The player covers the scenery.
- * A negative coordinate omits that object.
+/* One row of a plains pipe grid. Ten glyphs and a newline.
+ * A player at (px, py) is a. Scenery at (sx, 0) is ?. The
+ * player covers the scenery. A negative coordinate omits
+ * that object.
  */
 static void plains_row(char *row, int y, int px, int py, int sx)
 {
 	int x;
 
-	row[0] = (char)('0' + y);
-	row[1] = ' ';
 	for (x = 0; x < 10; x++) {
 		char glyph = ' ';
 
@@ -371,10 +370,10 @@ static void plains_row(char *row, int y, int px, int py, int sx)
 			glyph = '?';
 		if (px == x && py == y)
 			glyph = 'a';
-		row[2 + x] = glyph;
+		row[x] = glyph;
 	}
-	row[12] = '\n';
-	row[13] = '\0';
+	row[10] = '\n';
+	row[11] = '\0';
 }
 
 /* One ruleset5 pipe screen. afford includes its trailing newline.
@@ -403,17 +402,17 @@ static int append_screen(char *dst, size_t cap, size_t *used,
 	}
 	for (y = 9; y >= 0; y--) {
 		plains_row(row, y, px, py, sx);
-		if (n + 13 >= cap)
+		if (n + 11 >= cap)
 			return -1;
-		memcpy(dst + n, row, 13);
-		n += 13;
+		memcpy(dst + n, row, 11);
+		n += 11;
 	}
 	k = snprintf(dst + n, cap - n,
-		     "  0123456789\n"
 		     "affordances\n"
 		     "%s"
 		     "results\n"
-		     "cargo: empty\n",
+		     "cargo:\n"
+		     "empty\n",
 		     afford);
 	if (k < 0 || n + (size_t)k >= cap)
 		return -1;
@@ -509,10 +508,93 @@ static int afford_delta(uint16_t id, int32_t *dx, int32_t *dy)
 	return 0;
 }
 
+/* One carried item in a ruleset5 cargo section. The deposit
+ * affordance names these ids. The hall cell is only the display
+ * coordinate.
+ */
+struct test_item {
+	uint64_t object_id;
+	uint32_t kind;
+	int32_t quantity;
+	const char *name;
+};
+
+/* 1 found a hall (designation 20) that is not a player. x and y
+ * may be NULL when only the presence matters.
+ */
+static int find_hall(const struct proto_map_object *objects, uint32_t nobj,
+		     int32_t *x, int32_t *y)
+{
+	uint32_t i;
+
+	if (objects == NULL)
+		return 0;
+	for (i = 0; i < nobj; i++) {
+		if (objects[i].object_id >= PROTO_PLAYER_OBJECT_BASE)
+			continue;
+		if (objects[i].designation_id != 20u)
+			continue;
+		if (x != NULL)
+			*x = objects[i].x;
+		if (y != NULL)
+			*y = objects[i].y;
+		return 1;
+	}
+	return 0;
+}
+
+/* Deposit is one action when the pack has an item and a hall is
+ * on the map. Otherwise the action is omitted.
+ */
+static int deposit_offered(const struct proto_map_object *objects, uint32_t nobj,
+			   const struct test_item *cargo, uint32_t ncargo)
+{
+	if (cargo == NULL || ncargo == 0)
+		return 0;
+	return find_hall(objects, nobj, NULL, NULL);
+}
+
+/* Account 8, cap 8. Count 0 is the header and no items. Name bytes
+ * follow each item, then pad to 4.
+ */
+static void write_cargo(int fd, const struct test_item *items, uint32_t count)
+{
+	struct proto_view_cargo hdr;
+	uint32_t i;
+
+	memset(&hdr, 0, sizeof hdr);
+	hdr.account_id = 8;
+	hdr.count = count;
+	hdr.cap = PROTO_MAP5_CARGO_CAP;
+	check(write_all(fd, &hdr, sizeof hdr) == 0, "write cargo");
+	if (items == NULL || count == 0)
+		return;
+	for (i = 0; i < count; i++) {
+		struct proto_view_cargo_item item;
+		unsigned char pad[4];
+		size_t len;
+		size_t pad_n;
+
+		memset(&item, 0, sizeof item);
+		memset(pad, 0, sizeof pad);
+		len = items[i].name == NULL ? 0 : strlen(items[i].name);
+		item.object_id = items[i].object_id;
+		item.designation_id = items[i].kind;
+		item.quantity = items[i].quantity;
+		item.name_len = (uint16_t)len;
+		check(write_all(fd, &item, sizeof item) == 0, "write cargo item");
+		if (len != 0)
+			check(write_all(fd, items[i].name, len) == 0, "write cargo name");
+		pad_n = (4u - (len % 4u)) % 4u;
+		if (pad_n != 0)
+			check(write_all(fd, pad, pad_n) == 0, "write cargo pad");
+	}
+}
+
 /* One published target, or 0 when this id has none. Movement is
  * the player's cell plus the delta and entity 0. Harvest is the
- * first deer (designation 10). Deposit is the first hall
- * (designation 20).
+ * first deer (designation 10). Deposit is a cargo list, not one
+ * map object.
  */
 static int afford_target_for(uint16_t id, const struct proto_map_object *player,
 			     const struct proto_map_object *objects, uint32_t nobj,
@@ -520,7 +602,6 @@ static int afford_target_for(uint16_t id, const struct proto_map_object *player,
 {
 	int32_t dx;
 	int32_t dy;
-	uint32_t kind;
 	uint32_t i;
 
 	memset(target, 0, sizeof *target);
@@ -529,18 +610,12 @@ static int afford_target_for(uint16_t id, const struct proto_map_object *player,
 		target->y = player->y + dy;
 		return 1;
 	}
-	if (id == (uint16_t)PROTO_ACTION_HARVEST)
-		kind = 10u;
-	else if (id == (uint16_t)PROTO_ACTION_DEPOSIT)
-		kind = 20u;
-	else
-		return 0;
-	if (objects == NULL)
+	if (id != (uint16_t)PROTO_ACTION_HARVEST || objects == NULL)
 		return 0;
 	for (i = 0; i < nobj; i++) {
 		if (objects[i].object_id >= PROTO_PLAYER_OBJECT_BASE)
 			continue;
-		if (objects[i].designation_id != kind)
+		if (objects[i].designation_id != 10u)
 			continue;
 		target->entity_id = objects[i].object_id;
 		target->x = objects[i].x;
@@ -552,7 +627,8 @@ static int afford_target_for(uint16_t id, const struct proto_map_object *player,
 
 static uint32_t afford_action_count(const struct proto_map_object *player,
 				    const struct proto_map_object *objects,
-				    uint32_t nobj, const uint16_t *ids, uint32_t nids)
+				    uint32_t nobj, const uint16_t *ids, uint32_t nids,
+				    const struct test_item *cargo, uint32_t ncargo)
 {
 	uint32_t n = 0;
 	uint32_t k;
@@ -560,6 +636,11 @@ static uint32_t afford_action_count(const struct proto_map_object *player,
 	for (k = 0; k < nids; k++) {
 		struct proto_afford_target target;
 
+		if (ids[k] == (uint16_t)PROTO_ACTION_DEPOSIT) {
+			if (deposit_offered(objects, nobj, cargo, ncargo))
+				n++;
+			continue;
+		}
 		if (afford_target_for(ids[k], player, objects, nobj, &target))
 			n++;
 	}
@@ -568,10 +649,12 @@ static uint32_t afford_action_count(const struct proto_map_object *player,
 
 /* Affordance sets follow the name table. actor_id is the account.
  * Each id in the action list that has a target is one record.
- * An actor with no such id is omitted.
+ * Deposit is one record whose targets are the cargo item ids at
+ * the hall cell. An actor with no such id is omitted.
  */
 static void write_affords(int fd, const struct proto_map_object *objects,
-			  uint32_t nobj, const uint16_t *ids, uint32_t nids)
+			  uint32_t nobj, const uint16_t *ids, uint32_t nids,
+			  const struct test_item *cargo, uint32_t ncargo)
 {
 	struct proto_view_affords hdr;
 	uint32_t players = 0;
@@ -580,7 +663,8 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 	for (i = 0; i < nobj; i++) {
 		if (objects[i].object_id < PROTO_PLAYER_OBJECT_BASE)
 			continue;
-		if (afford_action_count(&objects[i], objects, nobj, ids, nids) > 0)
+		if (afford_action_count(&objects[i], objects, nobj, ids, nids,
+					cargo, ncargo) > 0)
 			players++;
 	}
 	memset(&hdr, 0, sizeof hdr);
@@ -593,7 +677,8 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 
 		if (objects[i].object_id < PROTO_PLAYER_OBJECT_BASE)
 			continue;
-		nacts = afford_action_count(&objects[i], objects, nobj, ids, nids);
+		nacts = afford_action_count(&objects[i], objects, nobj, ids, nids,
+					    cargo, ncargo);
 		if (nacts == 0)
 			continue;
 		memset(&actor, 0, sizeof actor);
@@ -604,6 +689,29 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 			struct proto_view_afford_action act;
 			struct proto_afford_target target;
 
+			if (ids[k] == (uint16_t)PROTO_ACTION_DEPOSIT) {
+				int32_t hx = 0;
+				int32_t hy = 0;
+				uint32_t t;
+
+				if (!deposit_offered(objects, nobj, cargo, ncargo))
+					continue;
+				find_hall(objects, nobj, &hx, &hy);
+				memset(&act, 0, sizeof act);
+				act.action_id = ids[k];
+				act.target_count = (uint16_t)ncargo;
+				check(write_all(fd, &act, sizeof act) == 0,
+				      "write afford action");
+				for (t = 0; t < ncargo; t++) {
+					memset(&target, 0, sizeof target);
+					target.entity_id = cargo[t].object_id;
+					target.x = hx;
+					target.y = hy;
+					check(write_all(fd, &target, sizeof target) == 0,
+					      "write afford target");
+				}
+				continue;
+			}
 			if (!afford_target_for(ids[k], &objects[i], objects, nobj, &target))
 				continue;
 			memset(&act, 0, sizeof act);
@@ -617,15 +725,17 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 }
 
 /* One ruleset5 observation: cells, objects, the name table, the
- * affordance sets, then actions. terrain[y][x] is the cell's
- * terrain id. y is the outer index.
+ * affordance sets, the cargo section, then actions. terrain[y][x]
+ * is the cell's terrain id. y is the outer index. cargo NULL and
+ * count 0 is the empty pack header.
  */
 static void write_ruleset5(int fd, uint64_t generation, uint64_t sim_tick,
 			   const uint32_t terrain[10][10],
 			   const struct proto_map_object *objects, uint32_t nobj,
 			   const uint16_t *ids, uint32_t nids,
 			   const uint64_t *name_ids, const char *const *names,
-			   uint32_t nnames)
+			   uint32_t nnames, const struct test_item *cargo,
+			   uint32_t ncargo)
 {
 	struct proto_view_snapshot snap;
 	struct proto_view_actions acts;
@@ -661,7 +771,8 @@ static void write_ruleset5(int fd, uint64_t generation, uint64_t sim_tick,
 		check(write_all(fd, objects, (size_t)nobj * sizeof objects[0]) == 0,
 		      "write ruleset5 objects");
 	write_name_table(fd, name_ids, names, nnames);
-	write_affords(fd, objects, nobj, ids, nids);
+	write_affords(fd, objects, nobj, ids, nids, cargo, ncargo);
+	write_cargo(fd, cargo, ncargo);
 	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
 	if (nids == 0)
 		return;
@@ -727,7 +838,7 @@ static void write_plains(int fd, uint64_t generation, uint64_t sim_tick,
 		put_entity(&objs[nobj++], PROTO_PLAYER_OBJECT_BASE + 8,
 			   player_x, player_y, 30);
 	write_ruleset5(fd, generation, sim_tick, terrain, objs, nobj, ids, nids,
-		       NULL, NULL, 0);
+		       NULL, NULL, 0, NULL, 0);
 }
 
 static void write_plains_cells(int fd, struct proto_map_cell cells[100], int spoil)
@@ -765,7 +876,8 @@ static void write_empty_tail(int fd, uint32_t action_count)
 	memset(&acts, 0, sizeof acts);
 	acts.count = action_count;
 	write_name_table(fd, NULL, NULL, 0);
-	write_affords(fd, NULL, 0, NULL, 0);
+	write_affords(fd, NULL, 0, NULL, 0, NULL, 0);
+	write_cargo(fd, NULL, 0);
 	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
 }
 
@@ -905,7 +1017,9 @@ static void test_flags(void)
 		     "   or: game --web ORIGIN --username NAME --password PASS\n"
 		     "   or: game --web ORIGIN --username NAME --game NAME\n"
 		     "   or: game --web ORIGIN --username NAME --password PASS "
-		     "--game NAME\n") == 0,
+		     "--game NAME\n"
+		     "Key file: --config FILE, else CLIENT_CONFIG, else "
+		     "./client.conf.\n") == 0,
 	      "--help usage");
 	check(cap.err_n == 0, "--help stderr empty");
 
@@ -939,6 +1053,103 @@ static void test_flags(void)
 
 	run_args(operand, &cap);
 	check(cap.status == 2, "operand exits 2");
+}
+
+/* The chosen key file is required. --help does not open it.
+ * A usage error exits 2 before the file is opened.
+ */
+static void test_config(void)
+{
+	struct captured cap;
+	char path[] = "/tmp/client-conf-XXXXXX";
+	char bad_err[160];
+	char *help[] = {game_bin, "--help", NULL};
+	char *none[] = {game_bin, NULL};
+	char *no_arg[] = {game_bin, "--config", NULL};
+	char *missing[] = {game_bin, "--web", "http://127.0.0.1:9",
+			   "--username", "alice", "--password", "pw",
+			   "--game", "alpha", "--config",
+			   "/no/such/client.conf", NULL};
+	char *env_missing[] = {game_bin, "--web", "http://127.0.0.1:9",
+			       "--username", "alice", "--password", "pw",
+			       "--game", "alpha", NULL};
+	char *bad_av[12];
+	const char *body =
+		"PROTO_ACTION_W=w\n"
+		"PROTO_ACTION_A=a\n"
+		"PROTO_ACTION_S=s\n"
+		"PROTO_ACTION_D=d\n"
+		"PROTO_ACTION_HARVEST=h\n"
+		"PROTO_ACTION_DEPOSIT=j\n";
+	int fd;
+	size_t n;
+	ssize_t wrote;
+
+	setenv("CLIENT_CONFIG", "/no/such/client.conf", 1);
+	run_args(help, &cap);
+	unsetenv("CLIENT_CONFIG");
+	check(cap.status == 0, "--help skips a missing key file");
+	check(cap.err_n == 0, "--help key file stderr empty");
+
+	setenv("CLIENT_CONFIG", "/no/such/client.conf", 1);
+	run_args(none, &cap);
+	unsetenv("CLIENT_CONFIG");
+	check(cap.status == 2, "usage exits before the key file");
+
+	run_args(no_arg, &cap);
+	check(cap.status == 2, "missing --config argument exits 2");
+
+	run_args(missing, &cap);
+	check(cap.status == 1, "missing --config file exits 1");
+	check(strcmp(cap.err, "game: cannot read config /no/such/client.conf\n") == 0,
+	      "missing --config file message");
+	check(cap.out_n == 0, "missing --config file stdout empty");
+
+	setenv("CLIENT_CONFIG", "/no/such/client.conf", 1);
+	run_args(env_missing, &cap);
+	unsetenv("CLIENT_CONFIG");
+	check(cap.status == 1, "missing CLIENT_CONFIG file exits 1");
+	check(strcmp(cap.err, "game: cannot read config /no/such/client.conf\n") == 0,
+	      "missing CLIENT_CONFIG file message");
+	check(cap.out_n == 0, "missing CLIENT_CONFIG stdout empty");
+
+	fd = mkstemp(path);
+	check(fd >= 0, "key file temp");
+	if (fd < 0)
+		return;
+	n = strlen(body);
+	wrote = write(fd, body, n);
+	if (wrote < 0 || (size_t)wrote != n) {
+		close(fd);
+		unlink(path);
+		check(0, "write key file");
+		return;
+	}
+	if (close(fd) != 0) {
+		unlink(path);
+		check(0, "write key file");
+		return;
+	}
+	bad_av[0] = game_bin;
+	bad_av[1] = "--web";
+	bad_av[2] = "http://127.0.0.1:9";
+	bad_av[3] = "--username";
+	bad_av[4] = "alice";
+	bad_av[5] = "--password";
+	bad_av[6] = "pw";
+	bad_av[7] = "--game";
+	bad_av[8] = "alpha";
+	bad_av[9] = "--config";
+	bad_av[10] = path;
+	bad_av[11] = NULL;
+	setenv("CLIENT_CONFIG", "/no/such/client.conf", 1);
+	run_args(bad_av, &cap);
+	unsetenv("CLIENT_CONFIG");
+	unlink(path);
+	snprintf(bad_err, sizeof bad_err, "game: bad config %s\n", path);
+	check(cap.status == 1, "incomplete key file exits 1");
+	check(strcmp(cap.err, bad_err) == 0, "incomplete key file message");
+	check(cap.out_n == 0, "incomplete key file stdout empty");
 }
 
 
@@ -1966,7 +2177,7 @@ static void test_web_session(int kind)
 		name_text[0] = "deer";
 		name_text[1] = "stone";
 		write_ruleset5(game_fd, 1, 42, terrain, objs, 13, ids, 4,
-			       name_ids, name_text, 2);
+			       name_ids, name_text, 2, NULL, 0);
 	} else {
 		write_plains(game_fd, 1, 1, -1, -1, -1, NULL, 0);
 	}
@@ -2012,23 +2223,20 @@ static void test_web_session(int kind)
 				glyphs[6] = 'H';
 				glyphs[7] = '?';
 			}
-			row[0] = (char)('0' + y);
-			row[1] = ' ';
-			memcpy(row + 2, glyphs, 10);
-			row[12] = '\n';
-			row[13] = '\0';
-			check(n + 13 < sizeof expect, "ruleset5 expect room");
-			memcpy(expect + n, row, 13);
-			n += 13;
+			memcpy(row, glyphs, 10);
+			row[10] = '\n';
+			row[11] = '\0';
+			check(n + 11 < sizeof expect, "ruleset5 expect room");
+			memcpy(expect + n, row, 11);
+			n += 11;
 		}
 		k = snprintf(expect + n, sizeof expect - n,
-			     "  0123456789\n"
 			     "affordances\n"
 			     "N -> (7,2)\n"
 			     "E -> (8,1)\n"
 			     "S -> (7,0)\n"
 			     "W -> (6,1)\n"
-			     "results\ncargo: empty\n");
+			     "results\ncargo:\nempty\n");
 		check(k > 0 && n + (size_t)k < sizeof expect, "ruleset5 expect tail");
 		n += (size_t)k;
 		expect[n] = '\0';
@@ -2655,18 +2863,20 @@ static void check_transcript(const struct captured *cap, const char *body,
 
 /* Every play kind is a ruleset5 plains grid, except kind 9, which
  * is the water and harvest picture. 0 plays w, B, an empty line,
- * d, w, and Q. Keys that are not afforded send nothing and do not
+ * d, w, and q. Keys that are not afforded send nothing and do not
  * redraw. A newer generation redraws the map. 1 is NOT_ALLOWED,
  * then q. 2 sends d and gets silence, then q. 3 is a pushed
  * generation with no command. 4 repeats generation 1, which is
  * ignored, then applies generation 2. 5 is QUEUE_FULL, which ends
  * the view. 6 moves the body and leaves the scenery where it is.
- * 9: r and g send nothing, a into water is rejected, h
+ * 9: r, A, and j send nothing, a into water is rejected, h
  * harvests the published deer, and the glyph stays on its cell.
  * The affordance lines name the four destinations and the deer.
- * The next snapshot lists the hall. w and h send nothing. g
- * deposits at that hall. A deposit ok clears the holding line.
- * Full and not afforded stay in the result block.
+ * The next snapshot lists the hall and two carried items. w, h,
+ * and a digit past the pack send nothing. Digit 2 selects the
+ * second item and redraws. j deposits that item id. The following
+ * snapshot keeps both items. Full and not afforded stay in the
+ * result block.
  */
 static void test_play(int kind)
 {
@@ -2799,7 +3009,7 @@ static void test_play(int kind)
 		name_id = 1;
 		name_text = "deer";
 		write_ruleset5(game_fd, 1, 7, terrain, objs, 2, ids, 5, &name_id,
-			       &name_text, 1);
+			       &name_text, 1, NULL, 0);
 	} else {
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
@@ -2808,7 +3018,7 @@ static void test_play(int kind)
 		goto done;
 	}
 	if (kind == 0) {
-		if (write_fd_all(master, "w\nB\n\nh\ng\n") != 0 ||
+		if (write_fd_all(master, "w\nB\n\nh\nj\n") != 0 ||
 		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play local refuse");
 			goto done;
@@ -2820,11 +3030,21 @@ static void test_play(int kind)
 		uint16_t ids[5];
 		uint64_t name_id;
 		const char *name_text;
+		struct test_item held[2];
 		char grid[256];
 		char hall_grid[256];
 		char *hall_row;
 		size_t gn;
 		int y;
+
+		held[0].object_id = 1000;
+		held[0].kind = 11;
+		held[0].quantity = 1;
+		held[0].name = "meat";
+		held[1].object_id = 1001;
+		held[1].kind = 12;
+		held[1].quantity = 1;
+		held[1].name = "hide";
 
 		ids[0] = (uint16_t)PROTO_ACTION_W;
 		ids[1] = (uint16_t)PROTO_ACTION_A;
@@ -2845,21 +3065,17 @@ static void test_play(int kind)
 				glyphs[1] = 'a';
 				glyphs[2] = '^';
 			}
-			grid[gn++] = (char)('0' + y);
-			grid[gn++] = ' ';
 			for (i = 0; i < 10; i++)
 				grid[gn++] = glyphs[i];
 			grid[gn++] = '\n';
 		}
-		memcpy(grid + gn, "  0123456789\n", 13);
-		gn += 13;
 		grid[gn] = '\0';
 		memcpy(hall_grid, grid, gn + 1);
-		hall_row = strstr(hall_grid, "0 ~a^");
+		hall_row = strstr(hall_grid, "~a^");
 		check(hall_row != NULL, "play ruleset5 hall row");
 		if (hall_row != NULL)
-			hall_row[4] = 'H';
-		if (write_fd_all(master, "r\ng\n") != 0 ||
+			hall_row[2] = 'H';
+		if (write_fd_all(master, "r\nA\nj\n") != 0 ||
 		    !stayed_quiet(game_fd, 120) ||
 		    write_fd_all(master, "a\n") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
@@ -2874,7 +3090,7 @@ static void test_play(int kind)
 		name_id = 1;
 		name_text = "deer";
 		write_ruleset5(game_fd, 2, 8, terrain, objs, 2, ids, 5, &name_id,
-			       &name_text, 1);
+			       &name_text, 1, NULL, 0);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 		    write_fd_all(master, "h\n") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
@@ -2890,21 +3106,27 @@ static void test_play(int kind)
 		name_text = "hall";
 		ids[0] = (uint16_t)PROTO_ACTION_DEPOSIT;
 		write_ruleset5(game_fd, 3, 9, terrain, objs, 2, ids, 1, &name_id,
-			       &name_text, 1);
+			       &name_text, 1, held, 2);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 			check(0, "play ruleset5 redraw");
 			goto done;
 		}
-		if (write_fd_all(master, "w\nh\n") != 0 || !stayed_quiet(game_fd, 120)) {
+		if (write_fd_all(master, "w\nh\n3\n") != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play ruleset5 unafforded move");
 			goto done;
 		}
-		if (write_fd_all(master, "g\n") != 0 ||
+		if (write_fd_all(master, "2\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+			check(0, "play ruleset5 select");
+			goto done;
+		}
+		if (write_fd_all(master, "j\n") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 			check(0, "play ruleset5 deposit");
 			goto done;
 		}
-		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_DEPOSIT, 2);
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_DEPOSIT, 1001);
 		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_DEPOSIT,
 				   (uint16_t)PROTO_RESULT_OK, 0);
 		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_HARVEST,
@@ -2912,7 +3134,7 @@ static void test_play(int kind)
 		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_DEPOSIT,
 				   (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
 		write_ruleset5(game_fd, 4, 10, terrain, objs, 2, ids, 1, &name_id,
-			       &name_text, 1);
+			       &name_text, 1, held, 2);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 			check(0, "play ruleset5 deposit redraw");
 			goto done;
@@ -2940,7 +3162,7 @@ static void test_play(int kind)
 			     "S -> (1,-1)\n"
 			     "W -> (0,0)\n"
 			     "h deer (1,0)\n"
-			     "results\ncargo: empty\n"
+			     "results\ncargo:\nempty\n"
 			     "\ntick 8\n%s"
 			     "affordances\n"
 			     "N -> (1,1)\n"
@@ -2948,24 +3170,39 @@ static void test_play(int kind)
 			     "S -> (1,-1)\n"
 			     "W -> (0,0)\n"
 			     "h deer (1,0)\n"
-			     "results\nA rejected water\ncargo: empty\n"
+			     "results\nA rejected water\ncargo:\nempty\n"
 			     "\ntick 9\n%s"
 			     "affordances\n"
-			     "g hall (2,0)\n"
+			     "j meat (2,0)\n"
+			     "j hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
-			     "cargo: holding\n"
+			     "cargo:\n"
+			     "> meat kind 11 qty 1 id 1000\n"
+			     "  hide kind 12 qty 1 id 1001\n"
+			     "\ntick 9\n%s"
+			     "affordances\n"
+			     "j meat (2,0)\n"
+			     "j hide (2,0)\n"
+			     "results\nA rejected water\nharvest ok\n"
+			     "cargo:\n"
+			     "  meat kind 11 qty 1 id 1000\n"
+			     "> hide kind 12 qty 1 id 1001\n"
 			     "\ntick 10\n%s"
 			     "affordances\n"
-			     "g hall (2,0)\n"
+			     "j meat (2,0)\n"
+			     "j hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
 			     "deposit ok\nharvest full\ndeposit not afforded\n"
-			     "cargo: empty\nend program\n",
-			     grid, grid, hall_grid, hall_grid) >= (int)sizeof transcript)
+			     "cargo:\n"
+			     "  meat kind 11 qty 1 id 1000\n"
+			     "> hide kind 12 qty 1 id 1001\n"
+			     "end program\n",
+			     grid, grid, hall_grid, hall_grid, hall_grid) >= (int)sizeof transcript)
 			check(0, "play ruleset5 transcript fits");
 		check(cap.status == 0, "play ruleset5 exits 0");
 		check_transcript(&cap, transcript, "play ruleset5 transcript");
-		check(strstr(cap.out, "0 ~a^") != NULL, "play ruleset5 glyph stayed");
-		check(strstr(cap.out, "0 ~aH") != NULL, "play ruleset5 hall glyph");
+		check(strstr(cap.out, "~a^") != NULL, "play ruleset5 glyph stayed");
+		check(strstr(cap.out, "~aH") != NULL, "play ruleset5 hall glyph");
 		check(strstr(cap.err, "game: view failed\n") == NULL,
 		      "play ruleset5 stays up");
 		goto done;
@@ -3126,7 +3363,7 @@ static void test_play(int kind)
 
 		write_plains(game_fd, 2, 2, 1, 0, 0, east_only, 1);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-		    write_fd_all(master, "Q\n") != 0) {
+		    write_fd_all(master, "q\n") != 0) {
 			check(0, "play body quit");
 			goto done;
 		}
@@ -3171,7 +3408,7 @@ static void test_play(int kind)
 	check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_W, 1);
 	write_plains(game_fd, 3, 3, 1, 0, -1, east_only, 1);
 	if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-	    write_fd_all(master, "Q\n") != 0) {
+	    write_fd_all(master, "q\n") != 0) {
 		check(0, "play quit");
 		goto done;
 	}
@@ -3250,7 +3487,9 @@ int main(int argc, char **argv)
 {
 	(void)argc;
 	set_game_bin(argv[0]);
+	unsetenv("CLIENT_CONFIG");
 	test_flags();
+	test_config();
 	test_home();
 	test_web_usage();
 	test_web_password();

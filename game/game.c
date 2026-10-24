@@ -9,17 +9,19 @@
  * is not placed on that frame. After the account line this process
  * reads the first snapshot and its action list. The snapshot's
  * ruleset id selects the drawing and the keys. Id 5 is ruleset5:
- * the 10 by 10 grid, terrain glyphs, a pane of the movement
- * affordances, and w a s d h g. An id with no linked presentation
+ * the 10 by 10 grid, terrain glyphs, and a pane of the movement
+ * affordances. Key characters come from the config file. The sample
+ * binds w a s d h j, and q quits. An id with no linked presentation
  * fails the view. Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
  * only when its generation is newer. On a terminal, one thread draws
- * the view, one reads the keys, and one owns the socket. q prints
- * "end program" and exits. A heartbeat goes out on its own; a move
- * does not refresh the server expiry.
+ * the view, one reads the keys, and one owns the socket. The quit
+ * key prints "end program" and exits. A heartbeat goes out on its
+ * own; a move does not refresh the server expiry.
  */
 
 #include "session/session.h"
+#include "game/client_config.h"
 #include "game/ruleset5.h"
 #include "login/login.h"
 #include "view/view.h"
@@ -44,8 +46,12 @@
 #include <time.h>
 #include <unistd.h>
 
+struct client_binds client_binds;
+
 _Static_assert(PROTO_TOKEN_BYTES == 32, "raw key is 32 bytes");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "wire is little-endian");
+_Static_assert(PROTO_ACTION_DEPOSIT + 1u == sizeof client_binds.by_action,
+	       "bind table covers every action id");
 
 static const char usage_text[] =
 	"usage: game\n"
@@ -53,7 +59,8 @@ static const char usage_text[] =
 	"   or: game --web ORIGIN --username NAME\n"
 	"   or: game --web ORIGIN --username NAME --password PASS\n"
 	"   or: game --web ORIGIN --username NAME --game NAME\n"
-	"   or: game --web ORIGIN --username NAME --password PASS --game NAME\n";
+	"   or: game --web ORIGIN --username NAME --password PASS --game NAME\n"
+	"Key file: --config FILE, else CLIENT_CONFIG, else ./client.conf.\n";
 
 static void write_usage(FILE *fp)
 {
@@ -418,6 +425,7 @@ static int parse_status(const char *line, size_t n, int *status)
 	return 0;
 }
 
+/* HTTP header names match in either case. */
 static int header_is(const char *line, size_t n, const char *name,
 		     const char **val, size_t *val_n)
 {
@@ -1398,10 +1406,58 @@ static int read_affords(int fd, struct view_image *view, uint64_t account)
 	return 0;
 }
 
+/* ruleset5 only, after the affordance sets. The header is copied
+ * into an aligned local, then each item header, then that item's
+ * name and pad. 0 stored this account's pack. -1 fails the frame.
+ */
+static int read_cargo(int fd, struct view_image *view, uint64_t account)
+{
+	struct proto_view_cargo hdr;
+	uint32_t i;
+
+	memset(&hdr, 0, sizeof hdr);
+	if (view_read(fd, &hdr, sizeof hdr) != 0)
+		return -1;
+	if (hdr.account_id == 0 || hdr.account_id != account)
+		return -1;
+	if (hdr.cap != PROTO_MAP5_CARGO_CAP || hdr.count > PROTO_MAP5_CARGO_CAP ||
+	    hdr.count > hdr.cap)
+		return -1;
+	view->cargo_account = hdr.account_id;
+	view->cargo_count = hdr.count;
+	view->cargo_cap = hdr.cap;
+	for (i = 0; i < hdr.count; i++) {
+		struct proto_view_cargo_item item;
+		char text[PROTO_VIEW_NAME_MAX];
+		unsigned char pad[4];
+		size_t pad_n;
+
+		memset(&item, 0, sizeof item);
+		if (view_read(fd, &item, sizeof item) != 0)
+			return -1;
+		if (item.reserved0 != 0 || item.reserved1 != 0 ||
+		    item.name_len > PROTO_VIEW_NAME_MAX)
+			return -1;
+		if (item.name_len != 0 && view_read(fd, text, item.name_len) != 0)
+			return -1;
+		pad_n = (4u - ((size_t)item.name_len % 4u)) % 4u;
+		if (pad_n != 0 && view_read(fd, pad, pad_n) != 0)
+			return -1;
+		view->cargo[i].object_id = item.object_id;
+		view->cargo[i].designation_id = item.designation_id;
+		view->cargo[i].quantity = item.quantity;
+		if (item.name_len != 0)
+			memcpy(view->cargo[i].name, text, item.name_len);
+		view->cargo[i].name[item.name_len] = '\0';
+	}
+	return 0;
+}
+
 /* Cells, objects, a ruleset5 name table, that ruleset's affordance
- * sets, then the action list. 0 stored a drawable view. -1 is a
- * bad view, including an id or coordinate past one digit. The
- * action ids are consumed even when this generation is not applied.
+ * sets, its cargo section, then the action list. 0 stored a
+ * drawable view. -1 is a bad view, including an id or coordinate
+ * past one digit. The cargo section and the action ids are
+ * consumed even when this generation is not applied.
  */
 static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 			      struct view_image *view, uint64_t account)
@@ -1434,7 +1490,8 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 	view->generation = snap->generation;
 	view->sim_tick = snap->sim_tick;
 	if (snap->ruleset_id == 5u &&
-	    (read_name_table(fd, view) != 0 || read_affords(fd, view, account) != 0))
+	    (read_name_table(fd, view) != 0 || read_affords(fd, view, account) != 0 ||
+	     read_cargo(fd, view, account) != 0))
 		return -1;
 	memset(&acts, 0, sizeof acts);
 	if (view_message(fd, PROTO_VIEW_ACTIONS, &acts, sizeof acts) != 0)
@@ -1457,9 +1514,8 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 	return 0;
 }
 
-/* Harvest success means this body holds cargo. A deposit that
- * succeeds hands that item over. A deposit that finds nothing
- * means the body was already empty. Either result clears the flag.
+/* A result line is a session note. The pack is not one of them.
+ * The next snapshot is what replaces it.
  */
 static void note_result(struct view_image *view, const struct proto_view_result *row)
 {
@@ -1474,13 +1530,6 @@ static void note_result(struct view_image *view, const struct proto_view_result 
 		view->result_count = VIEW_RESULT_CAP - 1u;
 	}
 	view->results[view->result_count++] = kept;
-	if (row->action_id == PROTO_ACTION_HARVEST &&
-	    row->result_code == PROTO_RESULT_OK)
-		view->holding_cargo = 1;
-	else if (row->action_id == PROTO_ACTION_DEPOSIT &&
-		 (row->result_code == PROTO_RESULT_OK ||
-		  row->result_code == PROTO_RESULT_EMPTY))
-		view->holding_cargo = 0;
 }
 
 /* 1 the generation was newer and is now stored. 0 the frame was
@@ -1492,13 +1541,11 @@ static int take_snapshot(int fd, const struct proto_view_snapshot *snap,
 	struct view_image next;
 	struct view_result kept[VIEW_RESULT_CAP];
 	uint32_t kept_n;
-	int cargo;
 
 	kept_n = live->result_count;
 	if (kept_n > VIEW_RESULT_CAP)
 		kept_n = VIEW_RESULT_CAP;
 	memcpy(kept, live->results, (size_t)kept_n * sizeof kept[0]);
-	cargo = live->holding_cargo;
 	if (read_snapshot_body(fd, snap, &next, account) != 0)
 		return -1;
 	if (live->have_generation && snap->ruleset_id != live->ruleset_id)
@@ -1508,7 +1555,6 @@ static int take_snapshot(int fd, const struct proto_view_snapshot *snap,
 	*live = next;
 	memcpy(live->results, kept, (size_t)kept_n * sizeof kept[0]);
 	live->result_count = kept_n;
-	live->holding_cargo = cargo;
 	live->have_generation = 1;
 	return 1;
 }
@@ -1569,9 +1615,9 @@ static int read_view(int fd, struct view_image *view, uint64_t account)
 	}
 }
 
-/* Movement keeps target 1. Harvest and deposit use the one
- * published entity. Zero targets, or more than one, are not a
- * command: this cut has no picker.
+/* Movement keeps target 1. Harvest uses the one published
+ * entity. Deposit's target is the selected cargo id, chosen
+ * when the command is sent.
  */
 static int one_entity(const struct view_image *view, uint16_t id, uint64_t *entity)
 {
@@ -1708,13 +1754,12 @@ static int afforded(const struct view_image *view, uint16_t id)
 }
 
 /* Published targets. W is north, D east, S south, A west.
- * The cell on a movement line is that destination. Harvest and
- * deposit follow, one line per published entity: the key, the
- * name or the id, and the cell. AFFORD_CAP is the lines the pane
- * and the pipe keep. This cut is four moves plus one deer and
- * one hall.
+ * The cell on a movement line is that destination. Harvest
+ * follows, then one line per deposit target. AFFORD_CAP is the
+ * lines the pane and the pipe keep: four moves, one harvest,
+ * and eight carried items.
  */
-enum { MOVE_N = 4, AFFORD_CAP = 6, AFFORD_TEXT = 48 };
+enum { MOVE_N = 4, AFFORD_CAP = 13, AFFORD_TEXT = 48 };
 
 struct afford_move {
 	uint16_t id;
@@ -1767,8 +1812,29 @@ static void entity_label(const struct view_image *view, uint64_t id,
 	snprintf(dst, cap, "%llu", (unsigned long long)id);
 }
 
-static int append_entity_lines(const struct view_image *view, uint16_t id,
-			       const char *key, char lines[][AFFORD_TEXT], int cap, int n)
+/* Deposit names come from the cargo array. A missing id is decimal. */
+static void cargo_label(const struct view_image *view, uint64_t id,
+			char *dst, size_t cap)
+{
+	uint32_t i;
+
+	if (dst == NULL || cap == 0)
+		return;
+	for (i = 0; i < view->cargo_count; i++) {
+		if (view->cargo[i].object_id != id)
+			continue;
+		if (view->cargo[i].name[0] != '\0')
+			snprintf(dst, cap, "%s", view->cargo[i].name);
+		else
+			snprintf(dst, cap, "%llu", (unsigned long long)id);
+		return;
+	}
+	snprintf(dst, cap, "%llu", (unsigned long long)id);
+}
+
+static int append_labeled_lines(const struct view_image *view, uint16_t id,
+				unsigned char key, int from_cargo,
+				char lines[][AFFORD_TEXT], int cap, int n)
 {
 	const struct view_afford *row;
 	uint16_t t;
@@ -1779,8 +1845,11 @@ static int append_entity_lines(const struct view_image *view, uint16_t id,
 	for (t = 0; t < row->target_count && n < cap; t++) {
 		char label[PROTO_VIEW_NAME_MAX + 1];
 
-		entity_label(view, row->targets[t].entity_id, label, sizeof label);
-		snprintf(lines[n], AFFORD_TEXT, "%s %s (%d,%d)", key, label,
+		if (from_cargo)
+			cargo_label(view, row->targets[t].entity_id, label, sizeof label);
+		else
+			entity_label(view, row->targets[t].entity_id, label, sizeof label);
+		snprintf(lines[n], AFFORD_TEXT, "%c %s (%d,%d)", key, label,
 			 (int)row->targets[t].x, (int)row->targets[t].y);
 		n++;
 	}
@@ -1812,11 +1881,30 @@ static int format_affordances(const struct view_image *view,
 			n++;
 		}
 	}
-	n = append_entity_lines(view, (uint16_t)PROTO_ACTION_HARVEST, "h",
-				lines, cap, n);
-	n = append_entity_lines(view, (uint16_t)PROTO_ACTION_DEPOSIT, "g",
-				lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
+				 client_binds.by_action[PROTO_ACTION_HARVEST], 0,
+				 lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DEPOSIT,
+				 client_binds.by_action[PROTO_ACTION_DEPOSIT], 1,
+				 lines, cap, n);
 	return n;
+}
+
+static int deposit_has(const struct view_image *view, uint64_t id)
+{
+	const struct view_afford *row;
+	uint16_t t;
+
+	if (id == 0)
+		return 0;
+	row = afford_row(view, (uint16_t)PROTO_ACTION_DEPOSIT);
+	if (row == NULL)
+		return 0;
+	for (t = 0; t < row->target_count; t++) {
+		if (row->targets[t].entity_id == id)
+			return 1;
+	}
+	return 0;
 }
 
 static int move_in_set(const struct view_image *view, uint16_t id)
@@ -1831,15 +1919,21 @@ static int move_in_set(const struct view_image *view, uint16_t id)
 }
 
 /* A ruleset5 move is sent only when that action has a target.
- * Harvest and deposit are sent only when the set names exactly
- * one entity. Zero targets send nothing.
+ * Harvest is sent only when the set names exactly one entity.
+ * Deposit is sent when the set names at least one carried item.
  */
 static int command_allowed(const struct view_image *view, uint16_t id)
 {
+	const struct view_afford *row;
+
 	if (!afforded(view, id))
 		return 0;
-	if (id == PROTO_ACTION_HARVEST || id == PROTO_ACTION_DEPOSIT)
+	if (id == PROTO_ACTION_HARVEST)
 		return one_entity(view, id, NULL);
+	if (id == PROTO_ACTION_DEPOSIT) {
+		row = afford_row(view, id);
+		return row != NULL && row->target_count >= 1;
+	}
 	if (view->ruleset_id == 5u && is_move(id))
 		return move_in_set(view, id);
 	return 1;
@@ -1889,6 +1983,7 @@ struct play_state {
 	int qh;
 	int qt;
 	int qn;
+	uint64_t selected_id;
 	struct termios saved_termios;
 	int termios_ok;
 	sigset_t old_mask;
@@ -2037,11 +2132,48 @@ static void format_result(char *dst, size_t cap, const struct view_result *row)
 
 enum { RESULT_ROWS = 4 };
 
-/* Fixed pane to the right of the 12-column map. Title plus the
- * movement, harvest, and deposit lines. The result block is
- * drawn after this pane.
+/* Fixed pane to the right of the map. Title plus the movement,
+ * harvest, and deposit lines. The pane is as wide as its longest
+ * line. Cargo is the next pane, one column past that edge, under
+ * the status bar.
  */
-enum { AFFORD_COL = 14, AFFORD_WIDTH = 22, AFFORD_LINES = 7 };
+enum { AFFORD_COL = 14, AFFORD_WIDTH = 40, AFFORD_LINES = 14 };
+
+/* Columns the affordance pane occupies. The right edge is the
+ * longer of the title and the indented lines, and never past
+ * AFFORD_WIDTH or the screen.
+ */
+static int afford_pane_width(const struct view_image *view, int cols)
+{
+	char text[AFFORD_CAP][AFFORD_TEXT];
+	int width = (int)strlen(" Affordances");
+	int room;
+	int n;
+	int i;
+
+	if (cols <= AFFORD_COL)
+		return 0;
+	n = format_affordances(view, text, AFFORD_CAP);
+	if (n == 0) {
+		int line = 1 + (int)strlen("none");
+
+		if (line > width)
+			width = line;
+	} else {
+		for (i = 0; i < n; i++) {
+			int line = 1 + (int)strlen(text[i]);
+
+			if (line > width)
+				width = line;
+		}
+	}
+	if (width > AFFORD_WIDTH)
+		width = AFFORD_WIDTH;
+	room = cols - AFFORD_COL;
+	if (width > room)
+		width = room;
+	return width;
+}
 
 static void write_affordance_text(const struct view_image *view)
 {
@@ -2070,9 +2202,7 @@ static void paint_affordance_pane(const struct view_image *view, int top, int li
 
 	if (cols <= AFFORD_COL || top >= limit)
 		return;
-	width = AFFORD_WIDTH;
-	if (AFFORD_COL + width > cols)
-		width = cols - AFFORD_COL;
+	width = afford_pane_width(view, cols);
 	rows = AFFORD_LINES;
 	if (top + rows > limit)
 		rows = limit - top;
@@ -2115,8 +2245,87 @@ static void paint_lines(const char *image, int row, int row_end, int cols)
 	}
 }
 
+static void format_cargo_line(char *dst, size_t cap, const struct view_cargo_item *item,
+			      int marked)
+{
+	char idname[32];
+	const char *name;
+
+	if (dst == NULL || cap == 0)
+		return;
+	if (item->name[0] != '\0')
+		name = item->name;
+	else {
+		snprintf(idname, sizeof idname, "%llu", (unsigned long long)item->object_id);
+		name = idname;
+	}
+	snprintf(dst, cap, "%s%s kind %u qty %d id %llu", marked ? "> " : "  ", name,
+		 item->designation_id, item->quantity, (unsigned long long)item->object_id);
+}
+
+/* Title of the curses cargo pane. Empty, full, and a pack with a
+ * free slot are three headings. Item lines stay under the heading.
+ */
+static const char *cargo_title(const struct view_image *view)
+{
+	if (view->cargo_count == 0)
+		return "cargo: empty";
+	if (view->cargo_cap != 0 && view->cargo_count >= view->cargo_cap)
+		return "cargo: full";
+	return "cargo:";
+}
+
+/* Cargo pane, one column past the affordance pane's right edge,
+ * on the row under the status bar. The heading is reverse video.
+ * Item lines are regular video and run downward, one per carried
+ * item, until the prompt. A short screen keeps the heading and
+ * clips the highest indexes.
+ */
+static void paint_cargo(const struct view_image *view, uint64_t selected,
+			int top, int row_limit, int cols)
+{
+	char line[128];
+	const char *title;
+	int col;
+	int width;
+	int rows;
+	int shown;
+	int i;
+
+	col = AFFORD_COL + afford_pane_width(view, cols) + 1;
+	if (col >= cols || top >= row_limit)
+		return;
+	width = cols - col;
+	if (width < 1)
+		return;
+	title = cargo_title(view);
+	rows = 1;
+	if (view->cargo_count > 0)
+		rows += (int)view->cargo_count;
+	if (top + rows > row_limit)
+		rows = row_limit - top;
+	if (rows < 1)
+		return;
+	for (i = 0; i < rows; i++)
+		mvhline(top + i, col, ' ', width);
+	attron(A_REVERSE);
+	mvaddnstr(top, col, title, width);
+	attroff(A_REVERSE);
+	if (rows < 2 || view->cargo_count == 0)
+		return;
+	shown = rows - 1;
+	if (shown > (int)view->cargo_count)
+		shown = (int)view->cargo_count;
+	for (i = 0; i < shown; i++) {
+		format_cargo_line(line, sizeof line, &view->cargo[i],
+				  view->cargo[i].object_id == selected);
+		mvaddnstr(top + 1 + i, col, line, width);
+	}
+}
+
 static void draw_curses(const struct play_state *st,
-			const struct view_image *view, const char *status)
+			const struct view_image *view, const char *status,
+			uint64_t selected)
 {
 	char image[65536];
 	char top[128];
@@ -2143,32 +2352,41 @@ static void draw_curses(const struct play_state *st,
 	mvaddnstr(0, 0, top, cols);
 	attroff(A_REVERSE);
 	row_end = lines - 1;
-	if (view->ruleset_id == 5u && lines >= 8) {
-		int cargo_row = lines - 2;
-		int result_top = cargo_row - RESULT_ROWS;
-		uint32_t slots = (uint32_t)RESULT_ROWS - 1u;
+	if (view->ruleset_id == 5u && lines >= 2) {
+		int body = lines - 2;
+		int result_h;
+		int map_end;
+		int result_top;
+		uint32_t slots;
 		uint32_t start = 0;
 		uint32_t i;
 		int row;
 
-		if (view->result_count > slots)
-			start = view->result_count - slots;
-		paint_lines(image, 1, result_top, cols);
-		paint_affordance_pane(view, 1, result_top, cols);
-		attron(A_REVERSE);
-		for (row = result_top; row < cargo_row; row++)
-			mvhline(row, 0, ' ', cols);
-		mvaddnstr(result_top, 0, " results", cols);
-		attroff(A_REVERSE);
-		row = result_top + 1;
-		for (i = start; i < view->result_count && row < cargo_row; i++) {
-			format_result(linebuf, sizeof linebuf, &view->results[i]);
-			mvaddnstr(row, 1, linebuf, cols > 1 ? cols - 1 : cols);
-			row++;
+		result_h = body;
+		if (result_h > RESULT_ROWS)
+			result_h = RESULT_ROWS;
+		map_end = 1 + (body - result_h);
+		paint_lines(image, 1, map_end, cols);
+		paint_affordance_pane(view, 1, map_end, cols);
+		result_top = map_end;
+		if (result_h > 0) {
+			slots = (uint32_t)result_h - 1u;
+			if (view->result_count > slots)
+				start = view->result_count - slots;
+			attron(A_REVERSE);
+			for (row = result_top; row < result_top + result_h; row++)
+				mvhline(row, 0, ' ', cols);
+			mvaddnstr(result_top, 0, " results", cols);
+			attroff(A_REVERSE);
+			row = result_top + 1;
+			for (i = start; i < view->result_count &&
+			     row < result_top + result_h; i++) {
+				format_result(linebuf, sizeof linebuf, &view->results[i]);
+				mvaddnstr(row, 1, linebuf, cols > 1 ? cols - 1 : cols);
+				row++;
+			}
 		}
-		snprintf(linebuf, sizeof linebuf, " cargo: %s",
-			 view->holding_cargo ? "holding" : "empty");
-		mvaddnstr(cargo_row, 0, linebuf, cols);
+		paint_cargo(view, selected, 1, lines - 1, cols);
 	} else {
 		paint_lines(image, 1, row_end, cols);
 		if (view->ruleset_id == 5u)
@@ -2186,13 +2404,31 @@ static void draw_curses(const struct play_state *st,
 /* The text map is what a redirected stdout still shows. A terminal
  * uses the same characters inside ncurses.
  */
+static void write_cargo_text(const struct view_image *view, uint64_t selected)
+{
+	uint32_t i;
+
+	fputs("cargo:\n", stdout);
+	if (view->cargo_count == 0) {
+		fputs("empty\n", stdout);
+		return;
+	}
+	for (i = 0; i < view->cargo_count; i++) {
+		char line[128];
+
+		format_cargo_line(line, sizeof line, &view->cargo[i],
+				  view->cargo[i].object_id == selected);
+		printf("%s\n", line);
+	}
+}
+
 /* Pipe form of the ruleset5 screen. The same words as the curses
  * regions: the tick, the affordance lines, the result lines, and
- * whether cargo is held. 0 wrote them. -1 the map refused the buffer.
+ * every cargo line. 0 wrote them. -1 the map refused the buffer.
  */
 static int write_ruleset5_text(const struct ruleset_client *rules,
 			       const struct view_image *view, uint64_t account,
-			       const char *status)
+			       const char *status, uint64_t selected)
 {
 	uint32_t i;
 
@@ -2209,18 +2445,18 @@ static int write_ruleset5_text(const struct ruleset_client *rules,
 		format_result(line, sizeof line, &view->results[i]);
 		printf("%s\n", line);
 	}
-	printf("cargo: %s\n", view->holding_cargo ? "holding" : "empty");
+	write_cargo_text(view, selected);
 	return 0;
 }
 
 static void draw_text(const struct ruleset_client *rules,
 		      const struct view_image *view, uint64_t account,
-		      const char *status, int *text_first)
+		      const char *status, uint64_t selected, int *text_first)
 {
 	if (view->ruleset_id == 5u) {
 		if (!*text_first)
 			printf("\n");
-		write_ruleset5_text(rules, view, account, status);
+		write_ruleset5_text(rules, view, account, status, selected);
 	} else if (status != NULL && status[0] != '\0') {
 		printf("%s\n\n", status);
 		print_map(rules, view, account);
@@ -2262,6 +2498,7 @@ static void *display_main(void *arg)
 	struct play_state *st = arg;
 	struct view_image snap;
 	char status[32];
+	uint64_t selected = 0;
 	uint64_t seen = 0;
 	int text = !isatty(STDOUT_FILENO);
 	int curses_up = 0;
@@ -2306,6 +2543,7 @@ static void *display_main(void *arg)
 		resize = st->resize;
 		st->resize = 0;
 		snap = st->shown;
+		selected = st->selected_id;
 		memcpy(status, st->status, sizeof status);
 		if (st->tick != seen) {
 			seen = st->tick;
@@ -2322,9 +2560,9 @@ static void *display_main(void *arg)
 		if (resize && curses_up)
 			fit_window();
 		if (curses_up && (do_draw || resize))
-			draw_curses(st, &snap, status);
+			draw_curses(st, &snap, status, selected);
 		else if (!curses_up && do_draw)
-			draw_text(st->rules, &snap, st->account, status,
+			draw_text(st->rules, &snap, st->account, status, selected,
 				  &text_first);
 		if (!ready_sent) {
 			pthread_mutex_lock(&st->mu);
@@ -2340,12 +2578,13 @@ static void *display_main(void *arg)
 	if (!ready_sent) {
 		pthread_mutex_lock(&st->mu);
 		snap = st->shown;
+		selected = st->selected_id;
 		memcpy(status, st->status, sizeof status);
 		pthread_mutex_unlock(&st->mu);
 		if (curses_up)
-			draw_curses(st, &snap, status);
+			draw_curses(st, &snap, status, selected);
 		else
-			draw_text(st->rules, &snap, st->account, status,
+			draw_text(st->rules, &snap, st->account, status, selected,
 				  &text_first);
 	}
 	if (curses_up)
@@ -2359,8 +2598,8 @@ static void *display_main(void *arg)
 	return NULL;
 }
 
-/* 1 the thread should leave. 0 keep reading. A q replaces a
- * failure already stored, so a quit typed as the peer closes
+/* 1 the thread should leave. 0 keep reading. The quit key replaces
+ * a failure already stored, so a quit typed as the peer closes
  * still exits 0.
  */
 static int handle_byte(struct play_state *st, unsigned char c)
@@ -2368,23 +2607,44 @@ static int handle_byte(struct play_state *st, unsigned char c)
 	uint16_t id = 0;
 	int queued = 0;
 
-	if (c == 'q' || c == 'Q') {
+	if (client_binds.quit != 0 && c == client_binds.quit) {
 		request_stop(st, STOP_QUIT);
 		return 1;
 	}
-	if (st->rules == NULL || st->rules->map_key == NULL ||
-	    !st->rules->map_key(c, &id))
+	if (st->rules != NULL && st->rules->map_key != NULL &&
+	    st->rules->map_key(c, &id)) {
+		pthread_mutex_lock(&st->mu);
+		if (id == (uint16_t)PROTO_ACTION_DEPOSIT) {
+			if (command_allowed(&st->shown, id) &&
+			    deposit_has(&st->shown, st->selected_id) &&
+			    st->qn < PLAY_QCAP) {
+				st->q[st->qt] = id;
+				st->qt = (st->qt + 1) % PLAY_QCAP;
+				st->qn++;
+				queued = 1;
+			}
+		} else if (command_allowed(&st->shown, id) && st->qn < PLAY_QCAP) {
+			st->q[st->qt] = id;
+			st->qt = (st->qt + 1) % PLAY_QCAP;
+			st->qn++;
+			queued = 1;
+		}
+		pthread_mutex_unlock(&st->mu);
+		if (queued)
+			wake_net(st);
 		return 0;
-	pthread_mutex_lock(&st->mu);
-	if (command_allowed(&st->shown, id) && st->qn < PLAY_QCAP) {
-		st->q[st->qt] = id;
-		st->qt = (st->qt + 1) % PLAY_QCAP;
-		st->qn++;
-		queued = 1;
 	}
-	pthread_mutex_unlock(&st->mu);
-	if (queued)
-		wake_net(st);
+	if (c >= '1' && c <= '8') {
+		unsigned line = (unsigned)(c - '1');
+
+		pthread_mutex_lock(&st->mu);
+		if (line < st->shown.cargo_count) {
+			st->selected_id = st->shown.cargo[line].object_id;
+			st->tick++;
+			pthread_cond_broadcast(&st->cv);
+		}
+		pthread_mutex_unlock(&st->mu);
+	}
 	return 0;
 }
 
@@ -2531,7 +2791,29 @@ static void copy_notes(struct view_image *dst, const struct view_image *src)
 		n = VIEW_RESULT_CAP;
 	memcpy(dst->results, src->results, (size_t)n * sizeof dst->results[0]);
 	dst->result_count = n;
-	dst->holding_cargo = src->holding_cargo;
+}
+
+static int cargo_contains(const struct view_image *view, uint64_t id)
+{
+	uint32_t i;
+
+	if (id == 0)
+		return 0;
+	for (i = 0; i < view->cargo_count; i++) {
+		if (view->cargo[i].object_id == id)
+			return 1;
+	}
+	return 0;
+}
+
+static void rebase_selection(struct play_state *st)
+{
+	if (cargo_contains(&st->shown, st->selected_id))
+		return;
+	if (st->shown.cargo_count > 0)
+		st->selected_id = st->shown.cargo[0].object_id;
+	else
+		st->selected_id = 0;
 }
 
 static void publish_view(struct play_state *st, const struct view_image *live,
@@ -2541,6 +2823,7 @@ static void publish_view(struct play_state *st, const struct view_image *live,
 	if (got == 1) {
 		st->shown = *live;
 		st->status[0] = '\0';
+		rebase_selection(st);
 	} else if (got == 2) {
 		copy_notes(&st->shown, live);
 		snprintf(st->status, sizeof st->status, "command refused");
@@ -2609,12 +2892,26 @@ static void *network_main(void *arg)
 		}
 		pthread_mutex_unlock(&st->mu);
 		if (have_cmd) {
-			uint64_t target = command_target(&live, cmd);
+			if (cmd == (uint16_t)PROTO_ACTION_DEPOSIT) {
+				uint64_t sel;
 
-			if (command_allowed(&live, cmd) &&
-			    send_command(st->fd, st->account, cmd, target) != 0) {
-				request_stop(st, STOP_FAIL);
-				break;
+				pthread_mutex_lock(&st->mu);
+				sel = st->selected_id;
+				pthread_mutex_unlock(&st->mu);
+				if (sel != 0 && command_allowed(&live, cmd) &&
+				    deposit_has(&live, sel) &&
+				    send_command(st->fd, st->account, cmd, sel) != 0) {
+					request_stop(st, STOP_FAIL);
+					break;
+				}
+			} else {
+				uint64_t target = command_target(&live, cmd);
+
+				if (command_allowed(&live, cmd) &&
+				    send_command(st->fd, st->account, cmd, target) != 0) {
+					request_stop(st, STOP_FAIL);
+					break;
+				}
 			}
 			continue;
 		}
@@ -2821,7 +3118,11 @@ static int play(int *fd_io, uint64_t account, uint64_t expires_unix,
 		return -1;
 	if (!isatty(STDIN_FILENO)) {
 		if (view->ruleset_id == 5u) {
-			if (write_ruleset5_text(rules, view, account, NULL) != 0)
+			uint64_t selected = 0;
+
+			if (view->cargo_count > 0)
+				selected = view->cargo[0].object_id;
+			if (write_ruleset5_text(rules, view, account, NULL, selected) != 0)
 				return -1;
 		} else if (print_map(rules, view, account) != 0) {
 			return -1;
@@ -2841,6 +3142,9 @@ static int play(int *fd_io, uint64_t account, uint64_t expires_unix,
 	st->shown = *view;
 	st->rules = rules;
 	st->tick = 1;
+	st->selected_id = 0;
+	if (view->cargo_count > 0)
+		st->selected_id = view->cargo[0].object_id;
 	atomic_init(&st->stop, STOP_NONE);
 	if (username == NULL)
 		username = "";
@@ -2940,11 +3244,184 @@ static int password_text_ok(const char *text)
 	return 1;
 }
 
+/* Names are the protocol symbols. QUIT is this client's key.
+ * RIGHT, LEFT, ENTER, and LEAVE may be omitted. The six ruleset
+ * actions and QUIT are required. A name or a character used twice
+ * is a bad file.
+ */
+struct bind_spec {
+	const char *name;
+	int id;
+	int required;
+};
+
+static const struct bind_spec bind_specs[] = {
+	{ "PROTO_ACTION_RIGHT", (int)PROTO_ACTION_RIGHT, 0 },
+	{ "PROTO_ACTION_LEFT", (int)PROTO_ACTION_LEFT, 0 },
+	{ "PROTO_ACTION_ENTER", (int)PROTO_ACTION_ENTER, 0 },
+	{ "PROTO_ACTION_LEAVE", (int)PROTO_ACTION_LEAVE, 0 },
+	{ "PROTO_ACTION_W", (int)PROTO_ACTION_W, 1 },
+	{ "PROTO_ACTION_A", (int)PROTO_ACTION_A, 1 },
+	{ "PROTO_ACTION_S", (int)PROTO_ACTION_S, 1 },
+	{ "PROTO_ACTION_D", (int)PROTO_ACTION_D, 1 },
+	{ "PROTO_ACTION_HARVEST", (int)PROTO_ACTION_HARVEST, 1 },
+	{ "PROTO_ACTION_DEPOSIT", (int)PROTO_ACTION_DEPOSIT, 1 },
+	{ "QUIT", -1, 1 }
+};
+
+static char *trim_span(char *s)
+{
+	char *end;
+
+	while (*s == ' ' || *s == '\t')
+		s++;
+	end = s + strlen(s);
+	while (end > s && (end[-1] == ' ' || end[-1] == '\t' ||
+			   end[-1] == '\n' || end[-1] == '\r'))
+		end--;
+	*end = '\0';
+	return s;
+}
+
+static int char_taken(const struct client_binds *b, unsigned char ch)
+{
+	size_t i;
+
+	if (b->quit == ch)
+		return 1;
+	for (i = 1; i < sizeof b->by_action; i++) {
+		if (b->by_action[i] == ch)
+			return 1;
+	}
+	return 0;
+}
+
+static int assign_bind(struct client_binds *b, int seen[], int *quit_seen,
+		       int id, unsigned char ch)
+{
+	if (ch == 0 || char_taken(b, ch))
+		return -1;
+	if (id < 0) {
+		if (*quit_seen)
+			return -1;
+		b->quit = ch;
+		*quit_seen = 1;
+		return 0;
+	}
+	if (id <= 0 || (size_t)id >= sizeof b->by_action || seen[id])
+		return -1;
+	b->by_action[id] = ch;
+	seen[id] = 1;
+	return 0;
+}
+
+static int parse_bind_line(char *line, struct client_binds *b, int seen[],
+			   int *quit_seen)
+{
+	char *name;
+	char *val;
+	char *eq;
+	size_t i;
+
+	name = trim_span(line);
+	if (name[0] == '\0' || name[0] == '#')
+		return 0;
+	eq = strchr(name, '=');
+	if (eq == NULL)
+		return -1;
+	*eq = '\0';
+	val = trim_span(eq + 1);
+	name = trim_span(name);
+	if (name[0] == '\0' || val[0] == '\0' || val[1] != '\0')
+		return -1;
+	for (i = 0; i < sizeof bind_specs / sizeof bind_specs[0]; i++) {
+		if (strcmp(name, bind_specs[i].name) != 0)
+			continue;
+		return assign_bind(b, seen, quit_seen, bind_specs[i].id,
+				   (unsigned char)val[0]);
+	}
+	return -1;
+}
+
+static int binds_complete(const struct client_binds *b, const int seen[],
+			  int quit_seen)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof bind_specs / sizeof bind_specs[0]; i++) {
+		if (!bind_specs[i].required)
+			continue;
+		if (bind_specs[i].id < 0) {
+			if (!quit_seen || b->quit == 0)
+				return -1;
+			continue;
+		}
+		if (!seen[bind_specs[i].id])
+			return -1;
+	}
+	return 0;
+}
+
+/* 0 loaded. -1 already reported. flag_path wins. Otherwise a
+ * non-empty CLIENT_CONFIG. Otherwise ./client.conf. The chosen
+ * path does not fall through to the next one.
+ */
+static int load_client_config(const char *flag_path)
+{
+	const char *path;
+	const char *env;
+	FILE *fp;
+	struct client_binds next;
+	int seen[sizeof client_binds.by_action];
+	int quit_seen = 0;
+	char buf[512];
+
+	if (flag_path != NULL)
+		path = flag_path;
+	else {
+		env = getenv("CLIENT_CONFIG");
+		if (env != NULL && env[0] != '\0')
+			path = env;
+		else
+			path = "client.conf";
+	}
+	fp = fopen(path, "r");
+	if (fp == NULL) {
+		fprintf(stderr, "game: cannot read config %s\n", path);
+		return -1;
+	}
+	memset(&next, 0, sizeof next);
+	memset(seen, 0, sizeof seen);
+	while (fgets(buf, sizeof buf, fp) != NULL) {
+		size_t n = strlen(buf);
+
+		if ((n + 1 == sizeof buf && buf[n - 1] != '\n') ||
+		    parse_bind_line(buf, &next, seen, &quit_seen) != 0) {
+			fclose(fp);
+			fprintf(stderr, "game: bad config %s\n", path);
+			return -1;
+		}
+	}
+	if (ferror(fp)) {
+		fclose(fp);
+		fprintf(stderr, "game: cannot read config %s\n", path);
+		return -1;
+	}
+	fclose(fp);
+	if (binds_complete(&next, seen, quit_seen) != 0) {
+		fprintf(stderr, "game: bad config %s\n", path);
+		return -1;
+	}
+	client_binds = next;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *origin_text = NULL;
 	const char *username = NULL;
 	const char *game_name = NULL;
+	const char *config_path = NULL;
 	struct web_origin origin;
 	struct listed_game *rows = NULL;
 	char home[PATH_MAX];
@@ -3004,7 +3481,8 @@ int main(int argc, char **argv)
 		if (strcmp(argv[i], "--web") == 0 ||
 		    strcmp(argv[i], "--username") == 0 ||
 		    strcmp(argv[i], "--password") == 0 ||
-		    strcmp(argv[i], "--game") == 0) {
+		    strcmp(argv[i], "--game") == 0 ||
+		    strcmp(argv[i], "--config") == 0) {
 			char *arg;
 			size_t arg_n;
 
@@ -3025,6 +3503,10 @@ int main(int argc, char **argv)
 			}
 			if (strcmp(argv[i - 1], "--game") == 0) {
 				game_name = arg;
+				continue;
+			}
+			if (strcmp(argv[i - 1], "--config") == 0) {
+				config_path = arg;
 				continue;
 			}
 			arg_n = strlen(arg);
@@ -3060,6 +3542,11 @@ int main(int argc, char **argv)
 		explicit_bzero(password, sizeof password);
 		explicit_bzero(key, sizeof key);
 		return 2;
+	}
+	if (load_client_config(config_path) != 0) {
+		explicit_bzero(password, sizeof password);
+		explicit_bzero(key, sizeof key);
+		return 1;
 	}
 	if (resolve_home(home, sizeof home) != 0) {
 		explicit_bzero(password, sizeof password);

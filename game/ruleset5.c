@@ -1,14 +1,15 @@
 /* ruleset5. A 10 by 10 grid. A cell shows terrain unless an
  * entity stands on it. Players sort by object id and take the
  * letters a through z; a later player is @. A deer is D and a
- * hall is H. w a s d move. h harvests and g deposits. The only
+ * hall is H. Command characters come from the client config.
+ * The only
  * exported symbol is client_ruleset5_export.
  * docs/architecture/ruleset.md.
  */
 
 #include "game/ruleset5.h"
+#include "game/client_config.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -33,33 +34,6 @@ static void text_putc(struct text_buf *b, char c)
 {
 	if (b->len + 1 < b->cap)
 		b->data[b->len++] = c;
-}
-
-static void text_puts(struct text_buf *b, const char *s)
-{
-	while (*s != '\0')
-		text_putc(b, *s++);
-}
-
-static void text_put_dec(struct text_buf *b, int sign, unsigned mag)
-{
-	char tmp[16];
-	int k;
-
-	if (sign)
-		k = snprintf(tmp, sizeof tmp, "-%u", mag);
-	else
-		k = snprintf(tmp, sizeof tmp, "%u", mag);
-	if (k > 0)
-		text_puts(b, tmp);
-}
-
-static void text_put_i32(struct text_buf *b, int32_t n)
-{
-	if (n < 0)
-		text_put_dec(b, 1, (unsigned)(-(int64_t)n));
-	else
-		text_put_dec(b, 0, (unsigned)n);
 }
 
 static int cmp_u64(const void *a, const void *b)
@@ -289,43 +263,29 @@ static int ruleset5_draw(char *dst, size_t cap, const struct view_image *view,
 	b.len = 0;
 	b.cap = cap;
 	for (y = 9; y >= 0; y--) {
-		text_put_i32(&b, y);
-		text_putc(&b, ' ');
 		for (x = 0; x < 10; x++)
 			text_putc(&b, ruleset5_glyph(view, ranks, nrank, x, y));
 		text_putc(&b, '\n');
 	}
-	text_puts(&b, "  0123456789\n");
 	if (b.len + 1 >= b.cap)
 		return -1;
 	dst[b.len] = '\0';
 	return 0;
 }
 
+/* The byte in the config is the only match. A capital letter is a
+ * different key.
+ */
 static int ruleset5_map_key(unsigned char key, uint16_t *action_id)
 {
-	if (key == 'w' || key == 'W') {
-		*action_id = (uint16_t)PROTO_ACTION_W;
-		return 1;
-	}
-	if (key == 'a' || key == 'A') {
-		*action_id = (uint16_t)PROTO_ACTION_A;
-		return 1;
-	}
-	if (key == 's' || key == 'S') {
-		*action_id = (uint16_t)PROTO_ACTION_S;
-		return 1;
-	}
-	if (key == 'd' || key == 'D') {
-		*action_id = (uint16_t)PROTO_ACTION_D;
-		return 1;
-	}
-	if (key == 'h' || key == 'H') {
-		*action_id = (uint16_t)PROTO_ACTION_HARVEST;
-		return 1;
-	}
-	if (key == 'g' || key == 'G') {
-		*action_id = (uint16_t)PROTO_ACTION_DEPOSIT;
+	uint16_t id;
+
+	for (id = 1; id < (uint16_t)(sizeof client_binds.by_action); id++) {
+		if (client_binds.by_action[id] == 0)
+			continue;
+		if (client_binds.by_action[id] != key)
+			continue;
+		*action_id = id;
 		return 1;
 	}
 	return 0;
