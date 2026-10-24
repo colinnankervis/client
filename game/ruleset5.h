@@ -1,5 +1,5 @@
 /* ruleset5 presentation. A 10 by 10 grid. Terrain and entity
- * glyphs, and the keys w, a, s, d, h, and g. This header
+ * glyphs. Command characters come from the client config. This header
  * declares the export. It does not define a second struct.
  * docs/architecture/ruleset.md.
  */

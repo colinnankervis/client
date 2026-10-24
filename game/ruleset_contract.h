@@ -12,9 +12,10 @@
  * linker-only table.
  *
  * The framework fills sim_tick from the snapshot header. On
- * ruleset5 it also fills the name table and the affordance sets
- * that follow the objects. The sets kept are this account's.
- * Result lines and the cargo flag are session notes. A later
+ * ruleset5 it also fills the name table, the affordance sets,
+ * and the cargo section that follow the objects. The sets kept
+ * are this account's. The pack is that cargo section. A newer
+ * snapshot replaces it. Result lines are session notes. A later
  * snapshot keeps them.
  */
 
@@ -49,6 +50,16 @@ struct view_afford {
 	struct proto_afford_target targets[PROTO_MAP5_AFFORD_TARGETS];
 };
 
+/* One carried item from the ruleset5 cargo section. name is
+ * NUL-terminated. An empty name means the wire sent name_len 0.
+ */
+struct view_cargo_item {
+	uint64_t object_id;
+	uint32_t designation_id;
+	int32_t quantity;
+	char name[PROTO_VIEW_NAME_MAX + 1];
+};
+
 struct view_image {
 	struct proto_map_cell cells[PROTO_VIEW_MAX_CELLS];
 	struct proto_map_object objects[PROTO_VIEW_MAX_OBJECTS];
@@ -64,7 +75,10 @@ struct view_image {
 	uint32_t name_count;
 	struct view_result results[VIEW_RESULT_CAP];
 	uint32_t result_count;
-	int holding_cargo;
+	struct view_cargo_item cargo[PROTO_MAP5_CARGO_CAP];
+	uint32_t cargo_count;
+	uint32_t cargo_cap;
+	uint64_t cargo_account;
 	struct view_afford affords[PROTO_MAP5_AFFORD_ACTIONS];
 	uint32_t afford_count;
 };
