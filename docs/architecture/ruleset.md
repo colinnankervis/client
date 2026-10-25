@@ -80,11 +80,11 @@ file also binds `PROTO_ACTION_KICK` to `k`, `PROTO_ACTION_DESTROY`
 to `x`, `PROTO_ACTION_CREATE` to `c`, `PROTO_ACTION_MODIFY_TERRAIN`
 to `t`, `PROTO_ACTION_PICKUP` to `p`, and `PROTO_ACTION_DROP` to
 `o`. `PROTO_ACTION_PAUSE` is `b` and `PROTO_ACTION_UNPAUSE` is
-`u`. Those eight lines may be omitted. `SAY` is `m`. It is the
+`u`. Those eight lines may be omitted. `SAY` is `ENTER`. It is the
 client's own key, like `QUIT`, and it may be omitted. That key
 edits a line on the bottom row. The `>` is drawn when that line
 opens, and when create or terrain is collecting digits. Enter
-sends `PROTO_VIEW_SAY`.
+on that open line sends `PROTO_VIEW_SAY`.
 The result pane shows `name: text`. The name is the username on
 that frame, the same string the client shows in the top bar.
 An example is `test2: haha`.

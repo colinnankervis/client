@@ -3158,24 +3158,26 @@ static void check_transcript(const struct captured *cap, const char *body,
 }
 
 /* Every play kind is a ruleset5 plains grid, except kind 9, which
- * is the water and harvest picture. 0 plays w, B, an empty line,
- * d, w, and q, and an up arrow while no command is waiting.
+ * is the water and harvest picture. 0 plays w, B, h, j, and an
+ * up arrow while no command is waiting, then d, w, and q.
  * Keys that are not afforded send nothing and do not
  * redraw. A newer generation redraws the map. 1 is NOT_ALLOWED,
  * then q. 2 sends d and gets silence, then q. 3 is a pushed
  * generation with no command. 4 repeats generation 1, which is
  * ignored, then applies generation 2. 5 is QUEUE_FULL, which ends
  * the view. 6 moves the body and leaves the scenery where it is.
- * 9: r, A, and j send nothing, a into water is rejected, h
- * harvests the published deer, and the glyph stays on its cell.
- * The affordance lines name the four destinations and the deer.
- * The next snapshot lists the hall and two carried items. w, h,
- * and a digit past the pack send nothing. Digit 2 selects the
- * second item and redraws. j deposits that item id. The following
- * snapshot keeps both items. Full and not afforded stay in the
- * result block. A SAY frame named test2 is printed as
- * "test2: hello". mhi then sends a SAY frame whose text is hi
- * and whose name is alice.
+ * The sample binds SAY to ENTER, so a newline opens that line
+ * and the next keys are text. These strings omit that newline
+ * except where Enter is the command. 9: r, A, and j send nothing,
+ * a into water is rejected, h harvests the published deer, and
+ * the glyph stays on its cell. The affordance lines name the four
+ * destinations and the deer. The next snapshot lists the hall and
+ * two carried items. w, h, and a digit past the pack send nothing.
+ * Digit 2 selects the second item and redraws. j deposits that
+ * item id. The following snapshot keeps both items. Full and not
+ * afforded stay in the result block. A SAY frame named test2 is
+ * printed as "test2: hello". Enter, hi, and Enter send a SAY
+ * frame whose text is hi and whose name is alice.
  * 10 binds kick to F5. The function key sends nothing. Up and
  * Enter then send kick for the cell above the player. 11 has two
  * deer. h sends nothing. Up and Enter send harvest for that cell.
@@ -3372,7 +3374,7 @@ static void test_play(int kind)
 		goto done;
 	}
 	if (kind == 0) {
-		if (write_fd_all(master, "w\nB\n\nh\nj\n\033[A") != 0 ||
+		if (write_fd_all(master, "wBhj\033[A") != 0 ||
 		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play local refuse");
 			goto done;
@@ -3466,9 +3468,9 @@ static void test_play(int kind)
 		check(hall_row != NULL, "play ruleset5 hall row");
 		if (hall_row != NULL)
 			hall_row[2] = 'H';
-		if (write_fd_all(master, "r\nA\nj\n") != 0 ||
+		if (write_fd_all(master, "rAj") != 0 ||
 		    !stayed_quiet(game_fd, 120) ||
-		    write_fd_all(master, "a\n") != 0 ||
+		    write_fd_all(master, "a") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 			check(0, "play ruleset5 water");
 			goto done;
@@ -3483,7 +3485,7 @@ static void test_play(int kind)
 		write_ruleset5(game_fd, 2, 8, terrain, objs, 2, ids, 5, &name_id,
 			       &name_text, 1, NULL, 0);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-		    write_fd_all(master, "h\n") != 0 ||
+		    write_fd_all(master, "h") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 			check(0, "play ruleset5 harvest");
 			goto done;
@@ -3502,17 +3504,17 @@ static void test_play(int kind)
 			check(0, "play ruleset5 redraw");
 			goto done;
 		}
-		if (write_fd_all(master, "w\nh\n3\n") != 0 ||
+		if (write_fd_all(master, "wh3") != 0 ||
 		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play ruleset5 unafforded move");
 			goto done;
 		}
-		if (write_fd_all(master, "2\n") != 0 ||
+		if (write_fd_all(master, "2") != 0 ||
 		    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 			check(0, "play ruleset5 select");
 			goto done;
 		}
-		if (write_fd_all(master, "j\n") != 0 ||
+		if (write_fd_all(master, "j") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 			check(0, "play ruleset5 deposit");
 			goto done;
@@ -3535,7 +3537,7 @@ static void test_play(int kind)
 			check(0, "play ruleset5 say");
 			goto done;
 		}
-		if (write_fd_all(master, "mhi\n") != 0 ||
+		if (write_fd_all(master, "\nhi\n") != 0 ||
 		    read_some(game_fd, said, sizeof said, &said_n) != 0) {
 			check(0, "play ruleset5 say send");
 			goto done;
@@ -3668,7 +3670,7 @@ static void test_play(int kind)
 		      "play push stays up");
 		goto done;
 	}
-	if (write_fd_all(master, "d\n") != 0 ||
+	if (write_fd_all(master, "d") != 0 ||
 	    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 		check(0, "play read east");
 		goto done;
@@ -3812,7 +3814,7 @@ static void test_play(int kind)
 	}
 	write_plains(game_fd, 2, 2, 2, 0, -1, north_only, 1);
 	if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-	    write_fd_all(master, "w\n") != 0 ||
+	    write_fd_all(master, "w") != 0 ||
 	    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 		check(0, "play read north");
 		goto done;
