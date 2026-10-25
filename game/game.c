@@ -1272,19 +1272,13 @@ static int view_message(int fd, uint16_t type, void *dst, size_t payload_n)
 	return view_read(fd, dst, payload_n);
 }
 
-/* Protocol action ids, checked against the header. ENTER and LEAVE
- * stay on the daemon. A heartbeat is not a command. The server drops
- * a connection that has been silent for 600 seconds, and a move does
- * not move that deadline. 60 seconds is inside it.
+/* A heartbeat is not a command. The server drops a connection that
+ * has been silent for 600 seconds, and a move does not move that
+ * deadline. 60 seconds is inside it.
  */
 enum {
-	GAME_ACTION_RIGHT = 1,
-	GAME_ACTION_LEFT = 2,
 	GAME_HEARTBEAT_MS = 60000
 };
-
-_Static_assert(PROTO_ACTION_RIGHT == GAME_ACTION_RIGHT, "RIGHT id");
-_Static_assert(PROTO_ACTION_LEFT == GAME_ACTION_LEFT, "LEFT id");
 
 /* The linked libraries are named here. A library that is not linked
  * is not called, and its snapshot id has no presentation.
@@ -2061,10 +2055,6 @@ static void fit_window(void)
 
 static const char *action_label(uint16_t id, char *tmp, size_t n)
 {
-	if (id == PROTO_ACTION_RIGHT)
-		return "right";
-	if (id == PROTO_ACTION_LEFT)
-		return "left";
 	if (id == PROTO_ACTION_W)
 		return "W";
 	if (id == PROTO_ACTION_A)
@@ -3245,9 +3235,10 @@ static int password_text_ok(const char *text)
 }
 
 /* Names are the protocol symbols. QUIT is this client's key.
- * RIGHT, LEFT, ENTER, and LEAVE may be omitted. The six ruleset
- * actions and QUIT are required. A name or a character used twice
- * is a bad file.
+ * ENTER and LEAVE may be omitted. A line still named
+ * PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored. The six
+ * ruleset actions and QUIT are required. A name or a character
+ * used twice is a bad file.
  */
 struct bind_spec {
 	const char *name;
@@ -3256,8 +3247,6 @@ struct bind_spec {
 };
 
 static const struct bind_spec bind_specs[] = {
-	{ "PROTO_ACTION_RIGHT", (int)PROTO_ACTION_RIGHT, 0 },
-	{ "PROTO_ACTION_LEFT", (int)PROTO_ACTION_LEFT, 0 },
 	{ "PROTO_ACTION_ENTER", (int)PROTO_ACTION_ENTER, 0 },
 	{ "PROTO_ACTION_LEAVE", (int)PROTO_ACTION_LEAVE, 0 },
 	{ "PROTO_ACTION_W", (int)PROTO_ACTION_W, 1 },
@@ -3332,6 +3321,8 @@ static int parse_bind_line(char *line, struct client_binds *b, int seen[],
 	*eq = '\0';
 	val = trim_span(eq + 1);
 	name = trim_span(name);
+	if (strcmp(name, "PROTO_ACTION_RIGHT") == 0 || strcmp(name, "PROTO_ACTION_LEFT") == 0)
+		return 0;
 	if (name[0] == '\0' || val[0] == '\0' || val[1] != '\0')
 		return -1;
 	for (i = 0; i < sizeof bind_specs / sizeof bind_specs[0]; i++) {
