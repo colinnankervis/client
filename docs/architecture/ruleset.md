@@ -100,7 +100,8 @@ designation, 10 or 20, or the terrain id, 1 through 5.
 The library is `build/libruleset5.a`, built from `game/ruleset5.c`.
 
 The framework prints `sim_tick` on the top bar. A snapshot with
-`PROTO_VIEW_PAUSED` set adds `PAUSE` on that bar. It keeps a result
+`PROTO_VIEW_PAUSED` set adds `PAUSE` on that bar. A HELLO kind of
+game master puts `GM` at the right edge. It keeps a result
 block, keeps a fixed Affordances pane to the right of the map,
 and keeps the cargo pane one column to the right of that.
 Each snapshot clears the affordance pane and
@@ -116,9 +117,13 @@ A deposit target uses the same shape. With the sample file it is
 `j <cargo name> (x,y)`. The name comes from
 the cargo array, or the decimal id when that id is absent. The
 cell is the hall cell, for display. There can be more than one
-deposit line. Kick and destroy are one word each. Create and
-terrain lines are the designation or the terrain id. Pickup
-keeps the cell. Drop names the carried item. An empty set reads `none`. A movement key with no
+deposit line. Kick and destroy are one word each. A create
+line is the key, the designation, and a fixed name: `c 10 deer`
+or `c 20 hall`. A terrain line is the key, the terrain id, and
+a fixed name: `t 1 water`, `t 2 coast`, `t 3 plains`,
+`t 4 forest`, `t 5 mountain`. An id with no fixed name is the
+number alone. These lines do not use the object name table.
+Pickup keeps the cell. Drop names the carried item. An empty set reads `none`. A movement key with no
 target in that set is not sent. A result of
 `PROTO_RESULT_NOT_AFFORDED` reads `not afforded`. A pipe prints
 `tick`, the grid, `affordances`, `results`, and the cargo lines.
