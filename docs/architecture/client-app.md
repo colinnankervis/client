@@ -424,7 +424,8 @@ snapshot uses that screen as five regions.
 
 The top bar is the username, the game name, and `tick` plus the
 snapshot's `sim_tick`. The number stays on the bar. A later
-snapshot replaces it when the generation is newer.
+snapshot replaces it when the generation is newer. A HELLO kind
+of game master puts `GM` at the right edge of that bar.
 
 The map is the 10 by 10 grid from `game/ruleset5.c`. Row numbers
 and the column axis are not drawn. Terrain comes

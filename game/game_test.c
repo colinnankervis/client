@@ -591,6 +591,32 @@ static void write_cargo(int fd, const struct test_item *items, uint32_t count)
 	}
 }
 
+/* Create and terrain publish typed ids, not map objects.
+ * 1 when this action is one of those. *n is the target count.
+ */
+static int choice_ids(uint16_t id, uint64_t *out, uint32_t cap, uint32_t *n)
+{
+	uint32_t i;
+
+	*n = 0;
+	if (id == (uint16_t)PROTO_ACTION_CREATE) {
+		if (cap < 2)
+			return 0;
+		out[0] = 10;
+		out[1] = 20;
+		*n = 2;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
+		if (cap < 5)
+			return 0;
+		for (i = PROTO_TERRAIN_WATER; i <= PROTO_TERRAIN_MOUNTAIN; i++)
+			out[(*n)++] = i;
+		return 1;
+	}
+	return 0;
+}
+
 /* One published target, or 0 when this id has none. Movement is
  * the player's cell plus the delta and entity 0. Harvest is the
  * first deer (designation 10). Deposit is a cargo list, not one
@@ -635,7 +661,13 @@ static uint32_t afford_action_count(const struct proto_map_object *player,
 
 	for (k = 0; k < nids; k++) {
 		struct proto_afford_target target;
+		uint64_t choices[8];
+		uint32_t cn;
 
+		if (choice_ids(ids[k], choices, 8, &cn)) {
+			n++;
+			continue;
+		}
 		if (ids[k] == (uint16_t)PROTO_ACTION_DEPOSIT) {
 			if (deposit_offered(objects, nobj, cargo, ncargo))
 				n++;
@@ -688,11 +720,27 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 		for (k = 0; k < nids; k++) {
 			struct proto_view_afford_action act;
 			struct proto_afford_target target;
+			uint64_t choices[8];
+			uint32_t cn;
+			uint32_t t;
 
+			if (choice_ids(ids[k], choices, 8, &cn)) {
+				memset(&act, 0, sizeof act);
+				act.action_id = ids[k];
+				act.target_count = (uint16_t)cn;
+				check(write_all(fd, &act, sizeof act) == 0,
+				      "write afford action");
+				for (t = 0; t < cn; t++) {
+					memset(&target, 0, sizeof target);
+					target.entity_id = choices[t];
+					check(write_all(fd, &target, sizeof target) == 0,
+					      "write afford target");
+				}
+				continue;
+			}
 			if (ids[k] == (uint16_t)PROTO_ACTION_DEPOSIT) {
 				int32_t hx = 0;
 				int32_t hy = 0;
-				uint32_t t;
 
 				if (!deposit_offered(objects, nobj, cargo, ncargo))
 					continue;
@@ -2152,7 +2200,7 @@ static void test_web_session(int kind)
 	} else if (kind == 16) {
 		struct proto_map_object objs[13];
 		uint32_t terrain[10][10];
-		uint16_t ids[4];
+		uint16_t ids[6];
 		uint64_t name_ids[2];
 		const char *name_text[2];
 		uint32_t i;
@@ -2161,6 +2209,8 @@ static void test_web_session(int kind)
 		ids[1] = (uint16_t)PROTO_ACTION_A;
 		ids[2] = (uint16_t)PROTO_ACTION_S;
 		ids[3] = (uint16_t)PROTO_ACTION_D;
+		ids[4] = (uint16_t)PROTO_ACTION_CREATE;
+		ids[5] = (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
 		fill_plains(terrain);
 		terrain[0][0] = PROTO_TERRAIN_WATER;
 		terrain[0][1] = PROTO_TERRAIN_COAST;
@@ -2176,7 +2226,7 @@ static void test_web_session(int kind)
 		name_ids[1] = 3;
 		name_text[0] = "deer";
 		name_text[1] = "stone";
-		write_ruleset5(game_fd, 1, 42, terrain, objs, 13, ids, 4,
+		write_ruleset5(game_fd, 1, 42, terrain, objs, 13, ids, 6,
 			       name_ids, name_text, 2, NULL, 0);
 	} else {
 		write_plains(game_fd, 1, 1, -1, -1, -1, NULL, 0);
@@ -2236,6 +2286,13 @@ static void test_web_session(int kind)
 			     "E -> (8,1)\n"
 			     "S -> (7,0)\n"
 			     "W -> (6,1)\n"
+			     "c 10 deer\n"
+			     "c 20 hall\n"
+			     "t 1 water\n"
+			     "t 2 coast\n"
+			     "t 3 plains\n"
+			     "t 4 forest\n"
+			     "t 5 mountain\n"
 			     "results\ncargo:\nempty\n");
 		check(k > 0 && n + (size_t)k < sizeof expect, "ruleset5 expect tail");
 		n += (size_t)k;

@@ -1859,6 +1859,65 @@ static int append_labeled_lines(const struct view_image *view, uint16_t id,
 	return n;
 }
 
+/* The number is what the player types after c or t. The word is
+ * fixed. The object name table is not used: these ids are
+ * designations and terrain ids, and a scenery object can share
+ * the number.
+ */
+static const char *choice_word(uint16_t action, uint64_t id)
+{
+	if (action == (uint16_t)PROTO_ACTION_CREATE) {
+		if (id == 10u)
+			return "deer";
+		if (id == 20u)
+			return "hall";
+		return NULL;
+	}
+	if (action == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
+		if (id == PROTO_TERRAIN_WATER)
+			return "water";
+		if (id == PROTO_TERRAIN_COAST)
+			return "coast";
+		if (id == PROTO_TERRAIN_PLAINS)
+			return "plains";
+		if (id == PROTO_TERRAIN_FOREST)
+			return "forest";
+		if (id == PROTO_TERRAIN_MOUNTAIN)
+			return "mountain";
+	}
+	return NULL;
+}
+
+static int append_choice_lines(const struct view_image *view, uint16_t id,
+			       unsigned char key, char lines[][AFFORD_TEXT], int cap, int n)
+{
+	const struct view_afford *row;
+	uint16_t t;
+
+	row = afford_row(view, id);
+	if (row == NULL)
+		return n;
+	for (t = 0; t < row->target_count && n < cap; t++) {
+		uint64_t entity = row->targets[t].entity_id;
+		const char *word = choice_word(id, entity);
+
+		if (key != 0 && word != NULL)
+			snprintf(lines[n], AFFORD_TEXT, "%c %llu %s", key,
+				 (unsigned long long)entity, word);
+		else if (key != 0)
+			snprintf(lines[n], AFFORD_TEXT, "%c %llu", key,
+				 (unsigned long long)entity);
+		else if (word != NULL)
+			snprintf(lines[n], AFFORD_TEXT, "%llu %s",
+				 (unsigned long long)entity, word);
+		else
+			snprintf(lines[n], AFFORD_TEXT, "%llu",
+				 (unsigned long long)entity);
+		n++;
+	}
+	return n;
+}
+
 static int append_word(unsigned char key, const char *word, char lines[][AFFORD_TEXT], int cap,
 		       int n)
 {
@@ -1907,11 +1966,10 @@ static int format_affordances(const struct view_image *view,
 	if (afford_row(view, (uint16_t)PROTO_ACTION_DESTROY) != NULL)
 		n = append_word(client_binds.by_action[PROTO_ACTION_DESTROY], "destroy", lines,
 				cap, n);
-	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_CREATE,
-				 client_binds.by_action[PROTO_ACTION_CREATE], 0, 0, lines, cap, n);
-	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN,
-				 client_binds.by_action[PROTO_ACTION_MODIFY_TERRAIN], 0, 0, lines,
-				 cap, n);
+	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_CREATE,
+				client_binds.by_action[PROTO_ACTION_CREATE], lines, cap, n);
+	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN,
+				client_binds.by_action[PROTO_ACTION_MODIFY_TERRAIN], lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_PICKUP,
 				 client_binds.by_action[PROTO_ACTION_PICKUP], 0, 1, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DROP,
@@ -2079,6 +2137,7 @@ struct play_state {
 	uint64_t expires_unix;
 	char username[21];
 	char gamename[33];
+	int gm;
 	const struct ruleset_client *rules;
 	struct view_image shown;
 	char status[32];
@@ -2448,6 +2507,29 @@ static void paint_cargo(const struct view_image *view, uint64_t selected,
 	}
 }
 
+/* The left text stays on the left. A game master also gets GM
+ * at the right edge. The kind is the HELLO token.
+ */
+static void paint_top_bar(const char *left, int gm, int cols)
+{
+	int room;
+
+	if (cols < 1)
+		return;
+	attron(A_REVERSE);
+	mvhline(0, 0, ' ', cols);
+	room = cols;
+	if (gm && cols >= 2) {
+		room = cols - 3;
+		if (room < 0)
+			room = 0;
+		mvaddnstr(0, cols - 2, "GM", 2);
+	}
+	if (room > 0 && left != NULL)
+		mvaddnstr(0, 0, left, room);
+	attroff(A_REVERSE);
+}
+
 static void draw_curses(const struct play_state *st,
 			const struct view_image *view, const char *status,
 			uint64_t selected, int32_t cursor_x, int32_t cursor_y,
@@ -2479,10 +2561,7 @@ static void draw_curses(const struct play_state *st,
 	} else {
 		snprintf(top, sizeof top, " %s  %s", st->username, st->gamename);
 	}
-	attron(A_REVERSE);
-	mvhline(0, 0, ' ', cols);
-	mvaddnstr(0, 0, top, cols);
-	attroff(A_REVERSE);
+	paint_top_bar(top, st->gm, cols);
 	row_end = lines - 1;
 	if (view->ruleset_id == 5u && lines >= 2) {
 		int body = lines - 2;
@@ -3475,7 +3554,7 @@ static void play_state_finish(struct play_state *st)
  * redirected stdout keeps the text map; a terminal draws it with
  * ncurses. Silence is a quiet world, not a failed command.
  */
-static int play(int *fd_io, uint64_t account, uint64_t expires_unix,
+static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_unix,
 		const struct view_image *view, const char *username,
 		const char *gamename)
 {
@@ -3538,6 +3617,7 @@ static int play(int *fd_io, uint64_t account, uint64_t expires_unix,
 		gamename = "";
 	snprintf(st->username, sizeof st->username, "%s", username);
 	snprintf(st->gamename, sizeof st->gamename, "%s", gamename);
+	st->gm = kind == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
 	if (pthread_mutex_init(&st->mu, NULL) != 0) {
 		free(st);
 		return -1;
@@ -4026,7 +4106,7 @@ int main(int argc, char **argv)
 	fflush(stdout);
 	fflush(stderr);
 	if (read_view(session.fd, &view, session.account_id) != 0 ||
-	    play(&session.fd, session.account_id, session.expires_unix,
+	    play(&session.fd, session.account_id, session.kind, session.expires_unix,
 		 &view, shown_user, shown_game) != 0) {
 		fprintf(stderr, "game: view failed\n");
 		client_session_close(&session);
