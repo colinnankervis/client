@@ -18,6 +18,7 @@
  */
 #define RULESET5_KIND_DEER 10u
 #define RULESET5_KIND_HALL 20u
+#define RULESET5_KIND_MEAT 11u
 
 struct text_buf {
 	char *data;
@@ -129,6 +130,7 @@ static char ruleset5_glyph(const struct view_image *view, int32_t x, int32_t y)
 	char best = 0;
 	int deer = 0;
 	int hall = 0;
+	int meat = 0;
 	int other = 0;
 	uint32_t i;
 
@@ -148,6 +150,8 @@ static char ruleset5_glyph(const struct view_image *view, int32_t x, int32_t y)
 			deer = 1;
 		else if (obj->designation_id == RULESET5_KIND_HALL)
 			hall = 1;
+		else if (obj->designation_id == RULESET5_KIND_MEAT)
+			meat = 1;
 		else
 			other = 1;
 	}
@@ -157,6 +161,8 @@ static char ruleset5_glyph(const struct view_image *view, int32_t x, int32_t y)
 		return 'D';
 	if (hall)
 		return 'H';
+	if (meat)
+		return 'M';
 	if (other)
 		return '?';
 	return terrain_at(view, x, y);

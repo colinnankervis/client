@@ -104,6 +104,10 @@ The framework prints `sim_tick` on the top bar. A snapshot with
 game master puts `GM` at the right edge. It keeps a result
 block, keeps a fixed Affordances pane to the right of the map,
 and keeps the cargo pane one column to the right of that.
+Kick, destroy, create, and terrain are a second list, flush to
+the right edge of the curses screen, on the row under the status
+bar. That list has no title. The pipe still prints those lines
+in the affordances block.
 Each snapshot clears the affordance pane and
 draws this account's affordance set. That set follows the name
 table: `proto_view_affords`, then each actor, each action, and

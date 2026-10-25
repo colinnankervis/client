@@ -469,9 +469,15 @@ next snapshot is what moves it. Admission `REJECT` is still the
 `command refused` note on the prompt line. It is not a line in
 this block.
 
+Kick, destroy, create, and terrain leave that pane. On the curses
+screen they are their own list, each line flush to the right edge,
+starting on the row under the status bar. The list has no reverse
+title. Cargo stops one column short of that list. The pipe still
+prints those lines inside `affordances`.
+
 The curses cargo pane starts one column past the right edge of
 the Affordances pane, on the row under the status bar. That edge
-is the longest line in the pane. Its heading is
+is the longest player line in the pane. Its heading is
 reverse video. An empty pack titles that heading `cargo: empty`.
 A full pack titles it `cargo: full`. A pack with at least one
 free slot titles it `cargo:`. Item lines are regular video, in

@@ -1930,17 +1930,10 @@ static int append_word(unsigned char key, const char *word, char lines[][AFFORD_
 	return n + 1;
 }
 
-/* Movement lines in compass order, then harvest, then deposit.
- * 0 means this account's set published nothing.
- */
-static int format_affordances(const struct view_image *view,
-			      char lines[][AFFORD_TEXT], int cap)
+static int append_moves(const struct view_image *view, char lines[][AFFORD_TEXT], int cap, int n)
 {
-	int n = 0;
 	int i;
 
-	if (cap < 1)
-		return 0;
 	for (i = 0; i < MOVE_N && n < cap; i++) {
 		const struct view_afford *row;
 		uint16_t t;
@@ -1955,21 +1948,12 @@ static int format_affordances(const struct view_image *view,
 			n++;
 		}
 	}
-	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
-				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1,
-				 lines, cap, n);
-	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DEPOSIT,
-				 client_binds.by_action[PROTO_ACTION_DEPOSIT], 1, 1,
-				 lines, cap, n);
-	if (afford_row(view, (uint16_t)PROTO_ACTION_KICK) != NULL)
-		n = append_word(client_binds.by_action[PROTO_ACTION_KICK], "kick", lines, cap, n);
-	if (afford_row(view, (uint16_t)PROTO_ACTION_DESTROY) != NULL)
-		n = append_word(client_binds.by_action[PROTO_ACTION_DESTROY], "destroy", lines,
-				cap, n);
-	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_CREATE,
-				client_binds.by_action[PROTO_ACTION_CREATE], lines, cap, n);
-	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN,
-				client_binds.by_action[PROTO_ACTION_MODIFY_TERRAIN], lines, cap, n);
+	return n;
+}
+
+static int append_field_lines(const struct view_image *view, char lines[][AFFORD_TEXT], int cap,
+			      int n)
+{
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_PICKUP,
 				 client_binds.by_action[PROTO_ACTION_PICKUP], 0, 1, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DROP,
@@ -1980,6 +1964,63 @@ static int format_affordances(const struct view_image *view,
 		n = append_word(client_binds.by_action[PROTO_ACTION_UNPAUSE], "unpause", lines, cap,
 				n);
 	return n;
+}
+
+/* Kick, destroy, create, and terrain. A game master is the only
+ * account that receives these rows.
+ */
+static int format_gm_affordances(const struct view_image *view, char lines[][AFFORD_TEXT], int cap)
+{
+	int n = 0;
+
+	if (cap < 1)
+		return 0;
+	if (afford_row(view, (uint16_t)PROTO_ACTION_KICK) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_KICK], "kick", lines, cap, n);
+	if (afford_row(view, (uint16_t)PROTO_ACTION_DESTROY) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_DESTROY], "destroy", lines,
+				cap, n);
+	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_CREATE,
+				client_binds.by_action[PROTO_ACTION_CREATE], lines, cap, n);
+	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN,
+				client_binds.by_action[PROTO_ACTION_MODIFY_TERRAIN], lines, cap, n);
+	return n;
+}
+
+/* Movement, harvest, deposit, pickup, drop, and pause. The game
+ * master rows are a separate list.
+ */
+static int format_player_affordances(const struct view_image *view, char lines[][AFFORD_TEXT],
+				     int cap)
+{
+	int n = 0;
+
+	if (cap < 1)
+		return 0;
+	n = append_moves(view, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
+				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DEPOSIT,
+				 client_binds.by_action[PROTO_ACTION_DEPOSIT], 1, 1, lines, cap, n);
+	return append_field_lines(view, lines, cap, n);
+}
+
+/* Pipe order. Movement, harvest, deposit, the game-master rows,
+ * then pickup, drop, and pause.
+ */
+static int format_affordances(const struct view_image *view, char lines[][AFFORD_TEXT], int cap)
+{
+	int n = 0;
+
+	if (cap < 1)
+		return 0;
+	n = append_moves(view, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
+				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DEPOSIT,
+				 client_binds.by_action[PROTO_ACTION_DEPOSIT], 1, 1, lines, cap, n);
+	n = format_gm_affordances(view, lines + n, cap - n) + n;
+	return append_field_lines(view, lines, cap, n);
 }
 
 static int view_has_cell(const struct view_image *view, int32_t x, int32_t y)
@@ -2317,14 +2358,15 @@ static void format_result(char *dst, size_t cap, const struct view_result *row)
 enum { RESULT_ROWS = 4 };
 
 /* Fixed pane to the right of the map. Title plus the movement,
- * harvest, deposit, and edit lines. The pane is as wide as its
- * longest line. Cargo is the next pane, one column past that
- * edge, under the status bar.
+ * harvest, deposit, pickup, drop, and pause lines. The pane is
+ * as wide as its longest line. Cargo is the next pane, one
+ * column past that edge, under the status bar. Game-master rows
+ * are a separate list on the right edge.
  */
 enum { AFFORD_COL = 14, AFFORD_WIDTH = 40, AFFORD_LINES = 24 };
 
-/* Columns the affordance pane occupies. The right edge is the
- * longer of the title and the indented lines, and never past
+/* Columns the player affordance pane occupies. The right edge is
+ * the longer of the title and the indented lines, and never past
  * AFFORD_WIDTH or the screen.
  */
 static int afford_pane_width(const struct view_image *view, int cols)
@@ -2337,7 +2379,7 @@ static int afford_pane_width(const struct view_image *view, int cols)
 
 	if (cols <= AFFORD_COL)
 		return 0;
-	n = format_affordances(view, text, AFFORD_CAP);
+	n = format_player_affordances(view, text, AFFORD_CAP);
 	if (n == 0) {
 		int line = 1 + (int)strlen("none");
 
@@ -2399,7 +2441,7 @@ static void paint_affordance_pane(const struct view_image *view, int top, int li
 	attroff(A_REVERSE);
 	if (rows < 2)
 		return;
-	n = format_affordances(view, text, AFFORD_CAP);
+	n = format_player_affordances(view, text, AFFORD_CAP);
 	if (n == 0) {
 		mvaddnstr(top + 1, AFFORD_COL + 1, "none", width - 1);
 		return;
@@ -2459,11 +2501,66 @@ static const char *cargo_title(const struct view_image *view)
 	return "cargo:";
 }
 
+/* Columns of the game-master list. 0 means that list is empty.
+ */
+static int gm_pane_width(const struct view_image *view)
+{
+	char text[AFFORD_CAP][AFFORD_TEXT];
+	int width = 0;
+	int n;
+	int i;
+
+	n = format_gm_affordances(view, text, AFFORD_CAP);
+	for (i = 0; i < n; i++) {
+		int line = (int)strlen(text[i]);
+
+		if (line > width)
+			width = line;
+	}
+	return width;
+}
+
+/* Game-master rows, flush to the right edge, on the row under the
+ * status bar. No title. A short screen clips the tail.
+ */
+static void paint_gm_table(const struct view_image *view, int top, int row_limit, int cols)
+{
+	char text[AFFORD_CAP][AFFORD_TEXT];
+	int n;
+	int width;
+	int rows;
+	int x;
+	int i;
+
+	if (cols < 1 || top >= row_limit)
+		return;
+	n = format_gm_affordances(view, text, AFFORD_CAP);
+	if (n == 0)
+		return;
+	width = gm_pane_width(view);
+	if (width > cols)
+		width = cols;
+	if (width < 1)
+		return;
+	rows = n;
+	if (top + rows > row_limit)
+		rows = row_limit - top;
+	for (i = 0; i < rows; i++) {
+		int len = (int)strlen(text[i]);
+
+		if (len > cols)
+			len = cols;
+		x = cols - len;
+		mvaddnstr(top + i, x, text[i], len);
+	}
+}
+
 /* Cargo pane, one column past the affordance pane's right edge,
  * on the row under the status bar. The heading is reverse video.
  * Item lines are regular video and run downward, one per carried
  * item, until the prompt. A short screen keeps the heading and
- * clips the highest indexes.
+ * clips the highest indexes. A game-master list keeps one column
+ * clear on its left.
  */
 static void paint_cargo(const struct view_image *view, uint64_t selected,
 			int top, int row_limit, int cols)
@@ -2475,11 +2572,20 @@ static void paint_cargo(const struct view_image *view, uint64_t selected,
 	int rows;
 	int shown;
 	int i;
+	int right;
+	int gm_w;
 
 	col = AFFORD_COL + afford_pane_width(view, cols) + 1;
 	if (col >= cols || top >= row_limit)
 		return;
-	width = cols - col;
+	right = cols;
+	gm_w = gm_pane_width(view);
+	if (gm_w > 0) {
+		right = cols - gm_w - 1;
+		if (right < col)
+			return;
+	}
+	width = right - col;
 	if (width < 1)
 		return;
 	title = cargo_title(view);
@@ -2610,6 +2716,7 @@ static void draw_curses(const struct play_state *st,
 			}
 		}
 		paint_cargo(view, selected, 1, lines - 1, cols);
+		paint_gm_table(view, 1, lines - 1, cols);
 	} else {
 		paint_lines(image, 1, row_end, cols);
 		if (view->ruleset_id == 5u)
