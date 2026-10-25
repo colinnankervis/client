@@ -75,15 +75,26 @@ protocol symbols. `QUIT` is the client's own key. The sample
 `client.conf` binds `PROTO_ACTION_W` to `w` (north),
 `PROTO_ACTION_A` to `a` (west), `PROTO_ACTION_S` to `s` (south),
 `PROTO_ACTION_D` to `d` (east), `PROTO_ACTION_HARVEST` to `h`,
-and `PROTO_ACTION_DEPOSIT` to `j`. `QUIT` is `q`. The byte in
+and `PROTO_ACTION_DEPOSIT` to `j`. `QUIT` is `q`. The same
+file also binds `PROTO_ACTION_KICK` to `k`, `PROTO_ACTION_DESTROY`
+to `x`, `PROTO_ACTION_CREATE` to `c`, `PROTO_ACTION_MODIFY_TERRAIN`
+to `t`, `PROTO_ACTION_PICKUP` to `p`, and `PROTO_ACTION_DROP` to
+`o`. Those six lines may be omitted. The byte in
 the file is the only match. Digit keys `1` through `8`
 select a cargo line when that byte is not one of those keys.
-They are not commands. The command still
-uses x 0 and y 0. Movement keeps target 1. Harvest puts the one
-published entity in `target_id`. Deposit puts the selected cargo
-id in `target_id`. Harvest is sent when that action has exactly
-one target. Deposit is sent when the set lists that action with
-at least one target and the selected id is one of those targets.
+They are not commands. Movement, a harvest with one target, and
+deposit still use x 0 and y 0. Movement keeps target 1. Harvest
+puts the one published entity in `target_id`. Deposit puts the
+selected cargo id in `target_id`. Harvest is sent when that
+action has exactly one target. When it has more than one, the
+client sends the target on the cursor cell. Deposit is sent when
+the set lists that action with at least one target and the
+selected id is one of those targets. Arrow keys move the cursor.
+Kick and destroy send that cell with `target_id` 0. Pickup sends
+the only ground item, or the item on the cursor when several are
+listed. Drop sends the selected cargo id and the cursor cell.
+Create and terrain wait for digits and Enter. The digits are the
+designation, 10 or 20, or the terrain id, 1 through 5.
 The library is `build/libruleset5.a`, built from `game/ruleset5.c`.
 
 The framework prints `sim_tick` on the top bar, keeps a result
@@ -102,7 +113,9 @@ A deposit target uses the same shape. With the sample file it is
 `j <cargo name> (x,y)`. The name comes from
 the cargo array, or the decimal id when that id is absent. The
 cell is the hall cell, for display. There can be more than one
-deposit line. An empty set reads `none`. A movement key with no
+deposit line. Kick and destroy are one word each. Create and
+terrain lines are the designation or the terrain id. Pickup
+keeps the cell. Drop names the carried item. An empty set reads `none`. A movement key with no
 target in that set is not sent. A result of
 `PROTO_RESULT_NOT_AFFORDED` reads `not afforded`. A pipe prints
 `tick`, the grid, `affordances`, `results`, and the cargo lines.

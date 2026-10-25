@@ -7,7 +7,7 @@
 #define GAME_CLIENT_CONFIG_H
 
 struct client_binds {
-	unsigned char by_action[11];
+	unsigned char by_action[17];
 	unsigned char quit;
 };
 
