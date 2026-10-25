@@ -336,9 +336,9 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 			   const void *payload, size_t n)
 {
 	struct proto_frame frame;
-	uint8_t msg[sizeof frame + sizeof(struct proto_view_snapshot)];
+	uint8_t msg[sizeof frame + sizeof(struct proto_view_say)];
 
-	if (n > sizeof(struct proto_view_snapshot)) {
+	if (n > sizeof msg - sizeof frame) {
 		check(0, "view payload fits");
 		return;
 	}
@@ -845,6 +845,27 @@ static void write_result_frame(int fd, uint16_t action_id, uint16_t code,
 	write_view_msg(fd, PROTO_VIEW_RESULT, PROTO_VIEW_MAGIC, &body, sizeof body);
 }
 
+static void write_say_frame(int fd, uint64_t account, const char *name, const char *text)
+{
+	struct proto_view_say body;
+	size_t n;
+	size_t name_n;
+
+	memset(&body, 0, sizeof body);
+	n = strlen(text);
+	if (n > PROTO_SAY_MAX)
+		n = PROTO_SAY_MAX;
+	name_n = strlen(name);
+	if (name_n > PROTO_SAY_NAME_MAX)
+		name_n = PROTO_SAY_NAME_MAX;
+	body.account_id = account;
+	body.text_len = (uint16_t)n;
+	body.name_len = (uint16_t)name_n;
+	memcpy(body.text, text, n);
+	memcpy(body.name, name, name_n);
+	write_view_msg(fd, PROTO_VIEW_SAY, PROTO_VIEW_MAGIC, &body, sizeof body);
+}
+
 static void fill_plains(uint32_t terrain[10][10])
 {
 	int x;
@@ -971,6 +992,39 @@ static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
 	check(cmd.action.x == 0, "command x");
 	check(cmd.action.y == 0, "command y");
 	check(cmd.action.target_id == target, "command target");
+}
+
+static void check_say(const uint8_t *msg, size_t n, const char *name, const char *text)
+{
+	struct proto_frame frame;
+	struct proto_view_say body;
+	uint8_t zeros[PROTO_SAY_MAX];
+	uint8_t name_zeros[PROTO_SAY_NAME_MAX];
+	size_t len;
+	size_t name_n;
+
+	len = strlen(text);
+	name_n = strlen(name);
+	check(n == sizeof frame + sizeof body, "say length");
+	if (n < sizeof frame + sizeof body)
+		return;
+	memcpy(&frame, msg, sizeof frame);
+	memcpy(&body, msg + sizeof frame, sizeof body);
+	check(frame.magic == PROTO_VIEW_MAGIC, "say magic");
+	check(frame.version == PROTO_LAYOUT_VERSION, "say version");
+	check(frame.type == PROTO_VIEW_SAY, "say type");
+	check(frame.nbytes == sizeof body, "say nbytes");
+	check(frame.reserved == 0, "say frame reserved");
+	check(body.account_id == 0, "say account");
+	check(body.text_len == len, "say text_len");
+	check(body.name_len == name_n, "say name_len");
+	check(memcmp(body.text, text, len) == 0, "say text");
+	check(memcmp(body.name, name, name_n) == 0, "say name");
+	memset(zeros, 0, sizeof zeros);
+	check(memcmp(body.text + len, zeros, PROTO_SAY_MAX - len) == 0, "say tail");
+	memset(name_zeros, 0, sizeof name_zeros);
+	check(memcmp(body.name + name_n, name_zeros, PROTO_SAY_NAME_MAX - name_n) == 0,
+	      "say name tail");
 }
 
 static void write_reject(int fd, uint16_t reason, uint32_t action_id)
@@ -2933,7 +2987,9 @@ static void check_transcript(const struct captured *cap, const char *body,
  * and a digit past the pack send nothing. Digit 2 selects the
  * second item and redraws. j deposits that item id. The following
  * snapshot keeps both items. Full and not afforded stay in the
- * result block.
+ * result block. A SAY frame named test2 is printed as
+ * "test2: hello". mhi then sends a SAY frame whose text is hi
+ * and whose name is alice.
  */
 static void test_play(int kind)
 {
@@ -2942,7 +2998,7 @@ static void test_play(int kind)
 	char body[256];
 	char hex[65];
 	char req[2048];
-	char transcript[2048];
+	char transcript[4096];
 	uint8_t key[PROTO_TOKEN_BYTES];
 	uint8_t msg[128];
 	uint8_t cmd[sizeof(struct proto_frame) + sizeof(struct proto_view_command)];
@@ -3091,6 +3147,8 @@ static void test_play(int kind)
 		char grid[256];
 		char hall_grid[256];
 		char *hall_row;
+		uint8_t said[sizeof(struct proto_frame) + sizeof(struct proto_view_say)];
+		size_t said_n = 0;
 		size_t gn;
 		int y;
 
@@ -3196,6 +3254,17 @@ static void test_play(int kind)
 			check(0, "play ruleset5 deposit redraw");
 			goto done;
 		}
+		write_say_frame(game_fd, 42, "test2", "hello");
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+			check(0, "play ruleset5 say");
+			goto done;
+		}
+		if (write_fd_all(master, "mhi\n") != 0 ||
+		    read_some(game_fd, said, sizeof said, &said_n) != 0) {
+			check(0, "play ruleset5 say send");
+			goto done;
+		}
+		check_say(said, said_n, "alice", "hi");
 		if (write_fd_all(master, "q\n") != 0) {
 			check(0, "play ruleset5 quit");
 			goto done;
@@ -3253,8 +3322,18 @@ static void test_play(int kind)
 			     "cargo:\n"
 			     "  meat kind 11 qty 1 id 1000\n"
 			     "> hide kind 12 qty 1 id 1001\n"
+			     "\ntick 10\n%s"
+			     "affordances\n"
+			     "j meat (2,0)\n"
+			     "j hide (2,0)\n"
+			     "results\nA rejected water\nharvest ok\n"
+			     "deposit ok\nharvest full\ndeposit not afforded\n"
+			     "test2: hello\n"
+			     "cargo:\n"
+			     "  meat kind 11 qty 1 id 1000\n"
+			     "> hide kind 12 qty 1 id 1001\n"
 			     "end program\n",
-			     grid, grid, hall_grid, hall_grid, hall_grid) >= (int)sizeof transcript)
+			     grid, grid, hall_grid, hall_grid, hall_grid, hall_grid) >= (int)sizeof transcript)
 			check(0, "play ruleset5 transcript fits");
 		check(cap.status == 0, "play ruleset5 exits 0");
 		check_transcript(&cap, transcript, "play ruleset5 transcript");

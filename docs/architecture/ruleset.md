@@ -80,7 +80,13 @@ file also binds `PROTO_ACTION_KICK` to `k`, `PROTO_ACTION_DESTROY`
 to `x`, `PROTO_ACTION_CREATE` to `c`, `PROTO_ACTION_MODIFY_TERRAIN`
 to `t`, `PROTO_ACTION_PICKUP` to `p`, and `PROTO_ACTION_DROP` to
 `o`. `PROTO_ACTION_PAUSE` is `b` and `PROTO_ACTION_UNPAUSE` is
-`u`. Those eight lines may be omitted. The byte in
+`u`. Those eight lines may be omitted. `SAY` is `m`. It is the
+client's own key, like `QUIT`, and it may be omitted. That key
+edits a line on the `>` prompt. Enter sends `PROTO_VIEW_SAY`.
+The result pane shows `name: text`. The name is the username on
+that frame, the same string the client shows in the top bar.
+An example is `test2: haha`.
+The byte in
 the file is the only match. Digit keys `1` through `8`
 select a cargo line when that byte is not one of those keys.
 They are not commands. Movement, a harvest with one target, and
@@ -151,7 +157,10 @@ bar. The heading is reverse video. It reads
 slot is used, and `cargo:` when at least one slot is free. The
 item lines under it are regular video.
 
-`PROTO_VIEW_RESULT` feeds the block. A move into water or mountain
+`PROTO_VIEW_RESULT` feeds the block. `PROTO_VIEW_SAY` is painted
+in that same block, in the order the frames arrive. The line is
+`name: text` from the username and the text on that frame. An
+example is `test2: haha`. A move into water or mountain
 is `rejected water` or `rejected mountain`, and the glyph stays
 where the snapshot left it. The next snapshot replaces the pack.
 A result updates the result block and leaves the pack as that
