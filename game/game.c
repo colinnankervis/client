@@ -11,7 +11,8 @@
  * ruleset id selects the drawing and the keys. Id 5 is ruleset5:
  * the 10 by 10 grid, terrain glyphs, and a pane of the movement
  * affordances. Key characters come from the config file. The sample
- * binds w a s d h j, and q quits. An id with no linked presentation
+ * binds w a s d h j, and q quits. k, x, c, t, p, and o are the
+ * edit keys. Arrow keys move a cursor. An id with no linked presentation
  * fails the view. Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
  * only when its generation is newer. On a terminal, one thread draws
@@ -50,7 +51,7 @@ struct client_binds client_binds;
 
 _Static_assert(PROTO_TOKEN_BYTES == 32, "raw key is 32 bytes");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "wire is little-endian");
-_Static_assert(PROTO_ACTION_DEPOSIT + 1u == sizeof client_binds.by_action,
+_Static_assert(PROTO_ACTION_DROP + 1u == sizeof client_binds.by_action,
 	       "bind table covers every action id");
 
 static const char usage_text[] =
@@ -1640,7 +1641,8 @@ static uint64_t command_target(const struct view_image *view, uint16_t action_id
 	return entity;
 }
 
-static int send_command(int fd, uint64_t actor, uint16_t action_id, uint64_t target)
+static int send_command(int fd, uint64_t actor, uint16_t action_id, int32_t x, int32_t y,
+			uint64_t target)
 {
 	struct proto_frame frame;
 	struct proto_view_command cmd;
@@ -1659,8 +1661,8 @@ static int send_command(int fd, uint64_t actor, uint16_t action_id, uint64_t tar
 	cmd.action.action_id = action_id;
 	cmd.action.reserved0 = 0;
 	cmd.action.reserved1 = 0;
-	cmd.action.x = 0;
-	cmd.action.y = 0;
+	cmd.action.x = x;
+	cmd.action.y = y;
 	cmd.action.target_id = target;
 	memcpy(msg, &frame, sizeof frame);
 	memcpy(msg + sizeof frame, &cmd, sizeof cmd);
@@ -1749,11 +1751,11 @@ static int afforded(const struct view_image *view, uint16_t id)
 
 /* Published targets. W is north, D east, S south, A west.
  * The cell on a movement line is that destination. Harvest
- * follows, then one line per deposit target. AFFORD_CAP is the
- * lines the pane and the pipe keep: four moves, one harvest,
- * and eight carried items.
+ * follows, then deposit, then the edit commands. AFFORD_CAP
+ * holds four moves, eight harvest targets, eight carried
+ * items, and the game-master and pickup lines.
  */
-enum { MOVE_N = 4, AFFORD_CAP = 13, AFFORD_TEXT = 48 };
+enum { MOVE_N = 4, AFFORD_CAP = 48, AFFORD_TEXT = 48 };
 
 struct afford_move {
 	uint16_t id;
@@ -1827,7 +1829,7 @@ static void cargo_label(const struct view_image *view, uint64_t id,
 }
 
 static int append_labeled_lines(const struct view_image *view, uint16_t id,
-				unsigned char key, int from_cargo,
+				unsigned char key, int from_cargo, int with_cell,
 				char lines[][AFFORD_TEXT], int cap, int n)
 {
 	const struct view_afford *row;
@@ -1843,11 +1845,28 @@ static int append_labeled_lines(const struct view_image *view, uint16_t id,
 			cargo_label(view, row->targets[t].entity_id, label, sizeof label);
 		else
 			entity_label(view, row->targets[t].entity_id, label, sizeof label);
-		snprintf(lines[n], AFFORD_TEXT, "%c %s (%d,%d)", key, label,
-			 (int)row->targets[t].x, (int)row->targets[t].y);
+		if (with_cell)
+			snprintf(lines[n], AFFORD_TEXT, "%c %s (%d,%d)", key, label,
+				 (int)row->targets[t].x, (int)row->targets[t].y);
+		else if (key != 0)
+			snprintf(lines[n], AFFORD_TEXT, "%c %s", key, label);
+		else
+			snprintf(lines[n], AFFORD_TEXT, "%s", label);
 		n++;
 	}
 	return n;
+}
+
+static int append_word(unsigned char key, const char *word, char lines[][AFFORD_TEXT], int cap,
+		       int n)
+{
+	if (n >= cap || word == NULL)
+		return n;
+	if (key != 0)
+		snprintf(lines[n], AFFORD_TEXT, "%c %s", key, word);
+	else
+		snprintf(lines[n], AFFORD_TEXT, "%s", word);
+	return n + 1;
 }
 
 /* Movement lines in compass order, then harvest, then deposit.
@@ -1876,12 +1895,98 @@ static int format_affordances(const struct view_image *view,
 		}
 	}
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
-				 client_binds.by_action[PROTO_ACTION_HARVEST], 0,
+				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1,
 				 lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DEPOSIT,
-				 client_binds.by_action[PROTO_ACTION_DEPOSIT], 1,
+				 client_binds.by_action[PROTO_ACTION_DEPOSIT], 1, 1,
 				 lines, cap, n);
+	if (afford_row(view, (uint16_t)PROTO_ACTION_KICK) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_KICK], "kick", lines, cap, n);
+	if (afford_row(view, (uint16_t)PROTO_ACTION_DESTROY) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_DESTROY], "destroy", lines,
+				cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_CREATE,
+				 client_binds.by_action[PROTO_ACTION_CREATE], 0, 0, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN,
+				 client_binds.by_action[PROTO_ACTION_MODIFY_TERRAIN], 0, 0, lines,
+				 cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_PICKUP,
+				 client_binds.by_action[PROTO_ACTION_PICKUP], 0, 1, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DROP,
+				 client_binds.by_action[PROTO_ACTION_DROP], 1, 0, lines, cap, n);
 	return n;
+}
+
+static int view_has_cell(const struct view_image *view, int32_t x, int32_t y)
+{
+	uint32_t i;
+
+	for (i = 0; i < view->cell_count; i++) {
+		if (view->cells[i].x == x && view->cells[i].y == y)
+			return 1;
+	}
+	return 0;
+}
+
+static int player_cell(const struct view_image *view, uint64_t account, int32_t *x, int32_t *y)
+{
+	uint64_t id = PROTO_PLAYER_OBJECT_BASE + account;
+	uint32_t i;
+
+	for (i = 0; i < view->object_count; i++) {
+		if (view->objects[i].object_id != id)
+			continue;
+		*x = view->objects[i].x;
+		*y = view->objects[i].y;
+		return 1;
+	}
+	return 0;
+}
+
+/* A listed entity. x and y are that target's cell, which is 0,0
+ * when the id is a designation, a terrain, or a carried item.
+ */
+static int afford_entity(const struct view_image *view, uint16_t id, uint64_t entity,
+			 int32_t *x, int32_t *y)
+{
+	const struct view_afford *row;
+	uint16_t t;
+
+	if (entity == 0)
+		return 0;
+	row = afford_row(view, id);
+	if (row == NULL)
+		return 0;
+	for (t = 0; t < row->target_count; t++) {
+		if (row->targets[t].entity_id != entity)
+			continue;
+		if (x != NULL)
+			*x = row->targets[t].x;
+		if (y != NULL)
+			*y = row->targets[t].y;
+		return 1;
+	}
+	return 0;
+}
+
+static int target_at(const struct view_image *view, uint16_t id, int32_t x, int32_t y,
+		    uint64_t *entity)
+{
+	const struct view_afford *row;
+	uint16_t t;
+
+	row = afford_row(view, id);
+	if (row == NULL)
+		return 0;
+	for (t = 0; t < row->target_count; t++) {
+		if (row->targets[t].entity_id == 0 || row->targets[t].x != x ||
+		    row->targets[t].y != y)
+			continue;
+		if (entity != NULL)
+			*entity = row->targets[t].entity_id;
+		return 1;
+	}
+	return 0;
 }
 
 static int deposit_has(const struct view_image *view, uint64_t id)
@@ -1946,6 +2051,11 @@ enum {
 
 enum { PLAY_QCAP = 8 };
 
+struct play_cmd {
+	uint16_t id;
+	uint64_t typed;
+};
+
 struct play_state {
 	pthread_mutex_t mu;
 	pthread_cond_t cv;
@@ -1973,10 +2083,16 @@ struct play_state {
 	int termios_ready;
 	int display_ready;
 	int curses_started;
-	uint16_t q[PLAY_QCAP];
+	struct play_cmd q[PLAY_QCAP];
 	int qh;
 	int qt;
 	int qn;
+	int32_t cursor_x;
+	int32_t cursor_y;
+	int esc_state;
+	uint16_t arg_action;
+	uint64_t arg_value;
+	int arg_digits;
 	uint64_t selected_id;
 	struct termios saved_termios;
 	int termios_ok;
@@ -2067,6 +2183,18 @@ static const char *action_label(uint16_t id, char *tmp, size_t n)
 		return "harvest";
 	if (id == PROTO_ACTION_DEPOSIT)
 		return "deposit";
+	if (id == PROTO_ACTION_KICK)
+		return "kick";
+	if (id == PROTO_ACTION_DESTROY)
+		return "destroy";
+	if (id == PROTO_ACTION_CREATE)
+		return "create";
+	if (id == PROTO_ACTION_MODIFY_TERRAIN)
+		return "terrain";
+	if (id == PROTO_ACTION_PICKUP)
+		return "pickup";
+	if (id == PROTO_ACTION_DROP)
+		return "drop";
 	snprintf(tmp, n, "action %u", (unsigned)id);
 	return tmp;
 }
@@ -2123,11 +2251,11 @@ static void format_result(char *dst, size_t cap, const struct view_result *row)
 enum { RESULT_ROWS = 4 };
 
 /* Fixed pane to the right of the map. Title plus the movement,
- * harvest, and deposit lines. The pane is as wide as its longest
- * line. Cargo is the next pane, one column past that edge, under
- * the status bar.
+ * harvest, deposit, and edit lines. The pane is as wide as its
+ * longest line. Cargo is the next pane, one column past that
+ * edge, under the status bar.
  */
-enum { AFFORD_COL = 14, AFFORD_WIDTH = 40, AFFORD_LINES = 14 };
+enum { AFFORD_COL = 14, AFFORD_WIDTH = 40, AFFORD_LINES = 24 };
 
 /* Columns the affordance pane occupies. The right edge is the
  * longer of the title and the indented lines, and never past
@@ -2315,7 +2443,8 @@ static void paint_cargo(const struct view_image *view, uint64_t selected,
 
 static void draw_curses(const struct play_state *st,
 			const struct view_image *view, const char *status,
-			uint64_t selected)
+			uint64_t selected, int32_t cursor_x, int32_t cursor_y,
+			const char *prompt)
 {
 	char image[65536];
 	char top[128];
@@ -2332,8 +2461,9 @@ static void draw_curses(const struct play_state *st,
 		return;
 	erase();
 	if (view->ruleset_id == 5u) {
-		snprintf(top, sizeof top, " %s  %s  tick %llu", st->username,
-			 st->gamename, (unsigned long long)view->sim_tick);
+		snprintf(top, sizeof top, " %s  %s  tick %llu  (%d,%d)", st->username,
+			 st->gamename, (unsigned long long)view->sim_tick, (int)cursor_x,
+			 (int)cursor_y);
 	} else {
 		snprintf(top, sizeof top, " %s  %s", st->username, st->gamename);
 	}
@@ -2358,6 +2488,18 @@ static void draw_curses(const struct play_state *st,
 		map_end = 1 + (body - result_h);
 		paint_lines(image, 1, map_end, cols);
 		paint_affordance_pane(view, 1, map_end, cols);
+		if (cursor_x >= 0 && cursor_x < 10 && cursor_y >= 0 && cursor_y < 10) {
+			int grow = 9 - (int)cursor_y;
+			int off = grow * 11 + (int)cursor_x;
+			int row = 1 + grow;
+
+			if (row >= 1 && row < map_end && off >= 0 &&
+			    image[off] != '\0' && image[off] != '\n') {
+				attron(A_REVERSE);
+				mvaddch(row, (int)cursor_x, (chtype)(unsigned char)image[off]);
+				attroff(A_REVERSE);
+			}
+		}
 		result_top = map_end;
 		if (result_h > 0) {
 			slots = (uint32_t)result_h - 1u;
@@ -2383,10 +2525,14 @@ static void draw_curses(const struct play_state *st,
 			paint_affordance_pane(view, 1, row_end, cols);
 	}
 	if (lines > 1) {
+		const char *bottom = status;
+
 		mvhline(lines - 1, 0, ' ', cols);
 		mvaddnstr(lines - 1, 0, ">", cols);
-		if (status != NULL && status[0] != '\0' && cols > 2)
-			mvaddnstr(lines - 1, 2, status, cols - 2);
+		if (prompt != NULL && prompt[0] != '\0')
+			bottom = prompt;
+		if (bottom != NULL && bottom[0] != '\0' && cols > 2)
+			mvaddnstr(lines - 1, 2, bottom, cols - 2);
 	}
 	refresh();
 }
@@ -2483,13 +2629,37 @@ static void display_suspend(struct play_state *st, int curses_up)
 	}
 }
 
+static void format_prompt(char *dst, size_t cap, uint16_t action, uint64_t value, int digits)
+{
+	if (dst == NULL || cap == 0)
+		return;
+	dst[0] = '\0';
+	if (action == (uint16_t)PROTO_ACTION_CREATE) {
+		if (digits != 0)
+			snprintf(dst, cap, "create %llu", (unsigned long long)value);
+		else
+			snprintf(dst, cap, "create");
+	} else if (action == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
+		if (digits != 0)
+			snprintf(dst, cap, "terrain %llu", (unsigned long long)value);
+		else
+			snprintf(dst, cap, "terrain");
+	}
+}
+
 static void *display_main(void *arg)
 {
 	struct play_state *st = arg;
 	struct view_image snap;
 	char status[32];
+	char prompt[32];
 	uint64_t selected = 0;
 	uint64_t seen = 0;
+	uint64_t arg_value = 0;
+	uint16_t arg_action = 0;
+	int arg_digits = 0;
+	int32_t cursor_x = 0;
+	int32_t cursor_y = 0;
 	int text = !isatty(STDOUT_FILENO);
 	int curses_up = 0;
 	int text_first = 1;
@@ -2503,7 +2673,9 @@ static void *display_main(void *arg)
 		} else {
 			cbreak();
 			noecho();
-			keypad(stdscr, TRUE);
+			/* Input is raw bytes, not wgetch. keypad() would
+			 * send smkx and turn arrows into SS3.
+			 */
 			curs_set(0);
 			curses_up = 1;
 			st->curses_started = 1;
@@ -2534,12 +2706,18 @@ static void *display_main(void *arg)
 		st->resize = 0;
 		snap = st->shown;
 		selected = st->selected_id;
+		cursor_x = st->cursor_x;
+		cursor_y = st->cursor_y;
+		arg_action = st->arg_action;
+		arg_value = st->arg_value;
+		arg_digits = st->arg_digits;
 		memcpy(status, st->status, sizeof status);
 		if (st->tick != seen) {
 			seen = st->tick;
 			do_draw = 1;
 		}
 		pthread_mutex_unlock(&st->mu);
+		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits);
 		if (suspend) {
 			display_suspend(st, curses_up);
 			if (atomic_load(&st->stop) != STOP_NONE)
@@ -2550,7 +2728,7 @@ static void *display_main(void *arg)
 		if (resize && curses_up)
 			fit_window();
 		if (curses_up && (do_draw || resize))
-			draw_curses(st, &snap, status, selected);
+			draw_curses(st, &snap, status, selected, cursor_x, cursor_y, prompt);
 		else if (!curses_up && do_draw)
 			draw_text(st->rules, &snap, st->account, status, selected,
 				  &text_first);
@@ -2569,10 +2747,16 @@ static void *display_main(void *arg)
 		pthread_mutex_lock(&st->mu);
 		snap = st->shown;
 		selected = st->selected_id;
+		cursor_x = st->cursor_x;
+		cursor_y = st->cursor_y;
+		arg_action = st->arg_action;
+		arg_value = st->arg_value;
+		arg_digits = st->arg_digits;
 		memcpy(status, st->status, sizeof status);
 		pthread_mutex_unlock(&st->mu);
+		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits);
 		if (curses_up)
-			draw_curses(st, &snap, status, selected);
+			draw_curses(st, &snap, status, selected, cursor_x, cursor_y, prompt);
 		else
 			draw_text(st->rules, &snap, st->account, status, selected,
 				  &text_first);
@@ -2588,42 +2772,154 @@ static void *display_main(void *arg)
 	return NULL;
 }
 
+static int queue_action(struct play_state *st, uint16_t id, uint64_t typed)
+{
+	if (st->qn >= PLAY_QCAP)
+		return 0;
+	st->q[st->qt].id = id;
+	st->q[st->qt].typed = typed;
+	st->qt = (st->qt + 1) % PLAY_QCAP;
+	st->qn++;
+	return 1;
+}
+
+static void clear_arg(struct play_state *st)
+{
+	if (st->arg_action == 0 && st->arg_digits == 0)
+		return;
+	st->arg_action = 0;
+	st->arg_value = 0;
+	st->arg_digits = 0;
+	st->tick++;
+	pthread_cond_broadcast(&st->cv);
+}
+
 /* 1 the thread should leave. 0 keep reading. The quit key replaces
  * a failure already stored, so a quit typed as the peer closes
- * still exits 0.
+ * still exits 0. Arrow keys move the cursor. c and t take digits,
+ * then Enter, for the designation or the terrain id.
+ *
+ * Normal cursor keys are CSI (ESC [ A). A terminal left in
+ * application mode sends SS3 (ESC O A). Modified arrows insert
+ * parameter bytes (ESC [ 1 ; 2 A). Up is +y.
  */
 static int handle_byte(struct play_state *st, unsigned char c)
 {
 	uint16_t id = 0;
 	int queued = 0;
 
+	if (st->esc_state == 1) {
+		st->esc_state = 0;
+		if (c == '[' || c == 'O') {
+			st->esc_state = 2;
+			return 0;
+		}
+	} else if (st->esc_state == 2) {
+		int dx = 0;
+		int dy = 0;
+
+		/* Parameter and intermediate bytes. The final follows. */
+		if (c >= 0x20 && c <= 0x3f)
+			return 0;
+		st->esc_state = 0;
+		if (c == 'A')
+			dy = 1;
+		else if (c == 'B')
+			dy = -1;
+		else if (c == 'C')
+			dx = 1;
+		else if (c == 'D')
+			dx = -1;
+		else
+			return 0;
+		pthread_mutex_lock(&st->mu);
+		{
+			int32_t x = st->cursor_x + dx;
+			int32_t y = st->cursor_y + dy;
+
+			if (view_has_cell(&st->shown, x, y)) {
+				st->cursor_x = x;
+				st->cursor_y = y;
+				st->tick++;
+				pthread_cond_broadcast(&st->cv);
+			}
+		}
+		pthread_mutex_unlock(&st->mu);
+		return 0;
+	} else if (c == 0x1b) {
+		st->esc_state = 1;
+		return 0;
+	}
 	if (client_binds.quit != 0 && c == client_binds.quit) {
 		request_stop(st, STOP_QUIT);
 		return 1;
 	}
-	if (st->rules != NULL && st->rules->map_key != NULL &&
-	    st->rules->map_key(c, &id)) {
-		pthread_mutex_lock(&st->mu);
-		if (id == (uint16_t)PROTO_ACTION_DEPOSIT) {
+	pthread_mutex_lock(&st->mu);
+	if (st->arg_action != 0 && c >= '0' && c <= '9') {
+		if (st->arg_digits < 18 && st->arg_value <= (UINT64_MAX - 9ull) / 10ull) {
+			st->arg_value = st->arg_value * 10ull + (uint64_t)(c - '0');
+			st->arg_digits++;
+			st->tick++;
+			pthread_cond_broadcast(&st->cv);
+		}
+		pthread_mutex_unlock(&st->mu);
+		return 0;
+	}
+	if (st->arg_action != 0 && (c == 0x7f || c == '\b')) {
+		if (st->arg_digits > 0) {
+			st->arg_value /= 10ull;
+			st->arg_digits--;
+			st->tick++;
+			pthread_cond_broadcast(&st->cv);
+		}
+		pthread_mutex_unlock(&st->mu);
+		return 0;
+	}
+	if (st->arg_action != 0 && (c == '\n' || c == '\r')) {
+		if (st->arg_digits > 0 &&
+		    afford_entity(&st->shown, st->arg_action, st->arg_value, NULL, NULL))
+			queued = queue_action(st, st->arg_action, st->arg_value);
+		clear_arg(st);
+		pthread_mutex_unlock(&st->mu);
+		if (queued)
+			wake_net(st);
+		return 0;
+	}
+	if (st->rules != NULL && st->rules->map_key != NULL && st->rules->map_key(c, &id)) {
+		clear_arg(st);
+		if (id == (uint16_t)PROTO_ACTION_CREATE ||
+		    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
+			st->arg_action = id;
+			st->arg_value = 0;
+			st->arg_digits = 0;
+			st->tick++;
+			pthread_cond_broadcast(&st->cv);
+		} else if (id == (uint16_t)PROTO_ACTION_DEPOSIT) {
 			if (command_allowed(&st->shown, id) &&
-			    deposit_has(&st->shown, st->selected_id) &&
-			    st->qn < PLAY_QCAP) {
-				st->q[st->qt] = id;
-				st->qt = (st->qt + 1) % PLAY_QCAP;
-				st->qn++;
-				queued = 1;
-			}
-		} else if (command_allowed(&st->shown, id) && st->qn < PLAY_QCAP) {
-			st->q[st->qt] = id;
-			st->qt = (st->qt + 1) % PLAY_QCAP;
-			st->qn++;
-			queued = 1;
+			    deposit_has(&st->shown, st->selected_id))
+				queued = queue_action(st, id, 0);
+		} else if (id == (uint16_t)PROTO_ACTION_HARVEST) {
+			if (command_allowed(&st->shown, id) ||
+			    target_at(&st->shown, id, st->cursor_x, st->cursor_y, NULL))
+				queued = queue_action(st, id, 0);
+		} else if (id == (uint16_t)PROTO_ACTION_PICKUP) {
+			uint64_t ignore = 0;
+
+			if (one_entity(&st->shown, id, &ignore) ||
+			    target_at(&st->shown, id, st->cursor_x, st->cursor_y, NULL))
+				queued = queue_action(st, id, 0);
+		} else if (id == (uint16_t)PROTO_ACTION_DROP) {
+			if (afford_entity(&st->shown, id, st->selected_id, NULL, NULL))
+				queued = queue_action(st, id, 0);
+		} else if (command_allowed(&st->shown, id)) {
+			queued = queue_action(st, id, 0);
 		}
 		pthread_mutex_unlock(&st->mu);
 		if (queued)
 			wake_net(st);
 		return 0;
 	}
+	pthread_mutex_unlock(&st->mu);
 	if (c >= '1' && c <= '8') {
 		unsigned line = (unsigned)(c - '1');
 
@@ -2835,6 +3131,86 @@ static void close_play_fd(struct play_state *st)
 		*st->fd_owner = -1;
 }
 
+/* 1 when this command should be written. Movement, a single
+ * harvest, and deposit keep x and y at 0. The cursor cell is
+ * the kick, destroy, drop, create, and terrain cell.
+ */
+static int aim_command(const struct view_image *live, uint16_t id, uint64_t typed,
+		      int32_t cx, int32_t cy, uint64_t selected, int32_t *x, int32_t *y,
+		      uint64_t *target)
+{
+	uint64_t entity = 0;
+	int32_t ix = 0;
+	int32_t iy = 0;
+
+	*x = 0;
+	*y = 0;
+	*target = 0;
+	if (id == (uint16_t)PROTO_ACTION_DEPOSIT) {
+		if (selected == 0 || !command_allowed(live, id) || !deposit_has(live, selected))
+			return 0;
+		*target = selected;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_HARVEST) {
+		if (one_entity(live, id, &entity) && command_allowed(live, id)) {
+			*target = entity;
+			return 1;
+		}
+		if (target_at(live, id, cx, cy, &entity)) {
+			*x = cx;
+			*y = cy;
+			*target = entity;
+			return 1;
+		}
+		return 0;
+	}
+	if (id == (uint16_t)PROTO_ACTION_PICKUP) {
+		if (one_entity(live, id, &entity) &&
+		    afford_entity(live, id, entity, &ix, &iy)) {
+			*x = ix;
+			*y = iy;
+			*target = entity;
+			return 1;
+		}
+		if (target_at(live, id, cx, cy, &entity)) {
+			*x = cx;
+			*y = cy;
+			*target = entity;
+			return 1;
+		}
+		return 0;
+	}
+	if (id == (uint16_t)PROTO_ACTION_DROP) {
+		if (!afford_entity(live, id, selected, NULL, NULL))
+			return 0;
+		*x = cx;
+		*y = cy;
+		*target = selected;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_CREATE ||
+	    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
+		if (!afford_entity(live, id, typed, NULL, NULL))
+			return 0;
+		*x = cx;
+		*y = cy;
+		*target = typed;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY) {
+		if (!command_allowed(live, id))
+			return 0;
+		*x = cx;
+		*y = cy;
+		return 1;
+	}
+	if (!command_allowed(live, id))
+		return 0;
+	*target = command_target(live, id);
+	return 1;
+}
+
 /* The socket, COMMAND frames, and HEARTBEAT frames belong to this
  * thread. A snapshot is published only when take_snapshot kept it.
  */
@@ -2857,8 +3233,10 @@ static void *network_main(void *arg)
 		int64_t left;
 		int wait_ms;
 		int rc;
-		uint16_t cmd = 0;
+		struct play_cmd cmd;
 		int have_cmd = 0;
+
+		memset(&cmd, 0, sizeof cmd);
 
 		now = mono_ms();
 		if (now < 0) {
@@ -2882,26 +3260,23 @@ static void *network_main(void *arg)
 		}
 		pthread_mutex_unlock(&st->mu);
 		if (have_cmd) {
-			if (cmd == (uint16_t)PROTO_ACTION_DEPOSIT) {
-				uint64_t sel;
+			int32_t cx;
+			int32_t cy;
+			int32_t x;
+			int32_t y;
+			uint64_t sel;
+			uint64_t target;
 
-				pthread_mutex_lock(&st->mu);
-				sel = st->selected_id;
-				pthread_mutex_unlock(&st->mu);
-				if (sel != 0 && command_allowed(&live, cmd) &&
-				    deposit_has(&live, sel) &&
-				    send_command(st->fd, st->account, cmd, sel) != 0) {
-					request_stop(st, STOP_FAIL);
-					break;
-				}
-			} else {
-				uint64_t target = command_target(&live, cmd);
-
-				if (command_allowed(&live, cmd) &&
-				    send_command(st->fd, st->account, cmd, target) != 0) {
-					request_stop(st, STOP_FAIL);
-					break;
-				}
+			pthread_mutex_lock(&st->mu);
+			cx = st->cursor_x;
+			cy = st->cursor_y;
+			sel = st->selected_id;
+			pthread_mutex_unlock(&st->mu);
+			if (aim_command(&live, cmd.id, cmd.typed, cx, cy, sel, &x, &y,
+					&target) &&
+			    send_command(st->fd, st->account, cmd.id, x, y, target) != 0) {
+				request_stop(st, STOP_FAIL);
+				break;
 			}
 			continue;
 		}
@@ -3135,6 +3510,10 @@ static int play(int *fd_io, uint64_t account, uint64_t expires_unix,
 	st->selected_id = 0;
 	if (view->cargo_count > 0)
 		st->selected_id = view->cargo[0].object_id;
+	if (!player_cell(view, account, &st->cursor_x, &st->cursor_y)) {
+		st->cursor_x = 0;
+		st->cursor_y = 0;
+	}
 	atomic_init(&st->stop, STOP_NONE);
 	if (username == NULL)
 		username = "";
@@ -3237,8 +3616,9 @@ static int password_text_ok(const char *text)
 /* Names are the protocol symbols. QUIT is this client's key.
  * ENTER and LEAVE may be omitted. A line still named
  * PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored. The six
- * ruleset actions and QUIT are required. A name or a character
- * used twice is a bad file.
+ * movement and cargo actions and QUIT are required. Kick,
+ * destroy, create, terrain, pickup, and drop may be omitted.
+ * A name or a character used twice is a bad file.
  */
 struct bind_spec {
 	const char *name;
@@ -3255,6 +3635,12 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_D", (int)PROTO_ACTION_D, 1 },
 	{ "PROTO_ACTION_HARVEST", (int)PROTO_ACTION_HARVEST, 1 },
 	{ "PROTO_ACTION_DEPOSIT", (int)PROTO_ACTION_DEPOSIT, 1 },
+	{ "PROTO_ACTION_KICK", (int)PROTO_ACTION_KICK, 0 },
+	{ "PROTO_ACTION_DESTROY", (int)PROTO_ACTION_DESTROY, 0 },
+	{ "PROTO_ACTION_CREATE", (int)PROTO_ACTION_CREATE, 0 },
+	{ "PROTO_ACTION_MODIFY_TERRAIN", (int)PROTO_ACTION_MODIFY_TERRAIN, 0 },
+	{ "PROTO_ACTION_PICKUP", (int)PROTO_ACTION_PICKUP, 0 },
+	{ "PROTO_ACTION_DROP", (int)PROTO_ACTION_DROP, 0 },
 	{ "QUIT", -1, 1 }
 };
 
