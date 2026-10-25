@@ -430,8 +430,8 @@ The map is the 10 by 10 grid from `game/ruleset5.c`. Row numbers
 and the column axis are not drawn. Terrain comes
 from `proto_map_cell.material_id`, which is `terrain_id` on this
 ruleset: `~` water, `.` coast, a space for plains, `:` forest,
-`^` mountain. Entities cover the terrain. Deer (`deer`, or
-designation 10) is `D`. Hall (`hall`, or designation 20) is `H`.
+`^` mountain. Entities cover the terrain. Designation 10 is
+`D`. Designation 20 is `H`.
 Players sort by object id and take `a` through `z`. A player past
 the twenty-sixth is `@`. Any other object is `?`. The name table after
 the object list names positioned entities. Harvest uses the one

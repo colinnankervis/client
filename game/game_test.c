@@ -2219,7 +2219,7 @@ static void test_web_session(int kind)
 				glyphs[1] = '.';
 				glyphs[3] = ':';
 				glyphs[4] = '^';
-				glyphs[5] = 'D';
+				glyphs[5] = '?';
 				glyphs[6] = 'H';
 				glyphs[7] = '?';
 			}

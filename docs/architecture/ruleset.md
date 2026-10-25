@@ -67,10 +67,8 @@ cell's `material_id` is `terrain_id`. 1 is `~` (water), 2 is `.`
 4 is `:` (forest), and 5 is `^` (mountain). An entity covers the
 terrain. Players are objects at or above `PROTO_PLAYER_OBJECT_BASE`.
 They sort by `object_id`. The first twenty-six are `a` through `z`.
-Any further player is `@`. The same set keeps the same letters. A deer
-is `D`: the name table says `deer`, or the designation is 10. A
-hall is `H`: the name is `hall`, or the designation is 20. A name
-wins when it disagrees with the designation. Anything else is `?`.
+Any further player is `@`. The same set keeps the same letters. Designation
+10 is `D`. Designation 20 is `H`. Anything else is `?`.
 Command characters come from the key file. The names are the
 protocol symbols. `QUIT` is the client's own key. The sample
 `client.conf` binds `PROTO_ACTION_W` to `w` (north),

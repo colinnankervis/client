@@ -1,7 +1,8 @@
 /* ruleset5. A 10 by 10 grid. A cell shows terrain unless an
  * entity stands on it. Players sort by object id and take the
- * letters a through z; a later player is @. A deer is D and a
- * hall is H. Command characters come from the client config.
+ * letters a through z; a later player is @. Designation 10 is D
+ * and designation 20 is H. Command characters come from the
+ * client config.
  * The only
  * exported symbol is client_ruleset5_export.
  * docs/architecture/ruleset.md.
@@ -13,8 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Kind values the ruleset5 simulation publishes. A name of
- * "deer" or "hall" selects the same glyph.
+/* Kind values the ruleset5 simulation publishes. The glyph
+ * follows the designation.
  */
 #define RULESET5_KIND_DEER 10u
 #define RULESET5_KIND_HALL 20u
@@ -46,17 +47,6 @@ static int cmp_u64(const void *a, const void *b)
 	if (x > y)
 		return 1;
 	return 0;
-}
-
-static const char *name_of(const struct view_image *view, uint64_t object_id)
-{
-	uint32_t i;
-
-	for (i = 0; i < view->name_count; i++) {
-		if (view->names[i].object_id == object_id)
-			return view->names[i].text;
-	}
-	return NULL;
 }
 
 static int is_player(const struct proto_map_object *obj)
@@ -117,30 +107,6 @@ static int glyph_rank(char glyph)
 	if (glyph >= 'a' && glyph <= 'z')
 		return (int)(glyph - 'a');
 	return 26;
-}
-
-static int named_deer(const struct view_image *view,
-		      const struct proto_map_object *obj)
-{
-	const char *name = name_of(view, obj->object_id);
-
-	if (name != NULL && strcmp(name, "deer") == 0)
-		return 1;
-	if (name != NULL && strcmp(name, "hall") == 0)
-		return 0;
-	return obj->designation_id == RULESET5_KIND_DEER;
-}
-
-static int named_hall(const struct view_image *view,
-		      const struct proto_map_object *obj)
-{
-	const char *name = name_of(view, obj->object_id);
-
-	if (name != NULL && strcmp(name, "hall") == 0)
-		return 1;
-	if (name != NULL && strcmp(name, "deer") == 0)
-		return 0;
-	return obj->designation_id == RULESET5_KIND_HALL;
 }
 
 /* Every pair (x, y) for x and y in 0..9, once each. Terrain is
@@ -230,9 +196,9 @@ static char ruleset5_glyph(const struct view_image *view,
 				best = glyph;
 			continue;
 		}
-		if (named_deer(view, obj))
+		if (obj->designation_id == RULESET5_KIND_DEER)
 			deer = 1;
-		else if (named_hall(view, obj))
+		else if (obj->designation_id == RULESET5_KIND_HALL)
 			hall = 1;
 		else
 			other = 1;
