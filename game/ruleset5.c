@@ -190,17 +190,17 @@ static int ruleset5_draw(char *dst, size_t cap, const struct view_image *view,
 	return 0;
 }
 
-/* The byte in the config is the only match. A capital letter is a
- * different key.
+/* A configured byte is the only match. A named word is resolved in
+ * the input loop. A capital letter is a different key.
  */
 static int ruleset5_map_key(unsigned char key, uint16_t *action_id)
 {
 	uint16_t id;
 
-	for (id = 1; id < (uint16_t)(sizeof client_binds.by_action); id++) {
-		if (client_binds.by_action[id] == 0)
+	for (id = 1; id < CLIENT_BIND_COUNT; id++) {
+		if (client_binds.by_action[id].byte == 0)
 			continue;
-		if (client_binds.by_action[id] != key)
+		if (client_binds.by_action[id].byte != key)
 			continue;
 		*action_id = id;
 		return 1;

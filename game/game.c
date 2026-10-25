@@ -16,7 +16,10 @@
  * m, from SAY in client.conf, edits a line on the > prompt. The
  * result pane shows the username from the say frame, the same
  * string as the top bar.
- * Arrow keys move a cursor. An id with no linked presentation
+ * A bind is one byte or a word: UP, DOWN, LEFT, RIGHT, ENTER, or
+ * F1 through F12. The highlight comes up after a command that
+ * needs a cell, and it starts on the player. An id with no linked
+ * presentation
  * fails the view. Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
  * only when its generation is newer. On a terminal, one thread draws
@@ -55,8 +58,10 @@ struct client_binds client_binds;
 
 _Static_assert(PROTO_TOKEN_BYTES == 32, "raw key is 32 bytes");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "wire is little-endian");
-_Static_assert(PROTO_ACTION_DROP + 1u == sizeof client_binds.by_action,
+_Static_assert(PROTO_ACTION_DROP + 1u == CLIENT_BIND_COUNT,
 	       "bind table covers every action id");
+_Static_assert(CLIENT_KEY_F1 + 11 == CLIENT_KEY_F12,
+	       "F1 through F12 are contiguous");
 
 static const char usage_text[] =
 	"usage: game\n"
@@ -1903,8 +1908,40 @@ static void cargo_label(const struct view_image *view, uint64_t id,
 	snprintf(dst, cap, "%llu", (unsigned long long)id);
 }
 
+/* Index matches CLIENT_KEY_*. 0 is unbound. */
+static const char *key_word(unsigned char code)
+{
+	static const char *const words[] = {
+		NULL,
+		"UP", "DOWN", "LEFT", "RIGHT", "ENTER",
+		"F1", "F2", "F3", "F4", "F5", "F6",
+		"F7", "F8", "F9", "F10", "F11", "F12"
+	};
+
+	if (code == 0 || code >= sizeof words / sizeof words[0])
+		return NULL;
+	return words[code];
+}
+
+/* A trailing space when the bind has a prefix. Empty when it does not. */
+static void key_prefix(struct client_key key, char *dst, size_t cap)
+{
+	const char *word;
+
+	if (cap == 0)
+		return;
+	dst[0] = '\0';
+	if (key.byte != 0) {
+		snprintf(dst, cap, "%c ", key.byte);
+		return;
+	}
+	word = key_word(key.code);
+	if (word != NULL)
+		snprintf(dst, cap, "%s ", word);
+}
+
 static int append_labeled_lines(const struct view_image *view, uint16_t id,
-				unsigned char key, int from_cargo, int with_cell,
+				struct client_key key, int from_cargo, int with_cell,
 				char lines[][AFFORD_TEXT], int cap, int n)
 {
 	const struct view_afford *row;
@@ -1915,16 +1952,18 @@ static int append_labeled_lines(const struct view_image *view, uint16_t id,
 		return n;
 	for (t = 0; t < row->target_count && n < cap; t++) {
 		char label[PROTO_VIEW_NAME_MAX + 1];
+		char prefix[8];
 
 		if (from_cargo)
 			cargo_label(view, row->targets[t].entity_id, label, sizeof label);
 		else
 			entity_label(view, row->targets[t].entity_id, label, sizeof label);
+		key_prefix(key, prefix, sizeof prefix);
 		if (with_cell)
-			snprintf(lines[n], AFFORD_TEXT, "%c %s (%d,%d)", key, label,
+			snprintf(lines[n], AFFORD_TEXT, "%s%s (%d,%d)", prefix, label,
 				 (int)row->targets[t].x, (int)row->targets[t].y);
-		else if (key != 0)
-			snprintf(lines[n], AFFORD_TEXT, "%c %s", key, label);
+		else if (prefix[0] != '\0')
+			snprintf(lines[n], AFFORD_TEXT, "%s%s", prefix, label);
 		else
 			snprintf(lines[n], AFFORD_TEXT, "%s", label);
 		n++;
@@ -1962,7 +2001,7 @@ static const char *choice_word(uint16_t action, uint64_t id)
 }
 
 static int append_choice_lines(const struct view_image *view, uint16_t id,
-			       unsigned char key, char lines[][AFFORD_TEXT], int cap, int n)
+			       struct client_key key, char lines[][AFFORD_TEXT], int cap, int n)
 {
 	const struct view_afford *row;
 	uint16_t t;
@@ -1973,12 +2012,14 @@ static int append_choice_lines(const struct view_image *view, uint16_t id,
 	for (t = 0; t < row->target_count && n < cap; t++) {
 		uint64_t entity = row->targets[t].entity_id;
 		const char *word = choice_word(id, entity);
+		char prefix[8];
 
-		if (key != 0 && word != NULL)
-			snprintf(lines[n], AFFORD_TEXT, "%c %llu %s", key,
+		key_prefix(key, prefix, sizeof prefix);
+		if (prefix[0] != '\0' && word != NULL)
+			snprintf(lines[n], AFFORD_TEXT, "%s%llu %s", prefix,
 				 (unsigned long long)entity, word);
-		else if (key != 0)
-			snprintf(lines[n], AFFORD_TEXT, "%c %llu", key,
+		else if (prefix[0] != '\0')
+			snprintf(lines[n], AFFORD_TEXT, "%s%llu", prefix,
 				 (unsigned long long)entity);
 		else if (word != NULL)
 			snprintf(lines[n], AFFORD_TEXT, "%llu %s",
@@ -1991,13 +2032,16 @@ static int append_choice_lines(const struct view_image *view, uint16_t id,
 	return n;
 }
 
-static int append_word(unsigned char key, const char *word, char lines[][AFFORD_TEXT], int cap,
-		       int n)
+static int append_word(struct client_key key, const char *word, char lines[][AFFORD_TEXT],
+		       int cap, int n)
 {
+	char prefix[8];
+
 	if (n >= cap || word == NULL)
 		return n;
-	if (key != 0)
-		snprintf(lines[n], AFFORD_TEXT, "%c %s", key, word);
+	key_prefix(key, prefix, sizeof prefix);
+	if (prefix[0] != '\0')
+		snprintf(lines[n], AFFORD_TEXT, "%s%s", prefix, word);
 	else
 		snprintf(lines[n], AFFORD_TEXT, "%s", word);
 	return n + 1;
@@ -2120,6 +2164,24 @@ static int player_cell(const struct view_image *view, uint64_t account, int32_t 
 		return 1;
 	}
 	return 0;
+}
+
+/* Harvest and pickup stay live only while several targets are
+ * published. Kick, destroy, drop, create, and terrain stay live
+ * while the action id is still offered. command_allowed is the
+ * wrong test for harvest: it is true only for one target.
+ */
+static int aim_still(const struct view_image *view, uint16_t id)
+{
+	const struct view_afford *row;
+
+	if (!afforded(view, id))
+		return 0;
+	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_PICKUP) {
+		row = afford_row(view, id);
+		return row != NULL && row->target_count > 1;
+	}
+	return 1;
 }
 
 /* A listed entity. x and y are that target's cell, which is 0,0
@@ -2269,7 +2331,11 @@ struct play_state {
 	int qn;
 	int32_t cursor_x;
 	int32_t cursor_y;
+	int cursor_live;
 	int esc_state;
+	int esc_n;
+	unsigned char esc_buf[16];
+	uint16_t aim_action;
 	uint16_t arg_action;
 	uint64_t arg_value;
 	int arg_digits;
@@ -2731,8 +2797,8 @@ static void paint_top_bar(const char *left, int gm, int cols)
 
 static void draw_curses(const struct play_state *st,
 			const struct view_image *view, const char *status,
-			uint64_t selected, int32_t cursor_x, int32_t cursor_y,
-			const char *prompt)
+			uint64_t selected, int cursor_live, int entry,
+			int32_t cursor_x, int32_t cursor_y, const char *prompt)
 {
 	char image[65536];
 	char top[128];
@@ -2749,14 +2815,20 @@ static void draw_curses(const struct play_state *st,
 		return;
 	erase();
 	if (view->ruleset_id == 5u) {
-		if ((view->flags & PROTO_VIEW_PAUSED) != 0)
+		if (cursor_live && (view->flags & PROTO_VIEW_PAUSED) != 0)
 			snprintf(top, sizeof top, " %s  %s  tick %llu  (%d,%d)  PAUSE",
 				 st->username, st->gamename, (unsigned long long)view->sim_tick,
 				 (int)cursor_x, (int)cursor_y);
-		else
+		else if (cursor_live)
 			snprintf(top, sizeof top, " %s  %s  tick %llu  (%d,%d)", st->username,
 				 st->gamename, (unsigned long long)view->sim_tick, (int)cursor_x,
 				 (int)cursor_y);
+		else if ((view->flags & PROTO_VIEW_PAUSED) != 0)
+			snprintf(top, sizeof top, " %s  %s  tick %llu  PAUSE", st->username,
+				 st->gamename, (unsigned long long)view->sim_tick);
+		else
+			snprintf(top, sizeof top, " %s  %s  tick %llu", st->username,
+				 st->gamename, (unsigned long long)view->sim_tick);
 	} else {
 		snprintf(top, sizeof top, " %s  %s", st->username, st->gamename);
 	}
@@ -2778,7 +2850,8 @@ static void draw_curses(const struct play_state *st,
 		map_end = 1 + (body - result_h);
 		paint_lines(image, 1, map_end, cols);
 		paint_affordance_pane(view, 1, map_end, cols);
-		if (cursor_x >= 0 && cursor_x < 10 && cursor_y >= 0 && cursor_y < 10) {
+		if (cursor_live && cursor_x >= 0 && cursor_x < 10 && cursor_y >= 0 &&
+		    cursor_y < 10) {
 			int grow = 9 - (int)cursor_y;
 			int off = grow * 11 + (int)cursor_x;
 			int row = 1 + grow;
@@ -2816,14 +2889,14 @@ static void draw_curses(const struct play_state *st,
 			paint_affordance_pane(view, 1, row_end, cols);
 	}
 	if (lines > 1) {
-		const char *bottom = status;
-
 		mvhline(lines - 1, 0, ' ', cols);
-		mvaddnstr(lines - 1, 0, ">", cols);
-		if (prompt != NULL && prompt[0] != '\0')
-			bottom = prompt;
-		if (bottom != NULL && bottom[0] != '\0' && cols > 2)
-			mvaddnstr(lines - 1, 2, bottom, cols - 2);
+		if (entry) {
+			mvaddnstr(lines - 1, 0, ">", cols);
+			if (prompt != NULL && prompt[0] != '\0' && cols > 2)
+				mvaddnstr(lines - 1, 2, prompt, cols - 2);
+		} else if (status != NULL && status[0] != '\0') {
+			mvaddnstr(lines - 1, 0, status, cols);
+		}
 	}
 	refresh();
 }
@@ -2957,6 +3030,7 @@ static void *display_main(void *arg)
 	uint16_t arg_action = 0;
 	int arg_digits = 0;
 	int saying = 0;
+	int cursor_live = 0;
 	int32_t cursor_x = 0;
 	int32_t cursor_y = 0;
 	int text = !isatty(STDOUT_FILENO);
@@ -3005,6 +3079,7 @@ static void *display_main(void *arg)
 		st->resize = 0;
 		snap = st->shown;
 		selected = st->selected_id;
+		cursor_live = st->cursor_live;
 		cursor_x = st->cursor_x;
 		cursor_y = st->cursor_y;
 		arg_action = st->arg_action;
@@ -3030,7 +3105,8 @@ static void *display_main(void *arg)
 		if (resize && curses_up)
 			fit_window();
 		if (curses_up && (do_draw || resize))
-			draw_curses(st, &snap, status, selected, cursor_x, cursor_y, prompt);
+			draw_curses(st, &snap, status, selected, cursor_live,
+				    saying || arg_action != 0, cursor_x, cursor_y, prompt);
 		else if (!curses_up && do_draw)
 			draw_text(st->rules, &snap, st->account, status, selected,
 				  &text_first);
@@ -3049,6 +3125,7 @@ static void *display_main(void *arg)
 		pthread_mutex_lock(&st->mu);
 		snap = st->shown;
 		selected = st->selected_id;
+		cursor_live = st->cursor_live;
 		cursor_x = st->cursor_x;
 		cursor_y = st->cursor_y;
 		arg_action = st->arg_action;
@@ -3061,7 +3138,8 @@ static void *display_main(void *arg)
 		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits,
 			      saying, say_text);
 		if (curses_up)
-			draw_curses(st, &snap, status, selected, cursor_x, cursor_y, prompt);
+			draw_curses(st, &snap, status, selected, cursor_live,
+				    saying || arg_action != 0, cursor_x, cursor_y, prompt);
 		else
 			draw_text(st->rules, &snap, st->account, status, selected,
 				  &text_first);
@@ -3113,33 +3191,379 @@ static void touch_prompt(struct play_state *st)
 	pthread_cond_broadcast(&st->cv);
 }
 
-static void clear_arg(struct play_state *st)
+/* The caller holds st->mu. A redraw happens only when a wait was up. */
+static void drop_wait(struct play_state *st)
 {
-	if (st->arg_action == 0 && st->arg_digits == 0)
-		return;
+	int live = st->cursor_live || st->aim_action != 0 || st->arg_action != 0 ||
+		   st->arg_digits != 0;
+
+	st->aim_action = 0;
+	st->cursor_live = 0;
 	st->arg_action = 0;
 	st->arg_value = 0;
 	st->arg_digits = 0;
+	if (!live)
+		return;
 	st->tick++;
 	pthread_cond_broadcast(&st->cv);
 }
 
+/* The caller holds st->mu. The highlight starts on the player. */
+static void raise_cursor(struct play_state *st, uint16_t id)
+{
+	int32_t x;
+	int32_t y;
+
+	st->aim_action = id;
+	st->cursor_live = 1;
+	if (player_cell(&st->shown, st->account, &x, &y)) {
+		st->cursor_x = x;
+		st->cursor_y = y;
+	}
+	st->tick++;
+	pthread_cond_broadcast(&st->cv);
+}
+
+/* 1 when the command was queued. The caller holds st->mu.
+ * A cell that is not a harvest or pickup target leaves the wait.
+ */
+static int confirm_aim(struct play_state *st)
+{
+	uint16_t id = st->aim_action;
+	int queued = 0;
+
+	if (id == 0)
+		return 0;
+	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_PICKUP) {
+		if (!target_at(&st->shown, id, st->cursor_x, st->cursor_y, NULL))
+			return 0;
+		queued = queue_action(st, id, 0);
+	} else if (id == (uint16_t)PROTO_ACTION_DROP) {
+		if (!afford_entity(&st->shown, id, st->selected_id, NULL, NULL))
+			return 0;
+		queued = queue_action(st, id, 0);
+	} else if (id == (uint16_t)PROTO_ACTION_KICK ||
+		   id == (uint16_t)PROTO_ACTION_DESTROY) {
+		if (!command_allowed(&st->shown, id)) {
+			drop_wait(st);
+			return 0;
+		}
+		queued = queue_action(st, id, 0);
+	} else {
+		return 0;
+	}
+	if (queued)
+		drop_wait(st);
+	return queued;
+}
+
+/* 1 when the command was queued. The caller holds st->mu.
+ * The previous wait ends first. A command that needs a cell
+ * raises the highlight on the player and sends nothing yet.
+ */
+static int start_command(struct play_state *st, uint16_t id)
+{
+	const struct view_afford *row;
+	uint64_t ignore = 0;
+
+	drop_wait(st);
+	if (id == (uint16_t)PROTO_ACTION_CREATE ||
+	    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
+		st->arg_action = id;
+		st->arg_value = 0;
+		st->arg_digits = 0;
+		st->aim_action = 0;
+		st->cursor_live = 1;
+		{
+			int32_t x;
+			int32_t y;
+
+			if (player_cell(&st->shown, st->account, &x, &y)) {
+				st->cursor_x = x;
+				st->cursor_y = y;
+			}
+		}
+		st->tick++;
+		pthread_cond_broadcast(&st->cv);
+		return 0;
+	}
+	if (id == (uint16_t)PROTO_ACTION_DEPOSIT) {
+		if (command_allowed(&st->shown, id) &&
+		    deposit_has(&st->shown, st->selected_id))
+			return queue_action(st, id, 0);
+		return 0;
+	}
+	if (id == (uint16_t)PROTO_ACTION_HARVEST) {
+		if (command_allowed(&st->shown, id))
+			return queue_action(st, id, 0);
+		row = afford_row(&st->shown, id);
+		if (row != NULL && row->target_count > 1)
+			raise_cursor(st, id);
+		return 0;
+	}
+	if (id == (uint16_t)PROTO_ACTION_PICKUP) {
+		if (one_entity(&st->shown, id, &ignore))
+			return queue_action(st, id, 0);
+		row = afford_row(&st->shown, id);
+		if (row != NULL && row->target_count > 1)
+			raise_cursor(st, id);
+		return 0;
+	}
+	if (id == (uint16_t)PROTO_ACTION_DROP) {
+		if (!afford_entity(&st->shown, id, st->selected_id, NULL, NULL))
+			return 0;
+		raise_cursor(st, id);
+		return 0;
+	}
+	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY) {
+		if (!command_allowed(&st->shown, id))
+			return 0;
+		raise_cursor(st, id);
+		return 0;
+	}
+	if (command_allowed(&st->shown, id))
+		return queue_action(st, id, 0);
+	return 0;
+}
+
+static int bind_hit(const struct client_key *key, unsigned char byte, unsigned char code)
+{
+	if (key->code != 0)
+		return key->code == code;
+	if (key->byte != 0)
+		return code == 0 && key->byte == byte;
+	return 0;
+}
+
+static int action_for_press(const struct ruleset_client *rules, unsigned char byte,
+			    unsigned char code, uint16_t *id)
+{
+	uint16_t i;
+
+	if (code != 0) {
+		for (i = 1; i < CLIENT_BIND_COUNT; i++) {
+			if (client_binds.by_action[i].code == code) {
+				*id = i;
+				return 1;
+			}
+		}
+		return 0;
+	}
+	if (rules == NULL || rules->map_key == NULL)
+		return 0;
+	return rules->map_key(byte, id);
+}
+
+/* 1 when this press is a cursor key. The deltas are one cell. */
+static int cursor_delta(unsigned char byte, unsigned char code, int *dx, int *dy)
+{
+	*dx = 0;
+	*dy = 0;
+	if (bind_hit(&client_binds.cursor_up, byte, code)) {
+		*dy = 1;
+		return 1;
+	}
+	if (bind_hit(&client_binds.cursor_down, byte, code)) {
+		*dy = -1;
+		return 1;
+	}
+	if (bind_hit(&client_binds.cursor_right, byte, code)) {
+		*dx = 1;
+		return 1;
+	}
+	if (bind_hit(&client_binds.cursor_left, byte, code)) {
+		*dx = -1;
+		return 1;
+	}
+	return 0;
+}
+
+/* The caller holds st->mu. A cursor that is not live consumes the key. */
+static void step_cursor(struct play_state *st, int dx, int dy)
+{
+	int32_t x;
+	int32_t y;
+
+	if (!st->cursor_live)
+		return;
+	x = st->cursor_x + dx;
+	y = st->cursor_y + dy;
+	if (!view_has_cell(&st->shown, x, y))
+		return;
+	st->cursor_x = x;
+	st->cursor_y = y;
+	st->tick++;
+	pthread_cond_broadcast(&st->cv);
+}
+
+static int csi_number(const unsigned char *buf, int n, int *out)
+{
+	int i = 0;
+	int value = 0;
+
+	if (n < 1 || buf[0] < '0' || buf[0] > '9')
+		return 0;
+	while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+		value = value * 10 + (buf[i] - '0');
+		if (value > 1000)
+			return 0;
+		i++;
+	}
+	*out = value;
+	return 1;
+}
+
+/* Arrows ignore the parameter bytes, so a modified arrow still
+ * moves. A tilde final uses the first number: 11 through 15 and
+ * 17 through 24, with the gaps the terminal leaves.
+ */
+static int csi_code(const unsigned char *buf, int n, unsigned char final, unsigned char *code)
+{
+	int num = 0;
+
+	if (final == 'A') {
+		*code = CLIENT_KEY_UP;
+		return 1;
+	}
+	if (final == 'B') {
+		*code = CLIENT_KEY_DOWN;
+		return 1;
+	}
+	if (final == 'C') {
+		*code = CLIENT_KEY_RIGHT;
+		return 1;
+	}
+	if (final == 'D') {
+		*code = CLIENT_KEY_LEFT;
+		return 1;
+	}
+	if (final != '~' || !csi_number(buf, n, &num))
+		return 0;
+	if (num >= 11 && num <= 15) {
+		*code = (unsigned char)(CLIENT_KEY_F1 + (num - 11));
+		return 1;
+	}
+	if (num >= 17 && num <= 21) {
+		*code = (unsigned char)(CLIENT_KEY_F1 + 5 + (num - 17));
+		return 1;
+	}
+	if (num == 23) {
+		*code = (unsigned char)(CLIENT_KEY_F1 + 10);
+		return 1;
+	}
+	if (num == 24) {
+		*code = CLIENT_KEY_F12;
+		return 1;
+	}
+	return 0;
+}
+
+/* 1 when byte or code is a press to dispatch. 0 when this byte
+ * only advanced an escape sequence. A lone ESC does not cancel.
+ * The next byte, when it is not '[' or 'O', sets *cancel and is
+ * dispatched. CSI state 4 drops a sequence that overflowed the
+ * parameter buffer. SS3 is one final byte: arrows and F1 through F4.
+ */
+static int take_press(struct play_state *st, unsigned char c, unsigned char *byte,
+		      unsigned char *code, int *cancel)
+{
+	*byte = 0;
+	*code = 0;
+	*cancel = 0;
+	if (st->esc_state == 1) {
+		st->esc_state = 0;
+		if (c == '[') {
+			st->esc_state = 2;
+			st->esc_n = 0;
+			return 0;
+		}
+		if (c == 'O') {
+			st->esc_state = 3;
+			return 0;
+		}
+		*cancel = 1;
+		*byte = c;
+		return 1;
+	}
+	if (st->esc_state == 2 || st->esc_state == 4) {
+		int collecting = st->esc_state == 2;
+
+		if (c < 0x20) {
+			st->esc_state = 0;
+			st->esc_n = 0;
+			return 0;
+		}
+		if (c < 0x40) {
+			if (collecting && st->esc_n < (int)sizeof st->esc_buf)
+				st->esc_buf[st->esc_n++] = c;
+			else
+				st->esc_state = 4;
+			return 0;
+		}
+		if (collecting && csi_code(st->esc_buf, st->esc_n, c, code)) {
+			st->esc_state = 0;
+			st->esc_n = 0;
+			return 1;
+		}
+		st->esc_state = 0;
+		st->esc_n = 0;
+		return 0;
+	}
+	if (st->esc_state == 3) {
+		st->esc_state = 0;
+		if (c == 'A')
+			*code = CLIENT_KEY_UP;
+		else if (c == 'B')
+			*code = CLIENT_KEY_DOWN;
+		else if (c == 'C')
+			*code = CLIENT_KEY_RIGHT;
+		else if (c == 'D')
+			*code = CLIENT_KEY_LEFT;
+		else if (c == 'P')
+			*code = CLIENT_KEY_F1;
+		else if (c == 'Q')
+			*code = (unsigned char)(CLIENT_KEY_F1 + 1);
+		else if (c == 'R')
+			*code = (unsigned char)(CLIENT_KEY_F1 + 2);
+		else if (c == 'S')
+			*code = (unsigned char)(CLIENT_KEY_F1 + 3);
+		else
+			return 0;
+		return 1;
+	}
+	if (c == 0x1b) {
+		st->esc_state = 1;
+		return 0;
+	}
+	*byte = c;
+	return 1;
+}
+
 /* 1 the thread should leave. 0 keep reading. The quit key replaces
  * a failure already stored, so a quit typed as the peer closes
- * still exits 0. Arrow keys move the cursor. c and t take digits,
- * then Enter, for the designation or the terrain id. SAY edits a
- * line on the prompt. Esc cancels it. Enter sends it when the
- * line is not empty. The quit key is a character while that line
- * is open.
+ * still exits 0. SAY edits a line on the prompt. Esc cancels it.
+ * Enter sends it when the line is not empty. The quit key is a
+ * character while that line is open.
  *
- * Normal cursor keys are CSI (ESC [ A). A terminal left in
- * application mode sends SS3 (ESC O A). Modified arrows insert
- * parameter bytes (ESC [ 1 ; 2 A). Up is +y.
+ * Outside say mode, Enter is '\\n' and '\\r'. While create or
+ * terrain is collecting digits, those bytes finish the number.
+ * While a cell is being chosen, they send that cell. Otherwise
+ * they fire the command bound to ENTER.
+ *
+ * Cursor keys do nothing until that wait is up. The highlight
+ * starts on the player. Esc ends the wait when the next byte
+ * shows it was not an arrow or a function key, and that byte is
+ * then handled on its own.
  */
 static int handle_byte(struct play_state *st, unsigned char c)
 {
+	unsigned char byte = 0;
+	unsigned char code = 0;
 	uint16_t id = 0;
+	int cancel = 0;
 	int queued = 0;
+	int dx = 0;
+	int dy = 0;
 
 	pthread_mutex_lock(&st->mu);
 	if (st->saying) {
@@ -3182,56 +3606,24 @@ static int handle_byte(struct play_state *st, unsigned char c)
 	}
 	pthread_mutex_unlock(&st->mu);
 
-	if (st->esc_state == 1) {
-		st->esc_state = 0;
-		if (c == '[' || c == 'O') {
-			st->esc_state = 2;
-			return 0;
-		}
-	} else if (st->esc_state == 2) {
-		int dx = 0;
-		int dy = 0;
-
-		/* Parameter and intermediate bytes. The final follows. */
-		if (c >= 0x20 && c <= 0x3f)
-			return 0;
-		st->esc_state = 0;
-		if (c == 'A')
-			dy = 1;
-		else if (c == 'B')
-			dy = -1;
-		else if (c == 'C')
-			dx = 1;
-		else if (c == 'D')
-			dx = -1;
-		else
-			return 0;
-		pthread_mutex_lock(&st->mu);
-		{
-			int32_t x = st->cursor_x + dx;
-			int32_t y = st->cursor_y + dy;
-
-			if (view_has_cell(&st->shown, x, y)) {
-				st->cursor_x = x;
-				st->cursor_y = y;
-				st->tick++;
-				pthread_cond_broadcast(&st->cv);
-			}
-		}
-		pthread_mutex_unlock(&st->mu);
+	if (!take_press(st, c, &byte, &code, &cancel))
 		return 0;
-	} else if (c == 0x1b) {
-		st->esc_state = 1;
-		return 0;
+	if (code == 0 && (byte == '\n' || byte == '\r')) {
+		byte = 0;
+		code = CLIENT_KEY_ENTER;
 	}
-	if (client_binds.quit != 0 && c == client_binds.quit) {
+
+	pthread_mutex_lock(&st->mu);
+	if (cancel)
+		drop_wait(st);
+	if (bind_hit(&client_binds.quit, byte, code)) {
+		pthread_mutex_unlock(&st->mu);
 		request_stop(st, STOP_QUIT);
 		return 1;
 	}
-	pthread_mutex_lock(&st->mu);
-	if (st->arg_action != 0 && c >= '0' && c <= '9') {
+	if (st->arg_action != 0 && code == 0 && byte >= '0' && byte <= '9') {
 		if (st->arg_digits < 18 && st->arg_value <= (UINT64_MAX - 9ull) / 10ull) {
-			st->arg_value = st->arg_value * 10ull + (uint64_t)(c - '0');
+			st->arg_value = st->arg_value * 10ull + (uint64_t)(byte - '0');
 			st->arg_digits++;
 			st->tick++;
 			pthread_cond_broadcast(&st->cv);
@@ -3239,7 +3631,7 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		pthread_mutex_unlock(&st->mu);
 		return 0;
 	}
-	if (st->arg_action != 0 && (c == 0x7f || c == '\b')) {
+	if (st->arg_action != 0 && code == 0 && (byte == 0x7f || byte == '\b')) {
 		if (st->arg_digits > 0) {
 			st->arg_value /= 10ull;
 			st->arg_digits--;
@@ -3249,17 +3641,30 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		pthread_mutex_unlock(&st->mu);
 		return 0;
 	}
-	if (st->arg_action != 0 && (c == '\n' || c == '\r')) {
+	if (st->arg_action != 0 && code == CLIENT_KEY_ENTER) {
 		if (st->arg_digits > 0 &&
 		    afford_entity(&st->shown, st->arg_action, st->arg_value, NULL, NULL))
 			queued = queue_action(st, st->arg_action, st->arg_value);
-		clear_arg(st);
+		drop_wait(st);
 		pthread_mutex_unlock(&st->mu);
 		if (queued)
 			wake_net(st);
 		return 0;
 	}
-	if (st->arg_action == 0 && client_binds.say != 0 && c == client_binds.say) {
+	if (st->aim_action != 0 && code == CLIENT_KEY_ENTER) {
+		queued = confirm_aim(st);
+		pthread_mutex_unlock(&st->mu);
+		if (queued)
+			wake_net(st);
+		return 0;
+	}
+	if (cursor_delta(byte, code, &dx, &dy)) {
+		step_cursor(st, dx, dy);
+		pthread_mutex_unlock(&st->mu);
+		return 0;
+	}
+	if (st->arg_action == 0 && bind_hit(&client_binds.say, byte, code)) {
+		drop_wait(st);
 		st->saying = 1;
 		st->say_len = 0;
 		st->say_text[0] = '\0';
@@ -3267,43 +3672,19 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		pthread_mutex_unlock(&st->mu);
 		return 0;
 	}
-	if (st->rules != NULL && st->rules->map_key != NULL && st->rules->map_key(c, &id)) {
-		clear_arg(st);
-		if (id == (uint16_t)PROTO_ACTION_CREATE ||
-		    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
-			st->arg_action = id;
-			st->arg_value = 0;
-			st->arg_digits = 0;
-			st->tick++;
-			pthread_cond_broadcast(&st->cv);
-		} else if (id == (uint16_t)PROTO_ACTION_DEPOSIT) {
-			if (command_allowed(&st->shown, id) &&
-			    deposit_has(&st->shown, st->selected_id))
-				queued = queue_action(st, id, 0);
-		} else if (id == (uint16_t)PROTO_ACTION_HARVEST) {
-			if (command_allowed(&st->shown, id) ||
-			    target_at(&st->shown, id, st->cursor_x, st->cursor_y, NULL))
-				queued = queue_action(st, id, 0);
-		} else if (id == (uint16_t)PROTO_ACTION_PICKUP) {
-			uint64_t ignore = 0;
-
-			if (one_entity(&st->shown, id, &ignore) ||
-			    target_at(&st->shown, id, st->cursor_x, st->cursor_y, NULL))
-				queued = queue_action(st, id, 0);
-		} else if (id == (uint16_t)PROTO_ACTION_DROP) {
-			if (afford_entity(&st->shown, id, st->selected_id, NULL, NULL))
-				queued = queue_action(st, id, 0);
-		} else if (command_allowed(&st->shown, id)) {
-			queued = queue_action(st, id, 0);
-		}
+	if (action_for_press(st->rules, byte, code, &id)) {
+		if (st->aim_action != 0 && st->arg_action == 0 && id == st->aim_action)
+			queued = confirm_aim(st);
+		else
+			queued = start_command(st, id);
 		pthread_mutex_unlock(&st->mu);
 		if (queued)
 			wake_net(st);
 		return 0;
 	}
 	pthread_mutex_unlock(&st->mu);
-	if (c >= '1' && c <= '8') {
-		unsigned line = (unsigned)(c - '1');
+	if (code == 0 && byte >= '1' && byte <= '8') {
+		unsigned line = (unsigned)(byte - '1');
 
 		pthread_mutex_lock(&st->mu);
 		if (line < st->shown.cargo_count) {
@@ -3492,6 +3873,15 @@ static void publish_view(struct play_state *st, const struct view_image *live,
 		st->shown = *live;
 		st->status[0] = '\0';
 		rebase_selection(st);
+		if (st->aim_action != 0 && !aim_still(&st->shown, st->aim_action))
+			st->aim_action = 0;
+		if (st->arg_action != 0 && !aim_still(&st->shown, st->arg_action)) {
+			st->arg_action = 0;
+			st->arg_value = 0;
+			st->arg_digits = 0;
+		}
+		if (st->aim_action == 0 && st->arg_action == 0)
+			st->cursor_live = 0;
 	} else if (got == 2) {
 		copy_notes(&st->shown, live);
 		snprintf(st->status, sizeof st->status, "command refused");
@@ -4025,13 +4415,14 @@ static int password_text_ok(const char *text)
 	return 1;
 }
 
-/* Names are the protocol symbols. QUIT and SAY are this client's
- * keys. ENTER and LEAVE may be omitted. A line still named
- * PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored. The six
- * movement and cargo actions and QUIT are required. Kick,
+/* Names are the protocol symbols. QUIT, SAY, and CURSOR_* are
+ * this client's keys. ENTER and LEAVE may be omitted. A line
+ * still named PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored.
+ * The six movement and cargo actions and QUIT are required. Kick,
  * destroy, create, terrain, pickup, drop, pause, and unpause
- * may be omitted. SAY may be omitted. A name or a character
- * used twice is a bad file.
+ * may be omitted. SAY and the cursor names may be omitted. A
+ * value is one byte or one of UP, DOWN, LEFT, RIGHT, ENTER, and
+ * F1 through F12. A byte or a word used twice is a bad file.
  */
 struct bind_spec {
 	const char *name;
@@ -4057,7 +4448,11 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_PAUSE", (int)PROTO_ACTION_PAUSE, 0 },
 	{ "PROTO_ACTION_UNPAUSE", (int)PROTO_ACTION_UNPAUSE, 0 },
 	{ "QUIT", -1, 1 },
-	{ "SAY", -2, 0 }
+	{ "SAY", -2, 0 },
+	{ "CURSOR_UP", -3, 0 },
+	{ "CURSOR_DOWN", -4, 0 },
+	{ "CURSOR_LEFT", -5, 0 },
+	{ "CURSOR_RIGHT", -6, 0 }
 };
 
 static char *trim_span(char *s)
@@ -4074,43 +4469,103 @@ static char *trim_span(char *s)
 	return s;
 }
 
-static int char_taken(const struct client_binds *b, unsigned char ch)
+static int named_code(const char *val, unsigned char *code)
 {
-	size_t i;
+	unsigned char i;
 
-	if (b->quit == ch)
+	for (i = 1; i <= CLIENT_KEY_F12; i++) {
+		const char *word = key_word(i);
+
+		if (word != NULL && strcmp(val, word) == 0) {
+			*code = i;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int parse_key_value(const char *val, struct client_key *out)
+{
+	memset(out, 0, sizeof *out);
+	if (val[0] == '\0')
+		return -1;
+	if (val[1] == '\0') {
+		out->byte = (unsigned char)val[0];
+		return 0;
+	}
+	if (!named_code(val, &out->code))
+		return -1;
+	return 0;
+}
+
+static int same_key(const struct client_key *a, const struct client_key *b)
+{
+	if (a->code != 0 && a->code == b->code)
 		return 1;
-	if (b->say != 0 && b->say == ch)
+	if (a->byte != 0 && a->byte == b->byte)
 		return 1;
-	for (i = 1; i < sizeof b->by_action; i++) {
-		if (b->by_action[i] == ch)
+	return 0;
+}
+
+static int key_taken(const struct client_binds *b, const struct client_key *key)
+{
+	int i;
+
+	if (same_key(&b->quit, key) || same_key(&b->say, key) ||
+	    same_key(&b->cursor_up, key) || same_key(&b->cursor_down, key) ||
+	    same_key(&b->cursor_left, key) || same_key(&b->cursor_right, key))
+		return 1;
+	for (i = 1; i < CLIENT_BIND_COUNT; i++) {
+		if (same_key(&b->by_action[i], key))
 			return 1;
 	}
 	return 0;
 }
 
-static int assign_bind(struct client_binds *b, int seen[], int *quit_seen,
-		       int *say_seen, int id, unsigned char ch)
+static struct client_key *cursor_slot(struct client_binds *b, int id)
 {
-	if (ch == 0 || char_taken(b, ch))
+	if (id == -3)
+		return &b->cursor_up;
+	if (id == -4)
+		return &b->cursor_down;
+	if (id == -5)
+		return &b->cursor_left;
+	if (id == -6)
+		return &b->cursor_right;
+	return NULL;
+}
+
+static int assign_bind(struct client_binds *b, int seen[], int *quit_seen,
+		       int *say_seen, int id, const struct client_key *key)
+{
+	struct client_key *slot;
+
+	if ((key->byte == 0 && key->code == 0) || key_taken(b, key))
 		return -1;
+	slot = cursor_slot(b, id);
+	if (slot != NULL) {
+		if (slot->byte != 0 || slot->code != 0)
+			return -1;
+		*slot = *key;
+		return 0;
+	}
 	if (id == -2) {
 		if (say_seen == NULL || *say_seen)
 			return -1;
-		b->say = ch;
+		b->say = *key;
 		*say_seen = 1;
 		return 0;
 	}
 	if (id < 0) {
 		if (*quit_seen)
 			return -1;
-		b->quit = ch;
+		b->quit = *key;
 		*quit_seen = 1;
 		return 0;
 	}
-	if (id <= 0 || (size_t)id >= sizeof b->by_action || seen[id])
+	if (id <= 0 || id >= CLIENT_BIND_COUNT || seen[id])
 		return -1;
-	b->by_action[id] = ch;
+	b->by_action[id] = *key;
 	seen[id] = 1;
 	return 0;
 }
@@ -4121,6 +4576,7 @@ static int parse_bind_line(char *line, struct client_binds *b, int seen[],
 	char *name;
 	char *val;
 	char *eq;
+	struct client_key key;
 	size_t i;
 
 	name = trim_span(line);
@@ -4134,13 +4590,12 @@ static int parse_bind_line(char *line, struct client_binds *b, int seen[],
 	name = trim_span(name);
 	if (strcmp(name, "PROTO_ACTION_RIGHT") == 0 || strcmp(name, "PROTO_ACTION_LEFT") == 0)
 		return 0;
-	if (name[0] == '\0' || val[0] == '\0' || val[1] != '\0')
+	if (name[0] == '\0' || parse_key_value(val, &key) != 0)
 		return -1;
 	for (i = 0; i < sizeof bind_specs / sizeof bind_specs[0]; i++) {
 		if (strcmp(name, bind_specs[i].name) != 0)
 			continue;
-		return assign_bind(b, seen, quit_seen, say_seen, bind_specs[i].id,
-				   (unsigned char)val[0]);
+		return assign_bind(b, seen, quit_seen, say_seen, bind_specs[i].id, &key);
 	}
 	return -1;
 }
@@ -4154,7 +4609,7 @@ static int binds_complete(const struct client_binds *b, const int seen[],
 		if (!bind_specs[i].required)
 			continue;
 		if (bind_specs[i].id < 0) {
-			if (!quit_seen || b->quit == 0)
+			if (!quit_seen || (b->quit.byte == 0 && b->quit.code == 0))
 				return -1;
 			continue;
 		}
@@ -4162,6 +4617,36 @@ static int binds_complete(const struct client_binds *b, const int seen[],
 			return -1;
 	}
 	return 0;
+}
+
+/* An omitted cursor name keeps that arrow, unless the word is
+ * already a command.
+ */
+static void fill_cursor_defaults(struct client_binds *b)
+{
+	struct client_key key;
+
+	memset(&key, 0, sizeof key);
+	if (b->cursor_up.byte == 0 && b->cursor_up.code == 0) {
+		key.code = CLIENT_KEY_UP;
+		if (!key_taken(b, &key))
+			b->cursor_up = key;
+	}
+	if (b->cursor_down.byte == 0 && b->cursor_down.code == 0) {
+		key.code = CLIENT_KEY_DOWN;
+		if (!key_taken(b, &key))
+			b->cursor_down = key;
+	}
+	if (b->cursor_left.byte == 0 && b->cursor_left.code == 0) {
+		key.code = CLIENT_KEY_LEFT;
+		if (!key_taken(b, &key))
+			b->cursor_left = key;
+	}
+	if (b->cursor_right.byte == 0 && b->cursor_right.code == 0) {
+		key.code = CLIENT_KEY_RIGHT;
+		if (!key_taken(b, &key))
+			b->cursor_right = key;
+	}
 }
 
 /* 0 loaded. -1 already reported. flag_path wins. Otherwise a
@@ -4174,7 +4659,7 @@ static int load_client_config(const char *flag_path)
 	const char *env;
 	FILE *fp;
 	struct client_binds next;
-	int seen[sizeof client_binds.by_action];
+	int seen[CLIENT_BIND_COUNT];
 	int quit_seen = 0;
 	int say_seen = 0;
 	char buf[512];
@@ -4215,6 +4700,7 @@ static int load_client_config(const char *flag_path)
 		fprintf(stderr, "game: bad config %s\n", path);
 		return -1;
 	}
+	fill_cursor_defaults(&next);
 	client_binds = next;
 	return 0;
 }
