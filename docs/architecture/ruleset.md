@@ -66,8 +66,9 @@ cell's `material_id` is `terrain_id`. 1 is `~` (water), 2 is `.`
 (coast), 3 is a space (plains),
 4 is `:` (forest), and 5 is `^` (mountain). An entity covers the
 terrain. Players are objects at or above `PROTO_PLAYER_OBJECT_BASE`.
-They sort by `object_id`. The first twenty-six are `a` through `z`.
-Any further player is `@`. The same set keeps the same letters. Designation
+The account id is that object id minus the base. Account 1 is `a`
+and account 26 is `z`. Any other account is `@`. The letter stays
+with the account. Designation
 10 is `D`. Designation 20 is `H`. Anything else is `?`.
 Command characters come from the key file. The names are the
 protocol symbols. `QUIT` is the client's own key. The sample

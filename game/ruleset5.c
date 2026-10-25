@@ -1,8 +1,8 @@
 /* ruleset5. A 10 by 10 grid. A cell shows terrain unless an
- * entity stands on it. Players sort by object id and take the
- * letters a through z; a later player is @. Designation 10 is D
- * and designation 20 is H. Command characters come from the
- * client config.
+ * entity stands on it. A player's letter is fixed by account id:
+ * account 1 is a and account 26 is z. Any other account is @.
+ * Designation 10 is D and designation 20 is H. Command characters
+ * come from the client config.
  * The only
  * exported symbol is client_ruleset5_export.
  * docs/architecture/ruleset.md.
@@ -11,7 +11,6 @@
 #include "game/ruleset5.h"
 #include "game/client_config.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 /* Kind values the ruleset5 simulation publishes. The glyph
@@ -26,27 +25,10 @@ struct text_buf {
 	size_t cap;
 };
 
-struct player_rank {
-	uint64_t id;
-	char glyph;
-};
-
 static void text_putc(struct text_buf *b, char c)
 {
 	if (b->len + 1 < b->cap)
 		b->data[b->len++] = c;
-}
-
-static int cmp_u64(const void *a, const void *b)
-{
-	uint64_t x = *(const uint64_t *)a;
-	uint64_t y = *(const uint64_t *)b;
-
-	if (x < y)
-		return -1;
-	if (x > y)
-		return 1;
-	return 0;
 }
 
 static int is_player(const struct proto_map_object *obj)
@@ -54,51 +36,19 @@ static int is_player(const struct proto_map_object *obj)
 	return obj->object_id >= PROTO_PLAYER_OBJECT_BASE;
 }
 
-/* Letters follow sorted object id. The same set of players keeps
- * the same letters. Past the twenty-sixth player the glyph is @.
+/* Account 1 is a and account 26 is z. The object id is the player
+ * base plus that account. The letter stays with the account.
  */
-static uint32_t rank_players(const struct view_image *view,
-			     struct player_rank *out, uint32_t cap)
+static char player_glyph(uint64_t object_id)
 {
-	uint64_t ids[PROTO_VIEW_MAX_OBJECTS];
-	uint32_t n = 0;
-	uint32_t i;
-	uint32_t j;
+	uint64_t account;
 
-	for (i = 0; i < view->object_count; i++) {
-		uint64_t id = view->objects[i].object_id;
-
-		if (id < PROTO_PLAYER_OBJECT_BASE)
-			continue;
-		for (j = 0; j < n; j++) {
-			if (ids[j] == id)
-				break;
-		}
-		if (j < n || n >= PROTO_VIEW_MAX_OBJECTS)
-			continue;
-		ids[n++] = id;
-	}
-	if (n > 1)
-		qsort(ids, n, sizeof ids[0], cmp_u64);
-	if (n > cap)
-		n = cap;
-	for (i = 0; i < n; i++) {
-		out[i].id = ids[i];
-		out[i].glyph = (i < 26u) ? (char)('a' + i) : '@';
-	}
-	return n;
-}
-
-static char player_glyph(const struct player_rank *ranks, uint32_t nrank,
-			 uint64_t object_id)
-{
-	uint32_t i;
-
-	for (i = 0; i < nrank; i++) {
-		if (ranks[i].id == object_id)
-			return ranks[i].glyph;
-	}
-	return '@';
+	if (object_id < PROTO_PLAYER_OBJECT_BASE)
+		return '@';
+	account = object_id - PROTO_PLAYER_OBJECT_BASE;
+	if (account < 1u || account > 26u)
+		return '@';
+	return (char)('a' + (int)(account - 1u));
 }
 
 /* Earlier letters cover later ones. @ is past z, so it loses to a letter. */
@@ -174,9 +124,7 @@ static char terrain_at(const struct view_image *view, int32_t x, int32_t y)
 /* A player covers a deer, a hall, and anything else. The earliest
  * letter on the cell wins. Up is +y, so y 9 is the first row.
  */
-static char ruleset5_glyph(const struct view_image *view,
-			   const struct player_rank *ranks, uint32_t nrank,
-			   int32_t x, int32_t y)
+static char ruleset5_glyph(const struct view_image *view, int32_t x, int32_t y)
 {
 	char best = 0;
 	int deer = 0;
@@ -191,7 +139,7 @@ static char ruleset5_glyph(const struct view_image *view,
 		if (obj->x != x || obj->y != y)
 			continue;
 		if (is_player(obj)) {
-			glyph = player_glyph(ranks, nrank, obj->object_id);
+			glyph = player_glyph(obj->object_id);
 			if (best == 0 || glyph_rank(glyph) < glyph_rank(best))
 				best = glyph;
 			continue;
@@ -217,20 +165,17 @@ static char ruleset5_glyph(const struct view_image *view,
 static int ruleset5_draw(char *dst, size_t cap, const struct view_image *view,
 			 uint64_t account)
 {
-	struct player_rank ranks[PROTO_VIEW_MAX_OBJECTS];
 	struct text_buf b;
-	uint32_t nrank;
 	int y;
 	int x;
 
 	(void)account;
-	nrank = rank_players(view, ranks, PROTO_VIEW_MAX_OBJECTS);
 	b.data = dst;
 	b.len = 0;
 	b.cap = cap;
 	for (y = 9; y >= 0; y--) {
 		for (x = 0; x < 10; x++)
-			text_putc(&b, ruleset5_glyph(view, ranks, nrank, x, y));
+			text_putc(&b, ruleset5_glyph(view, x, y));
 		text_putc(&b, '\n');
 	}
 	if (b.len + 1 >= b.cap)
