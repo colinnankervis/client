@@ -424,8 +424,11 @@ snapshot uses that screen as five regions.
 
 The top bar is the username, the game name, and `tick` plus the
 snapshot's `sim_tick`. The number stays on the bar. A later
-snapshot replaces it when the generation is newer. A HELLO kind
-of game master puts `GM` at the right edge of that bar.
+snapshot replaces it when the generation is newer. While a
+command is waiting for a cell, the bar also shows that cell,
+and the map cell is drawn in reverse. The wait starts on the
+player. A HELLO kind of game master puts `GM` at the right edge
+of that bar.
 
 The map is the 10 by 10 grid from `game/ruleset5.c`. Row numbers
 and the column axis are not drawn. Terrain comes
@@ -452,9 +455,17 @@ decimal id, at the hall cell. With the sample file that is
 than one deposit line. An empty set reads `none`. The pane is
 advisory. A movement key whose action has no target in the
 latest set is not sent. The harvest key sends when that action
-has exactly one target. The deposit key sends when the set lists
+has exactly one target. More than one harvest or pickup target
+waits for a cell after the key. Enter, or the same key, sends
+when the cell is one of the targets. Drop, kick, and destroy
+wait the same way. The first press does not send. Create and
+terrain already wait for digits, and the highlight is up during
+that wait. The deposit key sends when the set lists
 deposit with at least one target and the selected id is one of
-them. The sample binds those keys to `h` and `j`. Digit keys `1`
+them. The sample binds those keys to `h` and `j`. A bind may be
+a byte or one of `UP`, `DOWN`, `LEFT`, `RIGHT`, `ENTER`, and
+`F1` through `F12`. The sample's cursor names are `CURSOR_UP`
+through `CURSOR_RIGHT`, bound to the arrow words. Digit keys `1`
 through `8` select that cargo line when the byte is not a bound
 key. They are not commands. The
 result line is the outcome when a command is applied. A move the
@@ -466,8 +477,10 @@ adds one line: the action, then the outcome. A move the server
 rejected for water or mountain reads `rejected water` or
 `rejected mountain`. The client does not step the glyph. The
 next snapshot is what moves it. Admission `REJECT` is still the
-`command refused` note on the prompt line. It is not a line in
-this block.
+`command refused` note on the bottom row, with no chevron. It is
+not a line in this block. The `>` on that row is drawn only while
+say is open or create or terrain is collecting digits. The row
+stays reserved when the chevron is off.
 
 Kick, destroy, create, and terrain leave that pane. On the curses
 screen they are their own list, each line flush to the right edge,

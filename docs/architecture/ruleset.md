@@ -82,27 +82,46 @@ to `t`, `PROTO_ACTION_PICKUP` to `p`, and `PROTO_ACTION_DROP` to
 `o`. `PROTO_ACTION_PAUSE` is `b` and `PROTO_ACTION_UNPAUSE` is
 `u`. Those eight lines may be omitted. `SAY` is `m`. It is the
 client's own key, like `QUIT`, and it may be omitted. That key
-edits a line on the `>` prompt. Enter sends `PROTO_VIEW_SAY`.
+edits a line on the bottom row. The `>` is drawn when that line
+opens, and when create or terrain is collecting digits. Enter
+sends `PROTO_VIEW_SAY`.
 The result pane shows `name: text`. The name is the username on
 that frame, the same string the client shows in the top bar.
 An example is `test2: haha`.
-The byte in
-the file is the only match. Digit keys `1` through `8`
-select a cargo line when that byte is not one of those keys.
-They are not commands. Movement, a harvest with one target, and
-deposit still use x 0 and y 0. Movement keeps target 1. Harvest
-puts the one published entity in `target_id`. Deposit puts the
-selected cargo id in `target_id`. Harvest is sent when that
-action has exactly one target. When it has more than one, the
-client sends the target on the cursor cell. Deposit is sent when
-the set lists that action with at least one target and the
-selected id is one of those targets. Arrow keys move the cursor.
-Kick and destroy send that cell with `target_id` 0. Pause and
-unpause send `x` 0, `y` 0, and `target_id` 0. Pickup sends
-the only ground item, or the item on the cursor when several are
-listed. Drop sends the selected cargo id and the cursor cell.
-Create and terrain wait for digits and Enter. The digits are the
-designation, 10 or 20, or the terrain id, 1 through 5.
+A value is one byte, or one of `UP`, `DOWN`, `LEFT`, `RIGHT`,
+`ENTER`, and `F1` through `F12`. The match is exact. A byte and
+a word cannot name two commands, and two words cannot either.
+`ruleset5_map_key` matches bytes. A word is matched after the
+escape sequence is read. Digit keys `1` through `8` select a
+cargo line when that byte is not one of those keys. They are
+not commands. `CURSOR_UP`, `CURSOR_DOWN`, `CURSOR_LEFT`, and
+`CURSOR_RIGHT` are optional client names. The sample binds them
+to `UP`, `DOWN`, `LEFT`, and `RIGHT`. A file that omits them
+still maps those arrows to the cursor, unless the word is
+already used. A cursor name can be a letter. That letter moves
+the cursor and does not run an action or select cargo.
+The highlight and the `(x,y)` on the status bar are drawn only
+while a command is waiting for a cell. The cursor starts on the
+player when that wait begins. A later wait starts there again.
+Cursor keys do nothing until then. Movement, a harvest with one
+target, and deposit still use x 0 and y 0. Movement keeps
+target 1. Harvest puts the one published entity in `target_id`.
+Deposit puts the selected cargo id in `target_id`. Harvest or
+pickup with one target is sent on the key. With more than one
+target the key waits, and Enter or the same key sends when the
+cell is one of the targets. Deposit is sent when the set lists
+that action with at least one target and the selected id is one
+of those targets. Drop, kick, and destroy wait after the
+command key. The first press does not send. Enter or the same
+key sends the cursor cell. Kick and destroy use `target_id` 0.
+Drop sends the selected cargo id with that cell. Pause and
+unpause send `x` 0, `y` 0, and `target_id` 0, and do not raise
+the highlight. Create and terrain wait for digits, and the
+highlight is up while the digits are collected. Enter sends the
+digits and the cell. The digits are the designation, 10 or 20,
+or the terrain id, 1 through 5. Esc ends the wait when it is
+not the start of an arrow or function sequence. A snapshot that
+no longer offers the waiting action ends the wait.
 The library is `build/libruleset5.a`, built from `game/ruleset5.c`.
 
 The framework prints `sim_tick` on the top bar. A snapshot with
