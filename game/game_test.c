@@ -355,7 +355,7 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 }
 
 /* One row of a plains pipe grid. Ten glyphs and a newline.
- * A player at (px, py) is a. Scenery at (sx, 0) is ?. The
+ * Account 8 at (px, py) is h. Scenery at (sx, 0) is ?. The
  * player covers the scenery. A negative coordinate omits
  * that object.
  */
@@ -369,7 +369,7 @@ static void plains_row(char *row, int y, int px, int py, int sx)
 		if (sx == x && y == 0)
 			glyph = '?';
 		if (px == x && py == y)
-			glyph = 'a';
+			glyph = 'h';
 		row[x] = glyph;
 	}
 	row[10] = '\n';
@@ -3062,7 +3062,7 @@ static void test_play(int kind)
 			memset(glyphs, ' ', sizeof glyphs);
 			if (y == 0) {
 				glyphs[0] = '~';
-				glyphs[1] = 'a';
+				glyphs[1] = 'h';
 				glyphs[2] = '^';
 			}
 			for (i = 0; i < 10; i++)
@@ -3071,7 +3071,7 @@ static void test_play(int kind)
 		}
 		grid[gn] = '\0';
 		memcpy(hall_grid, grid, gn + 1);
-		hall_row = strstr(hall_grid, "~a^");
+		hall_row = strstr(hall_grid, "~h^");
 		check(hall_row != NULL, "play ruleset5 hall row");
 		if (hall_row != NULL)
 			hall_row[2] = 'H';
@@ -3201,8 +3201,8 @@ static void test_play(int kind)
 			check(0, "play ruleset5 transcript fits");
 		check(cap.status == 0, "play ruleset5 exits 0");
 		check_transcript(&cap, transcript, "play ruleset5 transcript");
-		check(strstr(cap.out, "~a^") != NULL, "play ruleset5 glyph stayed");
-		check(strstr(cap.out, "~aH") != NULL, "play ruleset5 hall glyph");
+		check(strstr(cap.out, "~h^") != NULL, "play ruleset5 glyph stayed");
+		check(strstr(cap.out, "~hH") != NULL, "play ruleset5 hall glyph");
 		check(strstr(cap.err, "game: view failed\n") == NULL,
 		      "play ruleset5 stays up");
 		goto done;
