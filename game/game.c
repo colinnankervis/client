@@ -12,7 +12,8 @@
  * the 10 by 10 grid, terrain glyphs, and a pane of the movement
  * affordances. Key characters come from the config file. The sample
  * binds w a s d h j, and q quits. k, x, c, t, p, and o are the
- * edit keys. Arrow keys move a cursor. An id with no linked presentation
+ * edit keys. b pauses and u unpauses when the server offers them.
+ * Arrow keys move a cursor. An id with no linked presentation
  * fails the view. Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
  * only when its generation is newer. On a terminal, one thread draws
@@ -1484,6 +1485,7 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 	view->object_count = snap->object_count;
 	view->generation = snap->generation;
 	view->sim_tick = snap->sim_tick;
+	view->flags = snap->flags;
 	if (snap->ruleset_id == 5u &&
 	    (read_name_table(fd, view) != 0 || read_affords(fd, view, account) != 0 ||
 	     read_cargo(fd, view, account) != 0))
@@ -1914,6 +1916,11 @@ static int format_affordances(const struct view_image *view,
 				 client_binds.by_action[PROTO_ACTION_PICKUP], 0, 1, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DROP,
 				 client_binds.by_action[PROTO_ACTION_DROP], 1, 0, lines, cap, n);
+	if (afford_row(view, (uint16_t)PROTO_ACTION_PAUSE) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_PAUSE], "pause", lines, cap, n);
+	if (afford_row(view, (uint16_t)PROTO_ACTION_UNPAUSE) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_UNPAUSE], "unpause", lines, cap,
+				n);
 	return n;
 }
 
@@ -2461,9 +2468,14 @@ static void draw_curses(const struct play_state *st,
 		return;
 	erase();
 	if (view->ruleset_id == 5u) {
-		snprintf(top, sizeof top, " %s  %s  tick %llu  (%d,%d)", st->username,
-			 st->gamename, (unsigned long long)view->sim_tick, (int)cursor_x,
-			 (int)cursor_y);
+		if ((view->flags & PROTO_VIEW_PAUSED) != 0)
+			snprintf(top, sizeof top, " %s  %s  tick %llu  (%d,%d)  PAUSE",
+				 st->username, st->gamename, (unsigned long long)view->sim_tick,
+				 (int)cursor_x, (int)cursor_y);
+		else
+			snprintf(top, sizeof top, " %s  %s  tick %llu  (%d,%d)", st->username,
+				 st->gamename, (unsigned long long)view->sim_tick, (int)cursor_x,
+				 (int)cursor_y);
 	} else {
 		snprintf(top, sizeof top, " %s  %s", st->username, st->gamename);
 	}
@@ -3198,6 +3210,11 @@ static int aim_command(const struct view_image *live, uint16_t id, uint64_t type
 		*target = typed;
 		return 1;
 	}
+	if (id == (uint16_t)PROTO_ACTION_PAUSE || id == (uint16_t)PROTO_ACTION_UNPAUSE) {
+		if (!command_allowed(live, id))
+			return 0;
+		return 1;
+	}
 	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY) {
 		if (!command_allowed(live, id))
 			return 0;
@@ -3617,8 +3634,8 @@ static int password_text_ok(const char *text)
  * ENTER and LEAVE may be omitted. A line still named
  * PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored. The six
  * movement and cargo actions and QUIT are required. Kick,
- * destroy, create, terrain, pickup, and drop may be omitted.
- * A name or a character used twice is a bad file.
+ * destroy, create, terrain, pickup, drop, pause, and unpause
+ * may be omitted. A name or a character used twice is a bad file.
  */
 struct bind_spec {
 	const char *name;
@@ -3641,6 +3658,8 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_MODIFY_TERRAIN", (int)PROTO_ACTION_MODIFY_TERRAIN, 0 },
 	{ "PROTO_ACTION_PICKUP", (int)PROTO_ACTION_PICKUP, 0 },
 	{ "PROTO_ACTION_DROP", (int)PROTO_ACTION_DROP, 0 },
+	{ "PROTO_ACTION_PAUSE", (int)PROTO_ACTION_PAUSE, 0 },
+	{ "PROTO_ACTION_UNPAUSE", (int)PROTO_ACTION_UNPAUSE, 0 },
 	{ "QUIT", -1, 1 }
 };
 

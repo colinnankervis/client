@@ -79,7 +79,8 @@ and `PROTO_ACTION_DEPOSIT` to `j`. `QUIT` is `q`. The same
 file also binds `PROTO_ACTION_KICK` to `k`, `PROTO_ACTION_DESTROY`
 to `x`, `PROTO_ACTION_CREATE` to `c`, `PROTO_ACTION_MODIFY_TERRAIN`
 to `t`, `PROTO_ACTION_PICKUP` to `p`, and `PROTO_ACTION_DROP` to
-`o`. Those six lines may be omitted. The byte in
+`o`. `PROTO_ACTION_PAUSE` is `b` and `PROTO_ACTION_UNPAUSE` is
+`u`. Those eight lines may be omitted. The byte in
 the file is the only match. Digit keys `1` through `8`
 select a cargo line when that byte is not one of those keys.
 They are not commands. Movement, a harvest with one target, and
@@ -90,14 +91,16 @@ action has exactly one target. When it has more than one, the
 client sends the target on the cursor cell. Deposit is sent when
 the set lists that action with at least one target and the
 selected id is one of those targets. Arrow keys move the cursor.
-Kick and destroy send that cell with `target_id` 0. Pickup sends
+Kick and destroy send that cell with `target_id` 0. Pause and
+unpause send `x` 0, `y` 0, and `target_id` 0. Pickup sends
 the only ground item, or the item on the cursor when several are
 listed. Drop sends the selected cargo id and the cursor cell.
 Create and terrain wait for digits and Enter. The digits are the
 designation, 10 or 20, or the terrain id, 1 through 5.
 The library is `build/libruleset5.a`, built from `game/ruleset5.c`.
 
-The framework prints `sim_tick` on the top bar, keeps a result
+The framework prints `sim_tick` on the top bar. A snapshot with
+`PROTO_VIEW_PAUSED` set adds `PAUSE` on that bar. It keeps a result
 block, keeps a fixed Affordances pane to the right of the map,
 and keeps the cargo pane one column to the right of that.
 Each snapshot clears the affordance pane and

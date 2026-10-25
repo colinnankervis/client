@@ -70,6 +70,7 @@ struct view_image {
 	uint64_t generation;
 	int have_generation;
 	uint32_t ruleset_id;
+	uint32_t flags;
 	uint64_t sim_tick;
 	struct view_name names[PROTO_VIEW_MAX_OBJECTS];
 	uint32_t name_count;
