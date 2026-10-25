@@ -16,7 +16,7 @@
  * and the cargo section that follow the objects. The sets kept
  * are this account's. The pack is that cargo section. A newer
  * snapshot replaces it. Result lines are session notes. A later
- * snapshot keeps them.
+ * snapshot keeps them. A spoken line is one of those notes.
  */
 
 #ifndef GAME_RULESET_CONTRACT_H
@@ -29,7 +29,10 @@
 
 #define CLIENT_RULESET_VERSION 1u
 
-/* Recent PROTO_VIEW_RESULT rows. The newest is the last. */
+/* Recent PROTO_VIEW_RESULT rows and spoken lines. The newest is
+ * the last. say_account 0 is an action result. A spoken line
+ * also keeps the username from that frame.
+ */
 #define VIEW_RESULT_CAP 8u
 
 struct view_name {
@@ -41,6 +44,9 @@ struct view_result {
 	uint16_t action_id;
 	uint16_t result_code;
 	uint32_t detail;
+	uint64_t say_account;
+	char say_text[PROTO_SAY_MAX + 1];
+	char say_name[PROTO_SAY_NAME_MAX + 1];
 };
 
 /* One action from this account's published affordance set. */

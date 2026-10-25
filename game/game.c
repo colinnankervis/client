@@ -13,6 +13,9 @@
  * affordances. Key characters come from the config file. The sample
  * binds w a s d h j, and q quits. k, x, c, t, p, and o are the
  * edit keys. b pauses and u unpauses when the server offers them.
+ * m, from SAY in client.conf, edits a line on the > prompt. The
+ * result pane shows the username from the say frame, the same
+ * string as the top bar.
  * Arrow keys move a cursor. An id with no linked presentation
  * fails the view. Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
@@ -1512,21 +1515,50 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 }
 
 /* A result line is a session note. The pack is not one of them.
- * The next snapshot is what replaces it.
+ * The next snapshot is what replaces it. A spoken line is the
+ * same kind of note.
  */
-static void note_result(struct view_image *view, const struct proto_view_result *row)
+static void push_result(struct view_image *view, const struct view_result *kept)
 {
-	struct view_result kept;
-
-	kept.action_id = row->action_id;
-	kept.result_code = row->result_code;
-	kept.detail = row->detail;
 	if (view->result_count >= VIEW_RESULT_CAP) {
 		memmove(view->results, view->results + 1,
 			(VIEW_RESULT_CAP - 1u) * sizeof view->results[0]);
 		view->result_count = VIEW_RESULT_CAP - 1u;
 	}
-	view->results[view->result_count++] = kept;
+	view->results[view->result_count++] = *kept;
+}
+
+static void note_result(struct view_image *view, const struct proto_view_result *row)
+{
+	struct view_result kept;
+
+	memset(&kept, 0, sizeof kept);
+	kept.action_id = row->action_id;
+	kept.result_code = row->result_code;
+	kept.detail = row->detail;
+	push_result(view, &kept);
+}
+
+static void note_say(struct view_image *view, const struct proto_view_say *row)
+{
+	struct view_result kept;
+	uint16_t n;
+
+	if (row->account_id == 0)
+		return;
+	memset(&kept, 0, sizeof kept);
+	kept.say_account = row->account_id;
+	n = row->text_len;
+	if (n > PROTO_SAY_MAX)
+		n = PROTO_SAY_MAX;
+	memcpy(kept.say_text, row->text, n);
+	kept.say_text[n] = '\0';
+	n = row->name_len;
+	if (n > PROTO_SAY_NAME_MAX)
+		n = PROTO_SAY_NAME_MAX;
+	memcpy(kept.say_name, row->name, n);
+	kept.say_name[n] = '\0';
+	push_result(view, &kept);
 }
 
 /* 1 the generation was newer and is now stored. 0 the frame was
@@ -1557,7 +1589,7 @@ static int take_snapshot(int fd, const struct proto_view_snapshot *snap,
 }
 
 /* 1 applied a newer snapshot. 2 is REJECT NOT_ALLOWED.
- * 3 stored a RESULT and left the map as it was.
+ * 3 stored a RESULT or a SAY and left the map as it was.
  * 0 is a snapshot that was not newer. -1 closes the view:
  * a short read, a bad frame, or a rejection that drops the socket.
  */
@@ -1567,6 +1599,7 @@ static int take_frame(int fd, struct view_image *view, uint64_t account)
 	struct proto_view_snapshot snap;
 	struct proto_view_rejection rej;
 	struct proto_view_result result;
+	struct proto_view_say said;
 
 	memset(&frame, 0, sizeof frame);
 	if (view_read(fd, &frame, sizeof frame) != 0)
@@ -1580,6 +1613,13 @@ static int take_frame(int fd, struct view_image *view, uint64_t account)
 		if (view_read(fd, &result, sizeof result) != 0)
 			return -1;
 		note_result(view, &result);
+		return 3;
+	}
+	if (frame.type == PROTO_VIEW_SAY && frame.nbytes == sizeof said) {
+		memset(&said, 0, sizeof said);
+		if (view_read(fd, &said, sizeof said) != 0)
+			return -1;
+		note_say(view, &said);
 		return 3;
 	}
 	if (frame.type == PROTO_VIEW_REJECT && frame.nbytes == sizeof rej) {
@@ -1685,6 +1725,39 @@ static int send_heartbeat(int fd)
 	frame.nbytes = 0;
 	frame.reserved = 0;
 	return send_all(fd, &frame, sizeof frame);
+}
+
+/* account_id stays 0. The daemon writes the authenticated account.
+ * name is the top-bar username. Tails past the lengths stay 0.
+ */
+static int send_say(int fd, const char *name, const char *text, uint16_t text_len)
+{
+	struct proto_frame frame;
+	struct proto_view_say body;
+	uint8_t msg[sizeof frame + sizeof body];
+	size_t name_n;
+
+	if (text == NULL || name == NULL || text_len == 0 || text_len > PROTO_SAY_MAX)
+		return -1;
+	name_n = strlen(name);
+	if (name_n == 0 || name_n > PROTO_SAY_NAME_MAX)
+		return -1;
+	memset(&frame, 0, sizeof frame);
+	memset(&body, 0, sizeof body);
+	memset(msg, 0, sizeof msg);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = PROTO_VIEW_SAY;
+	frame.nbytes = (uint32_t)sizeof body;
+	frame.reserved = 0;
+	body.account_id = 0;
+	body.text_len = text_len;
+	body.name_len = (uint16_t)name_n;
+	memcpy(body.text, text, text_len);
+	memcpy(body.name, name, name_n);
+	memcpy(msg, &frame, sizeof frame);
+	memcpy(msg + sizeof frame, &body, sizeof body);
+	return send_all(fd, msg, sizeof msg);
 }
 
 static int64_t mono_ms(void)
@@ -2155,7 +2228,7 @@ enum {
 	STOP_FAIL = 4
 };
 
-enum { PLAY_QCAP = 8 };
+enum { PLAY_QCAP = 8, SAY_QCAP = 4 };
 
 struct play_cmd {
 	uint16_t id;
@@ -2200,6 +2273,14 @@ struct play_state {
 	uint16_t arg_action;
 	uint64_t arg_value;
 	int arg_digits;
+	int saying;
+	int say_len;
+	char say_text[PROTO_SAY_MAX + 1];
+	char say_q[SAY_QCAP][PROTO_SAY_MAX];
+	uint16_t say_qlen[SAY_QCAP];
+	int say_qh;
+	int say_qt;
+	int say_qn;
 	uint64_t selected_id;
 	struct termios saved_termios;
 	int termios_ok;
@@ -2330,6 +2411,7 @@ static const char *result_label(uint16_t code)
 static void format_result(char *dst, size_t cap, const struct view_result *row)
 {
 	char idbuf[32];
+	char who[PROTO_SAY_NAME_MAX + 1];
 	const char *action;
 	const char *word;
 	int n;
@@ -2337,6 +2419,17 @@ static void format_result(char *dst, size_t cap, const struct view_result *row)
 	if (dst == NULL || cap == 0)
 		return;
 	dst[0] = '\0';
+	if (row->say_account != 0) {
+		if (row->say_name[0] != '\0')
+			snprintf(who, sizeof who, "%s", row->say_name);
+		else
+			snprintf(who, sizeof who, "%llu",
+				 (unsigned long long)row->say_account);
+		n = snprintf(dst, cap, "%s: %s", who, row->say_text);
+		if (n < 0)
+			dst[0] = '\0';
+		return;
+	}
 	action = action_label(row->action_id, idbuf, sizeof idbuf);
 	word = result_label(row->result_code);
 	if (row->result_code == PROTO_RESULT_REJECTED &&
@@ -2643,7 +2736,7 @@ static void draw_curses(const struct play_state *st,
 {
 	char image[65536];
 	char top[128];
-	char linebuf[96];
+	char linebuf[160];
 	int cols;
 	int lines;
 	int row_end;
@@ -2774,7 +2867,7 @@ static int write_ruleset5_text(const struct ruleset_client *rules,
 	write_affordance_text(view);
 	fputs("results\n", stdout);
 	for (i = 0; i < view->result_count; i++) {
-		char line[96];
+		char line[160];
 
 		format_result(line, sizeof line, &view->results[i]);
 		printf("%s\n", line);
@@ -2827,11 +2920,17 @@ static void display_suspend(struct play_state *st, int curses_up)
 	}
 }
 
-static void format_prompt(char *dst, size_t cap, uint16_t action, uint64_t value, int digits)
+static void format_prompt(char *dst, size_t cap, uint16_t action, uint64_t value, int digits,
+			  int saying, const char *say_text)
 {
 	if (dst == NULL || cap == 0)
 		return;
 	dst[0] = '\0';
+	if (saying) {
+		if (say_text != NULL)
+			snprintf(dst, cap, "%s", say_text);
+		return;
+	}
 	if (action == (uint16_t)PROTO_ACTION_CREATE) {
 		if (digits != 0)
 			snprintf(dst, cap, "create %llu", (unsigned long long)value);
@@ -2850,12 +2949,14 @@ static void *display_main(void *arg)
 	struct play_state *st = arg;
 	struct view_image snap;
 	char status[32];
-	char prompt[32];
+	char prompt[PROTO_SAY_MAX + 1];
+	char say_text[PROTO_SAY_MAX + 1];
 	uint64_t selected = 0;
 	uint64_t seen = 0;
 	uint64_t arg_value = 0;
 	uint16_t arg_action = 0;
 	int arg_digits = 0;
+	int saying = 0;
 	int32_t cursor_x = 0;
 	int32_t cursor_y = 0;
 	int text = !isatty(STDOUT_FILENO);
@@ -2909,13 +3010,16 @@ static void *display_main(void *arg)
 		arg_action = st->arg_action;
 		arg_value = st->arg_value;
 		arg_digits = st->arg_digits;
+		saying = st->saying;
+		memcpy(say_text, st->say_text, sizeof say_text);
 		memcpy(status, st->status, sizeof status);
 		if (st->tick != seen) {
 			seen = st->tick;
 			do_draw = 1;
 		}
 		pthread_mutex_unlock(&st->mu);
-		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits);
+		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits,
+			      saying, say_text);
 		if (suspend) {
 			display_suspend(st, curses_up);
 			if (atomic_load(&st->stop) != STOP_NONE)
@@ -2950,9 +3054,12 @@ static void *display_main(void *arg)
 		arg_action = st->arg_action;
 		arg_value = st->arg_value;
 		arg_digits = st->arg_digits;
+		saying = st->saying;
+		memcpy(say_text, st->say_text, sizeof say_text);
 		memcpy(status, st->status, sizeof status);
 		pthread_mutex_unlock(&st->mu);
-		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits);
+		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits,
+			      saying, say_text);
 		if (curses_up)
 			draw_curses(st, &snap, status, selected, cursor_x, cursor_y, prompt);
 		else
@@ -2981,6 +3088,31 @@ static int queue_action(struct play_state *st, uint16_t id, uint64_t typed)
 	return 1;
 }
 
+/* The caller holds st->mu. A full queue drops the line.
+ */
+static int queue_say(struct play_state *st)
+{
+	if (st->say_qn >= SAY_QCAP || st->say_len <= 0 ||
+	    st->say_len > (int)PROTO_SAY_MAX)
+		return 0;
+	memcpy(st->say_q[st->say_qt], st->say_text, (size_t)st->say_len);
+	st->say_qlen[st->say_qt] = (uint16_t)st->say_len;
+	st->say_qt = (st->say_qt + 1) % SAY_QCAP;
+	st->say_qn++;
+	return 1;
+}
+
+/* A typed character redraws the prompt on a terminal. A pipe keeps
+ * the last map until a frame arrives.
+ */
+static void touch_prompt(struct play_state *st)
+{
+	if (!st->curses_started)
+		return;
+	st->tick++;
+	pthread_cond_broadcast(&st->cv);
+}
+
 static void clear_arg(struct play_state *st)
 {
 	if (st->arg_action == 0 && st->arg_digits == 0)
@@ -2995,7 +3127,10 @@ static void clear_arg(struct play_state *st)
 /* 1 the thread should leave. 0 keep reading. The quit key replaces
  * a failure already stored, so a quit typed as the peer closes
  * still exits 0. Arrow keys move the cursor. c and t take digits,
- * then Enter, for the designation or the terrain id.
+ * then Enter, for the designation or the terrain id. SAY edits a
+ * line on the prompt. Esc cancels it. Enter sends it when the
+ * line is not empty. The quit key is a character while that line
+ * is open.
  *
  * Normal cursor keys are CSI (ESC [ A). A terminal left in
  * application mode sends SS3 (ESC O A). Modified arrows insert
@@ -3005,6 +3140,47 @@ static int handle_byte(struct play_state *st, unsigned char c)
 {
 	uint16_t id = 0;
 	int queued = 0;
+
+	pthread_mutex_lock(&st->mu);
+	if (st->saying) {
+		if (c == 0x1b) {
+			st->saying = 0;
+			st->say_len = 0;
+			st->say_text[0] = '\0';
+			touch_prompt(st);
+			pthread_mutex_unlock(&st->mu);
+			return 0;
+		}
+		if (c == '\n' || c == '\r') {
+			if (st->say_len > 0)
+				queued = queue_say(st);
+			st->saying = 0;
+			st->say_len = 0;
+			st->say_text[0] = '\0';
+			touch_prompt(st);
+			pthread_mutex_unlock(&st->mu);
+			if (queued)
+				wake_net(st);
+			return 0;
+		}
+		if (c == 0x7f || c == '\b') {
+			if (st->say_len > 0) {
+				st->say_len--;
+				st->say_text[st->say_len] = '\0';
+				touch_prompt(st);
+			}
+			pthread_mutex_unlock(&st->mu);
+			return 0;
+		}
+		if (c >= 0x20 && c <= 0x7e && st->say_len < (int)PROTO_SAY_MAX) {
+			st->say_text[st->say_len++] = (char)c;
+			st->say_text[st->say_len] = '\0';
+			touch_prompt(st);
+		}
+		pthread_mutex_unlock(&st->mu);
+		return 0;
+	}
+	pthread_mutex_unlock(&st->mu);
 
 	if (st->esc_state == 1) {
 		st->esc_state = 0;
@@ -3081,6 +3257,14 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		pthread_mutex_unlock(&st->mu);
 		if (queued)
 			wake_net(st);
+		return 0;
+	}
+	if (st->arg_action == 0 && client_binds.say != 0 && c == client_binds.say) {
+		st->saying = 1;
+		st->say_len = 0;
+		st->say_text[0] = '\0';
+		touch_prompt(st);
+		pthread_mutex_unlock(&st->mu);
 		return 0;
 	}
 	if (st->rules != NULL && st->rules->map_key != NULL && st->rules->map_key(c, &id)) {
@@ -3483,6 +3667,30 @@ static void *network_main(void *arg)
 			}
 			continue;
 		}
+		{
+			char said[PROTO_SAY_MAX];
+			uint16_t said_n = 0;
+			int have_say = 0;
+
+			pthread_mutex_lock(&st->mu);
+			if (st->say_qn > 0) {
+				said_n = st->say_qlen[st->say_qh];
+				if (said_n > PROTO_SAY_MAX)
+					said_n = PROTO_SAY_MAX;
+				memcpy(said, st->say_q[st->say_qh], said_n);
+				st->say_qh = (st->say_qh + 1) % SAY_QCAP;
+				st->say_qn--;
+				have_say = 1;
+			}
+			pthread_mutex_unlock(&st->mu);
+			if (have_say) {
+				if (send_say(st->fd, st->username, said, said_n) != 0) {
+					request_stop(st, STOP_FAIL);
+					break;
+				}
+				continue;
+			}
+		}
 		left = next_hb - now;
 		if (left > 200)
 			left = 200;
@@ -3817,12 +4025,13 @@ static int password_text_ok(const char *text)
 	return 1;
 }
 
-/* Names are the protocol symbols. QUIT is this client's key.
- * ENTER and LEAVE may be omitted. A line still named
+/* Names are the protocol symbols. QUIT and SAY are this client's
+ * keys. ENTER and LEAVE may be omitted. A line still named
  * PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored. The six
  * movement and cargo actions and QUIT are required. Kick,
  * destroy, create, terrain, pickup, drop, pause, and unpause
- * may be omitted. A name or a character used twice is a bad file.
+ * may be omitted. SAY may be omitted. A name or a character
+ * used twice is a bad file.
  */
 struct bind_spec {
 	const char *name;
@@ -3847,7 +4056,8 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_DROP", (int)PROTO_ACTION_DROP, 0 },
 	{ "PROTO_ACTION_PAUSE", (int)PROTO_ACTION_PAUSE, 0 },
 	{ "PROTO_ACTION_UNPAUSE", (int)PROTO_ACTION_UNPAUSE, 0 },
-	{ "QUIT", -1, 1 }
+	{ "QUIT", -1, 1 },
+	{ "SAY", -2, 0 }
 };
 
 static char *trim_span(char *s)
@@ -3870,6 +4080,8 @@ static int char_taken(const struct client_binds *b, unsigned char ch)
 
 	if (b->quit == ch)
 		return 1;
+	if (b->say != 0 && b->say == ch)
+		return 1;
 	for (i = 1; i < sizeof b->by_action; i++) {
 		if (b->by_action[i] == ch)
 			return 1;
@@ -3878,10 +4090,17 @@ static int char_taken(const struct client_binds *b, unsigned char ch)
 }
 
 static int assign_bind(struct client_binds *b, int seen[], int *quit_seen,
-		       int id, unsigned char ch)
+		       int *say_seen, int id, unsigned char ch)
 {
 	if (ch == 0 || char_taken(b, ch))
 		return -1;
+	if (id == -2) {
+		if (say_seen == NULL || *say_seen)
+			return -1;
+		b->say = ch;
+		*say_seen = 1;
+		return 0;
+	}
 	if (id < 0) {
 		if (*quit_seen)
 			return -1;
@@ -3897,7 +4116,7 @@ static int assign_bind(struct client_binds *b, int seen[], int *quit_seen,
 }
 
 static int parse_bind_line(char *line, struct client_binds *b, int seen[],
-			   int *quit_seen)
+			   int *quit_seen, int *say_seen)
 {
 	char *name;
 	char *val;
@@ -3920,7 +4139,7 @@ static int parse_bind_line(char *line, struct client_binds *b, int seen[],
 	for (i = 0; i < sizeof bind_specs / sizeof bind_specs[0]; i++) {
 		if (strcmp(name, bind_specs[i].name) != 0)
 			continue;
-		return assign_bind(b, seen, quit_seen, bind_specs[i].id,
+		return assign_bind(b, seen, quit_seen, say_seen, bind_specs[i].id,
 				   (unsigned char)val[0]);
 	}
 	return -1;
@@ -3957,6 +4176,7 @@ static int load_client_config(const char *flag_path)
 	struct client_binds next;
 	int seen[sizeof client_binds.by_action];
 	int quit_seen = 0;
+	int say_seen = 0;
 	char buf[512];
 
 	if (flag_path != NULL)
@@ -3979,7 +4199,7 @@ static int load_client_config(const char *flag_path)
 		size_t n = strlen(buf);
 
 		if ((n + 1 == sizeof buf && buf[n - 1] != '\n') ||
-		    parse_bind_line(buf, &next, seen, &quit_seen) != 0) {
+		    parse_bind_line(buf, &next, seen, &quit_seen, &say_seen) != 0) {
 			fclose(fp);
 			fprintf(stderr, "game: bad config %s\n", path);
 			return -1;
