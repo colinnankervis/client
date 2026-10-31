@@ -13,6 +13,8 @@
  * affordances. Key characters come from the config file. The sample
  * binds w a s d h b, and q quits. k, x, c, t, g, and o are the
  * edit keys. p pauses and u unpauses when the server offers them.
+ * Those two words stay in the Affordances pane unless the snapshot
+ * sets PROTO_VIEW_PAUSE_GM, which puts them on the game-master list.
  * Enter, from SAY in client.conf, edits a line on the > prompt. The
  * result pane shows the name on the say frame. This client sends
  * the HELLO display name when that name is 1 to 20 letters or
@@ -2096,13 +2098,14 @@ static int append_moves(const struct view_image *view, char lines[][AFFORD_TEXT]
 	return n;
 }
 
-static int append_field_lines(const struct view_image *view, char lines[][AFFORD_TEXT], int cap,
+static int pause_on_gm_list(const struct view_image *view)
+{
+	return view != NULL && (view->flags & (uint32_t)PROTO_VIEW_PAUSE_GM) != 0;
+}
+
+static int append_pause_lines(const struct view_image *view, char lines[][AFFORD_TEXT], int cap,
 			      int n)
 {
-	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_PICKUP,
-				 client_binds.by_action[PROTO_ACTION_PICKUP], 0, 1, lines, cap, n);
-	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DROP,
-				 client_binds.by_action[PROTO_ACTION_DROP], 1, 0, lines, cap, n);
 	if (afford_row(view, (uint16_t)PROTO_ACTION_PAUSE) != NULL)
 		n = append_word(client_binds.by_action[PROTO_ACTION_PAUSE], "pause", lines, cap, n);
 	if (afford_row(view, (uint16_t)PROTO_ACTION_UNPAUSE) != NULL)
@@ -2111,8 +2114,21 @@ static int append_field_lines(const struct view_image *view, char lines[][AFFORD
 	return n;
 }
 
+static int append_field_lines(const struct view_image *view, char lines[][AFFORD_TEXT], int cap,
+			      int n)
+{
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_PICKUP,
+				 client_binds.by_action[PROTO_ACTION_PICKUP], 0, 1, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DROP,
+				 client_binds.by_action[PROTO_ACTION_DROP], 1, 0, lines, cap, n);
+	if (!pause_on_gm_list(view))
+		n = append_pause_lines(view, lines, cap, n);
+	return n;
+}
+
 /* Kick, destroy, create, and terrain. A game master is the only
- * account that receives these rows.
+ * account that receives these rows. Pause and unpause join this
+ * list when the snapshot says the pause switch is gm.
  */
 static int format_gm_affordances(const struct view_image *view, char lines[][AFFORD_TEXT], int cap)
 {
@@ -2129,11 +2145,14 @@ static int format_gm_affordances(const struct view_image *view, char lines[][AFF
 				client_binds.by_action[PROTO_ACTION_CREATE], lines, cap, n);
 	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN,
 				client_binds.by_action[PROTO_ACTION_MODIFY_TERRAIN], lines, cap, n);
+	if (pause_on_gm_list(view))
+		n = append_pause_lines(view, lines, cap, n);
 	return n;
 }
 
-/* Movement, harvest, deposit, pickup, drop, and pause. The game
- * master rows are a separate list.
+/* Movement, harvest, deposit, pickup, drop, and pause. Pause
+ * leaves this list when the pause switch is gm. The game master
+ * rows are a separate list.
  */
 static int format_player_affordances(const struct view_image *view, char lines[][AFFORD_TEXT],
 				     int cap)
@@ -2151,7 +2170,8 @@ static int format_player_affordances(const struct view_image *view, char lines[]
 }
 
 /* Pipe order. Movement, harvest, deposit, the game-master rows,
- * then pickup, drop, and pause.
+ * then pickup and drop. Pause follows drop, or the game-master
+ * rows when the pause switch is gm.
  */
 static int format_affordances(const struct view_image *view, char lines[][AFFORD_TEXT], int cap)
 {

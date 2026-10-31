@@ -137,8 +137,12 @@ block, keeps a fixed Affordances pane to the right of the map,
 and keeps the cargo pane one column to the right of that.
 Kick, destroy, create, and terrain are a second list, flush to
 the right edge of the curses screen, on the row under the status
-bar. That list has no title. The pipe still prints those lines
-in the affordances block.
+bar. That list has no title. Pause and unpause stay in the
+Affordances pane. A snapshot with `PROTO_VIEW_PAUSE_GM` set
+draws those two words on the second list instead. The pipe
+still prints the second list inside the affordances block, and
+in that case pause and unpause follow terrain and precede
+pickup and drop.
 Each snapshot clears the affordance pane and
 draws this account's affordance set. That set follows the name
 table: `proto_view_affords`, then each actor, each action, and
