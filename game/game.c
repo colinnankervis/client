@@ -11,11 +11,15 @@
  * ruleset id selects the drawing and the keys. Id 5 is ruleset5:
  * the 10 by 10 grid, terrain glyphs, and a pane of the movement
  * affordances. Key characters come from the config file. The sample
- * binds w a s d h j, and q quits. k, x, c, t, p, and o are the
- * edit keys. b pauses and u unpauses when the server offers them.
- * m, from SAY in client.conf, edits a line on the > prompt. The
- * result pane shows the username from the say frame, the same
- * string as the top bar.
+ * binds w a s d h b, and q quits. k, x, c, t, g, and o are the
+ * edit keys. p pauses and u unpauses when the server offers them.
+ * Enter, from SAY in client.conf, edits a line on the > prompt. The
+ * result pane shows the name on the say frame. This client sends
+ * the HELLO display name when that name is 1 to 20 letters or
+ * digits, and otherwise the typed username. The top bar shows
+ * the HELLO display name when the daemon sent one, and otherwise
+ * that username. Health, thirst, and hunger come from
+ * this account's object when agent_mark is 1.
  * A bind is one byte or a word: UP, DOWN, LEFT, RIGHT, ENTER, or
  * F1 through F12. The highlight comes up after a command that
  * needs a cell, and it starts on the player. An id with no linked
@@ -1732,8 +1736,32 @@ static int send_heartbeat(int fd)
 	return send_all(fd, &frame, sizeof frame);
 }
 
+/* The say field is 1 to 20 letters or digits. A profile name can
+ * be longer and can contain an underscore, and those stay off
+ * this frame.
+ */
+static int say_name_ok(const char *name)
+{
+	size_t i;
+	size_t n;
+
+	if (name == NULL)
+		return 0;
+	n = strlen(name);
+	if (n == 0 || n > PROTO_SAY_NAME_MAX)
+		return 0;
+	for (i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)name[i];
+
+		if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		      (c >= '0' && c <= '9')))
+			return 0;
+	}
+	return 1;
+}
+
 /* account_id stays 0. The daemon writes the authenticated account.
- * name is the top-bar username. Tails past the lengths stay 0.
+ * name is the in-game name. Tails past the lengths stay 0.
  */
 static int send_say(int fd, const char *name, const char *text, uint16_t text_len)
 {
@@ -2151,19 +2179,30 @@ static int view_has_cell(const struct view_image *view, int32_t x, int32_t y)
 	return 0;
 }
 
-static int player_cell(const struct view_image *view, uint64_t account, int32_t *x, int32_t *y)
+static const struct proto_map_object *own_object(const struct view_image *view,
+						 uint64_t account)
 {
 	uint64_t id = PROTO_PLAYER_OBJECT_BASE + account;
 	uint32_t i;
 
+	if (view == NULL)
+		return NULL;
 	for (i = 0; i < view->object_count; i++) {
-		if (view->objects[i].object_id != id)
-			continue;
-		*x = view->objects[i].x;
-		*y = view->objects[i].y;
-		return 1;
+		if (view->objects[i].object_id == id)
+			return &view->objects[i];
 	}
-	return 0;
+	return NULL;
+}
+
+static int player_cell(const struct view_image *view, uint64_t account, int32_t *x, int32_t *y)
+{
+	const struct proto_map_object *obj = own_object(view, account);
+
+	if (obj == NULL)
+		return 0;
+	*x = obj->x;
+	*y = obj->y;
+	return 1;
 }
 
 /* Harvest and pickup stay live only while several targets are
@@ -2312,6 +2351,7 @@ struct play_state {
 	uint64_t account;
 	uint64_t expires_unix;
 	char username[21];
+	char display_name[PROTO_USERNAME_MAX + 1u];
 	char gamename[33];
 	int gm;
 	const struct ruleset_client *rules;
@@ -2801,7 +2841,7 @@ static void draw_curses(const struct play_state *st,
 			int32_t cursor_x, int32_t cursor_y, const char *prompt)
 {
 	char image[65536];
-	char top[128];
+	char top[192];
 	char linebuf[160];
 	int cols;
 	int lines;
@@ -2814,23 +2854,35 @@ static void draw_curses(const struct play_state *st,
 	if (cols < 1 || lines < 1)
 		return;
 	erase();
-	if (view->ruleset_id == 5u) {
-		if (cursor_live && (view->flags & PROTO_VIEW_PAUSED) != 0)
-			snprintf(top, sizeof top, " %s  %s  tick %llu  (%d,%d)  PAUSE",
-				 st->username, st->gamename, (unsigned long long)view->sim_tick,
-				 (int)cursor_x, (int)cursor_y);
-		else if (cursor_live)
-			snprintf(top, sizeof top, " %s  %s  tick %llu  (%d,%d)", st->username,
-				 st->gamename, (unsigned long long)view->sim_tick, (int)cursor_x,
-				 (int)cursor_y);
-		else if ((view->flags & PROTO_VIEW_PAUSED) != 0)
-			snprintf(top, sizeof top, " %s  %s  tick %llu  PAUSE", st->username,
-				 st->gamename, (unsigned long long)view->sim_tick);
-		else
-			snprintf(top, sizeof top, " %s  %s  tick %llu", st->username,
-				 st->gamename, (unsigned long long)view->sim_tick);
-	} else {
-		snprintf(top, sizeof top, " %s  %s", st->username, st->gamename);
+	{
+		const char *name = st->display_name[0] != '\0' ? st->display_name
+							       : st->username;
+		const struct proto_map_object *self = own_object(view, st->account);
+		char vitals[24];
+		int n = 0;
+
+		vitals[0] = '\0';
+		if (self != NULL && self->agent_mark == 1)
+			snprintf(vitals, sizeof vitals, "H%u T%u U%u", self->health,
+				 self->thirst, self->hunger);
+		if (view->ruleset_id == 5u) {
+			n = snprintf(top, sizeof top, " %s", name);
+			if (n > 0 && (size_t)n < sizeof top && vitals[0] != '\0')
+				n += snprintf(top + n, sizeof top - (size_t)n, "  %s",
+					      vitals);
+			if (n > 0 && (size_t)n < sizeof top)
+				n += snprintf(top + n, sizeof top - (size_t)n,
+					      "  %s  tick %llu", st->gamename,
+					      (unsigned long long)view->sim_tick);
+			if (n > 0 && (size_t)n < sizeof top && cursor_live)
+				n += snprintf(top + n, sizeof top - (size_t)n,
+					      "  (%d,%d)", (int)cursor_x, (int)cursor_y);
+			if (n > 0 && (size_t)n < sizeof top &&
+			    (view->flags & PROTO_VIEW_PAUSED) != 0)
+				snprintf(top + n, sizeof top - (size_t)n, "  PAUSE");
+		} else {
+			snprintf(top, sizeof top, " %s  %s", name, st->gamename);
+		}
 	}
 	paint_top_bar(top, st->gm, cols);
 	row_end = lines - 1;
@@ -4074,7 +4126,11 @@ static void *network_main(void *arg)
 			}
 			pthread_mutex_unlock(&st->mu);
 			if (have_say) {
-				if (send_say(st->fd, st->username, said, said_n) != 0) {
+				const char *who = st->username;
+
+				if (say_name_ok(st->display_name))
+					who = st->display_name;
+				if (send_say(st->fd, who, said, said_n) != 0) {
 					request_stop(st, STOP_FAIL);
 					break;
 				}
@@ -4261,7 +4317,7 @@ static void play_state_finish(struct play_state *st)
  */
 static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_unix,
 		const struct view_image *view, const char *username,
-		const char *gamename)
+		const char *display_name, const char *gamename)
 {
 	const struct ruleset_client *rules;
 	struct play_state *st;
@@ -4321,6 +4377,8 @@ static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_un
 	if (gamename == NULL)
 		gamename = "";
 	snprintf(st->username, sizeof st->username, "%s", username);
+	if (display_name != NULL && display_name[0] != '\0')
+		snprintf(st->display_name, sizeof st->display_name, "%s", display_name);
 	snprintf(st->gamename, sizeof st->gamename, "%s", gamename);
 	st->gm = kind == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
 	if (pthread_mutex_init(&st->mu, NULL) != 0) {
@@ -4920,7 +4978,7 @@ int main(int argc, char **argv)
 	fflush(stderr);
 	if (read_view(session.fd, &view, session.account_id) != 0 ||
 	    play(&session.fd, session.account_id, session.kind, session.expires_unix,
-		 &view, shown_user, shown_game) != 0) {
+		 &view, shown_user, session.display_name, shown_game) != 0) {
 		fprintf(stderr, "game: view failed\n");
 		client_session_close(&session);
 		return 1;

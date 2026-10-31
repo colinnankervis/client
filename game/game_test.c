@@ -332,6 +332,31 @@ static void write_hello(int fd, uint64_t account, uint64_t game, int dirty)
 	check(write_all(fd, msg, sizeof msg) == 0, "write hello");
 }
 
+static void write_hello_named(int fd, uint64_t account, uint64_t game, const char *name)
+{
+	struct proto_frame frame;
+	struct proto_view_hello hello;
+	uint8_t msg[sizeof frame + sizeof hello];
+	size_t n;
+
+	memset(&frame, 0, sizeof frame);
+	memset(&hello, 0, sizeof hello);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = PROTO_VIEW_HELLO;
+	frame.nbytes = (uint32_t)sizeof hello;
+	hello.token.account_id = account;
+	hello.token.kind = PROTO_ACCOUNT_PLAYER;
+	hello.token.expires_unix = 1700000000;
+	hello.game_id = game;
+	n = strlen(name);
+	hello.name_len = (uint16_t)n;
+	memcpy(hello.name, name, n);
+	memcpy(msg, &frame, sizeof frame);
+	memcpy(msg + sizeof frame, &hello, sizeof hello);
+	check(write_all(fd, msg, sizeof msg) == 0, "write hello");
+}
+
 static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 			   const void *payload, size_t n)
 {
@@ -3177,7 +3202,8 @@ static void check_transcript(const struct captured *cap, const char *body,
  * item id. The following snapshot keeps both items. Full and not
  * afforded stay in the result block. A SAY frame named test2 is
  * printed as "test2: hello". Enter, hi, and Enter send a SAY
- * frame whose text is hi and whose name is alice.
+ * frame whose text is hi and whose name is the HELLO display
+ * name bob.
  * 10 binds kick to F5. The function key sends nothing. Up and
  * Enter then send kick for the cell above the player. 11 has two
  * deer. h sends nothing. Up and Enter send harvest for that cell.
@@ -3325,7 +3351,10 @@ static void test_play(int kind)
 		goto done;
 	}
 	check_login_frame(msg, n, key);
-	write_hello(game_fd, account, game, 0);
+	if (kind == 9)
+		write_hello_named(game_fd, account, game, "bob");
+	else
+		write_hello(game_fd, account, game, 0);
 	if (kind == 6) {
 		write_plains(game_fd, 1, 1, 0, 0, 0, east_only, 1);
 	} else if (kind == 9) {
@@ -3514,7 +3543,7 @@ static void test_play(int kind)
 			check(0, "play ruleset5 select");
 			goto done;
 		}
-		if (write_fd_all(master, "j") != 0 ||
+		if (write_fd_all(master, "b") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 			check(0, "play ruleset5 deposit");
 			goto done;
@@ -3542,7 +3571,7 @@ static void test_play(int kind)
 			check(0, "play ruleset5 say send");
 			goto done;
 		}
-		check_say(said, said_n, "alice", "hi");
+		check_say(said, said_n, "bob", "hi");
 		if (write_fd_all(master, "q\n") != 0) {
 			check(0, "play ruleset5 quit");
 			goto done;
@@ -3577,24 +3606,24 @@ static void test_play(int kind)
 			     "results\nA rejected water\ncargo:\nempty\n"
 			     "\ntick 9\n%s"
 			     "affordances\n"
-			     "j meat (2,0)\n"
-			     "j hide (2,0)\n"
+			     "b meat (2,0)\n"
+			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
 			     "cargo:\n"
 			     "> meat kind 11 qty 1 id 1000\n"
 			     "  hide kind 12 qty 1 id 1001\n"
 			     "\ntick 9\n%s"
 			     "affordances\n"
-			     "j meat (2,0)\n"
-			     "j hide (2,0)\n"
+			     "b meat (2,0)\n"
+			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
 			     "cargo:\n"
 			     "  meat kind 11 qty 1 id 1000\n"
 			     "> hide kind 12 qty 1 id 1001\n"
 			     "\ntick 10\n%s"
 			     "affordances\n"
-			     "j meat (2,0)\n"
-			     "j hide (2,0)\n"
+			     "b meat (2,0)\n"
+			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
 			     "deposit ok\nharvest full\ndeposit not afforded\n"
 			     "cargo:\n"
@@ -3602,8 +3631,8 @@ static void test_play(int kind)
 			     "> hide kind 12 qty 1 id 1001\n"
 			     "\ntick 10\n%s"
 			     "affordances\n"
-			     "j meat (2,0)\n"
-			     "j hide (2,0)\n"
+			     "b meat (2,0)\n"
+			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
 			     "deposit ok\nharvest full\ndeposit not afforded\n"
 			     "test2: hello\n"

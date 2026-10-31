@@ -24,7 +24,7 @@
 
 _Static_assert(sizeof(struct proto_frame) == 16, "proto_frame");
 _Static_assert(sizeof(struct proto_login_key) == 32, "login key");
-_Static_assert(sizeof(struct proto_view_hello) == 64, "view hello");
+_Static_assert(sizeof(struct proto_view_hello) == 104, "view hello");
 _Static_assert(offsetof(struct proto_token, bytes) == 0, "token key");
 _Static_assert(offsetof(struct proto_token, account_id) == 32, "token account");
 _Static_assert(offsetof(struct proto_token, kind) == 40, "token kind");
@@ -136,6 +136,41 @@ static int kind_from_membership(uint16_t kind)
 	return kind == PROTO_ACCOUNT_GAME_MASTER || kind == PROTO_ACCOUNT_PLAYER;
 }
 
+/* 1 copy the name. 0 leave it empty and still accept. -1 refuse. */
+static int hello_name(const struct proto_view_hello *hello, char *dst, size_t dst_n)
+{
+	uint16_t i;
+
+	if (dst_n == 0)
+		return -1;
+	dst[0] = '\0';
+	if (hello->name_reserved != 0 || hello->name_tail != 0 ||
+	    hello->name_len > PROTO_USERNAME_MAX)
+		return -1;
+	for (i = hello->name_len; i < PROTO_USERNAME_MAX; i++) {
+		if (hello->name[i] != 0)
+			return -1;
+	}
+	if (hello->name_len == 0)
+		return 0;
+	if (!((hello->name[0] >= 'A' && hello->name[0] <= 'Z') ||
+	      (hello->name[0] >= 'a' && hello->name[0] <= 'z')))
+		return 0;
+	for (i = 1; i < hello->name_len; i++) {
+		uint8_t c = hello->name[i];
+
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '_')
+			continue;
+		return 0;
+	}
+	if ((size_t)hello->name_len >= dst_n)
+		return -1;
+	memcpy(dst, hello->name, hello->name_len);
+	dst[hello->name_len] = '\0';
+	return 1;
+}
+
 /* 0 accepted, 1 peer closed with no HELLO, -1 a body we will not use. */
 static int read_hello(int fd, struct client_session *session)
 {
@@ -159,6 +194,8 @@ static int read_hello(int fd, struct client_session *session)
 	    !kind_from_membership(hello.token.kind) ||
 	    hello.token.reserved0 != 0 || hello.token.reserved1 != 0 ||
 	    hello.game_id == 0)
+		return -1;
+	if (hello_name(&hello, session->display_name, sizeof session->display_name) < 0)
 		return -1;
 	session->account_id = hello.token.account_id;
 	session->kind = hello.token.kind;
