@@ -27,6 +27,11 @@ struct client_session {
 	uint16_t kind; /* proto_account_kind from the HELLO */
 	uint64_t expires_unix;
 	uint64_t game_id;
+	/* HELLO display name when name_len is 1..32 and the bytes are
+	 * a profile ident. Empty means the caller keeps the typed
+	 * username. Kinds other than game master and player are refused.
+	 */
+	char display_name[PROTO_USERNAME_MAX + 1u];
 	int fd;
 };
 

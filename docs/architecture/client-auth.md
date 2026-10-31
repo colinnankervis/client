@@ -30,8 +30,13 @@ selects the game.
 The communication daemon hashes the key, matches the unexpired row,
 and re-reads the role. A bad key, an expired row, or a failed
 membership re-read closes the socket. There is no error body. On
-success the daemon speaks first, with a view HELLO. The client
-learns its account id from that record. client-app.md stores the
+success the daemon speaks first, with a view HELLO. The record
+is 104 bytes. The client learns its account id from that record,
+and a display name when `name_len` is 1 through 32 and the bytes
+are a profile ident. An empty name leaves the typed username on
+the top bar. `name_reserved` and `name_tail` must be 0, and bytes
+past `name_len` must be 0. A game master or a player is accepted.
+An agent kind or a family kind is refused. client-app.md stores the
 session under that id.
 
 Logout invalidates the active-player row. The website session can

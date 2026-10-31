@@ -422,13 +422,24 @@ the game. The session file stays accounts/<account_id>/session.
 The lab binary links ncurses for the play screen. A ruleset5
 snapshot uses that screen as five regions.
 
-The top bar is the username, the game name, and `tick` plus the
-snapshot's `sim_tick`. The number stays on the bar. A later
-snapshot replaces it when the generation is newer. While a
-command is waiting for a cell, the bar also shows that cell,
-and the map cell is drawn in reverse. The wait starts on the
-player. A HELLO kind of game master puts `GM` at the right edge
-of that bar.
+The top bar is the display name, then health, thirst, and hunger
+when this account's own object has `agent_mark` 1, then the game
+name, and `tick` plus the snapshot's `sim_tick`. The three
+numbers are `H`, `T`, and `U` in that order, taken from that
+object only. A mark of 0, or a missing object, leaves them off
+the bar. The client does not change those bytes. The display
+name is the HELLO name when `name_len` is 1 through 32 and the
+bytes are a letter followed by letters, digits, or underscore.
+Otherwise the bar keeps the typed username. The number stays on
+the bar. A later snapshot replaces it when the generation is
+newer. While a command is waiting for a cell, the bar also shows
+that cell, and the map cell is drawn in reverse. The wait starts
+on the player. A HELLO kind of game master puts `GM` at the right
+edge of that bar. Kinds other than game master and player are
+refused. The say line sends the HELLO display name when that
+name is 1 to 20 letters or digits. A longer name, or a name
+with an underscore, sends the typed username instead. The
+account name stays in the logs.
 
 The map is the 10 by 10 grid from `game/ruleset5.c`. Row numbers
 and the column axis are not drawn. Terrain comes

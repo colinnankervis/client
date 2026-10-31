@@ -38,6 +38,10 @@ struct peer {
 	uint16_t kind;
 	uint64_t expires_unix;
 	uint64_t game_id;
+	char name[PROTO_USERNAME_MAX + 1u];
+	uint16_t name_len;
+	uint32_t name_tail;
+	char expect_name[PROTO_USERNAME_MAX + 1u];
 	uint8_t msg[64];
 	size_t n;
 	int extra;
@@ -109,6 +113,11 @@ static void *peer_main(void *arg)
 	hello.token.kind = peer->kind;
 	hello.token.expires_unix = peer->expires_unix;
 	hello.game_id = peer->game_id;
+	hello.name_tail = peer->name_tail;
+	if (peer->name_len > 0 && peer->name_len <= PROTO_USERNAME_MAX) {
+		hello.name_len = peer->name_len;
+		memcpy(hello.name, peer->name, peer->name_len);
+	}
 	memcpy(reply, &frame, sizeof frame);
 	memcpy(reply + sizeof frame, &hello, sizeof hello);
 	if (write_all(fd, reply, sizeof reply) != 0) {
@@ -270,6 +279,8 @@ static void exchange(const struct peer *plan, const uint8_t *key, int want,
 		check(session.kind == peer.kind, "kind from HELLO");
 		check(session.expires_unix == peer.expires_unix, "expiry from HELLO");
 		check(session.game_id == peer.game_id, "game id from HELLO");
+		check(strcmp(session.display_name, peer.expect_name) == 0,
+		      "display name from HELLO");
 		check(session.fd >= 0, "socket stays open");
 		check_stored(home, want_account, key);
 		client_session_close(&session);
@@ -360,6 +371,31 @@ int main(void)
 	test_bad_hello(0, PROTO_ACCOUNT_DBA, 42, 7);
 	test_bad_hello(0, PROTO_ACCOUNT_PLAYER, 0, 7);
 	test_bad_hello(0, PROTO_ACCOUNT_PLAYER, 42, 0);
+	test_bad_hello(0, PROTO_ACCOUNT_AGENT, 42, 7);
+	test_bad_hello(0, PROTO_ACCOUNT_FAMILY, 42, 7);
+	{
+		uint8_t key[PROTO_TOKEN_BYTES];
+		struct peer plan;
+
+		memset(key, 0x21, sizeof key);
+		memset(&plan, 0, sizeof plan);
+		plan.respond = 1;
+		plan.account_id = 42;
+		plan.kind = PROTO_ACCOUNT_PLAYER;
+		plan.expires_unix = 1700000000;
+		plan.game_id = 7;
+		plan.name_len = 5;
+		memcpy(plan.name, "Red_1", 5);
+		memcpy(plan.expect_name, "Red_1", 5);
+		exchange(&plan, key, CLIENT_SESSION_OK, 42);
+		plan.name_len = 4;
+		memcpy(plan.name, "1bad", 4);
+		memset(plan.expect_name, 0, sizeof plan.expect_name);
+		exchange(&plan, key, CLIENT_SESSION_OK, 42);
+		plan.name_len = 0;
+		plan.name_tail = 1;
+		exchange(&plan, key, CLIENT_SESSION_FAILED, 42);
+	}
 	{
 		uint8_t key[PROTO_TOKEN_BYTES];
 		struct peer plan;

@@ -50,6 +50,9 @@ Design
 The snapshot carries a small id, not the name. 0 names no ruleset.
 5 is ruleset5. An id with no linked presentation fails the view.
 HELLO does not carry the id. The header also carries `sim_tick`.
+Each object record is 40 bytes. `agent_mark` 1 means that body
+carries health, thirst, and hunger. The top bar reads those
+three bytes from the player's own object and from no other.
 A ruleset5 snapshot appends a name table after the objects, then
 the affordance sets, then one cargo section. `PROTO_VIEW_RESULT`
 is a separate frame. The framework reads both. A ruleset file
@@ -75,18 +78,21 @@ protocol symbols. `QUIT` is the client's own key. The sample
 `client.conf` binds `PROTO_ACTION_W` to `w` (north),
 `PROTO_ACTION_A` to `a` (west), `PROTO_ACTION_S` to `s` (south),
 `PROTO_ACTION_D` to `d` (east), `PROTO_ACTION_HARVEST` to `h`,
-and `PROTO_ACTION_DEPOSIT` to `j`. `QUIT` is `q`. The same
+and `PROTO_ACTION_DEPOSIT` to `b`. `QUIT` is `q`. The same
 file also binds `PROTO_ACTION_KICK` to `k`, `PROTO_ACTION_DESTROY`
 to `x`, `PROTO_ACTION_CREATE` to `c`, `PROTO_ACTION_MODIFY_TERRAIN`
-to `t`, `PROTO_ACTION_PICKUP` to `p`, and `PROTO_ACTION_DROP` to
-`o`. `PROTO_ACTION_PAUSE` is `b` and `PROTO_ACTION_UNPAUSE` is
+to `t`, `PROTO_ACTION_PICKUP` to `g`, and `PROTO_ACTION_DROP` to
+`o`. `PROTO_ACTION_PAUSE` is `p` and `PROTO_ACTION_UNPAUSE` is
 `u`. Those eight lines may be omitted. `SAY` is `ENTER`. It is the
 client's own key, like `QUIT`, and it may be omitted. That key
 edits a line on the bottom row. The `>` is drawn when that line
 opens, and when create or terrain is collecting digits. Enter
 on that open line sends `PROTO_VIEW_SAY`.
-The result pane shows `name: text`. The name is the username on
-that frame, the same string the client shows in the top bar.
+The result pane shows `name: text`. The name is the one on
+that frame. A line this client speaks uses the HELLO display
+name when it is 1 to 20 letters or digits, and otherwise the
+typed username. The top bar uses the HELLO display name when
+the daemon sent one.
 An example is `test2: haha`.
 A value is one byte, or one of `UP`, `DOWN`, `LEFT`, `RIGHT`,
 `ENTER`, and `F1` through `F12`. The match is exact. A byte and
@@ -178,7 +184,10 @@ item lines under it are regular video.
 
 `PROTO_VIEW_RESULT` feeds the block. `PROTO_VIEW_SAY` is painted
 in that same block, in the order the frames arrive. The line is
-`name: text` from the username and the text on that frame. An
+`name: text` from the name and the text on that frame. A line
+this client speaks carries the HELLO display name when that
+name is 1 to 20 letters or digits, and otherwise the typed
+username. An
 example is `test2: haha`. A move into water or mountain
 is `rejected water` or `rejected mountain`, and the glyph stays
 where the snapshot left it. The next snapshot replaces the pack.
