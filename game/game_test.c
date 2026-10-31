@@ -508,6 +508,15 @@ static void write_name_table(int fd, const uint64_t *ids, const char *const *tex
 		write_name_record(fd, ids[i], texts[i]);
 }
 
+/* One published target with a zero id. The client prints the word. */
+static int bare_action(uint16_t id)
+{
+	return id == (uint16_t)PROTO_ACTION_PAUSE ||
+	       id == (uint16_t)PROTO_ACTION_UNPAUSE ||
+	       id == (uint16_t)PROTO_ACTION_KICK ||
+	       id == (uint16_t)PROTO_ACTION_DESTROY;
+}
+
 static int afford_delta(uint16_t id, int32_t *dx, int32_t *dy)
 {
 	if (id == (uint16_t)PROTO_ACTION_W) {
@@ -715,6 +724,12 @@ static uint32_t afford_action_count(const struct proto_map_object *player,
 				n++;
 			continue;
 		}
+		if (bare_action(ids[k]) ||
+		    (ids[k] == (uint16_t)PROTO_ACTION_DROP &&
+		     cargo != NULL && ncargo > 0)) {
+			n++;
+			continue;
+		}
 		if (afford_target_for(ids[k], player, objects, nobj, &target))
 			n++;
 	}
@@ -797,6 +812,21 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 					      "write afford target");
 				continue;
 			}
+			if (bare_action(ids[k]) ||
+			    (ids[k] == (uint16_t)PROTO_ACTION_DROP &&
+			     cargo != NULL && ncargo > 0)) {
+				memset(&act, 0, sizeof act);
+				memset(&target, 0, sizeof target);
+				act.action_id = ids[k];
+				act.target_count = 1;
+				if (ids[k] == (uint16_t)PROTO_ACTION_DROP)
+					target.entity_id = cargo[0].object_id;
+				check(write_all(fd, &act, sizeof act) == 0,
+				      "write afford action");
+				check(write_all(fd, &target, sizeof target) == 0,
+				      "write afford target");
+				continue;
+			}
 			if (ids[k] == (uint16_t)PROTO_ACTION_DEPOSIT) {
 				int32_t hx = 0;
 				int32_t hy = 0;
@@ -834,7 +864,8 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 /* One ruleset5 observation: cells, objects, the name table, the
  * affordance sets, the cargo section, then actions. terrain[y][x]
  * is the cell's terrain id. y is the outer index. cargo NULL and
- * count 0 is the empty pack header.
+ * count 0 is the empty pack header. snap_flags is the snapshot
+ * flags word.
  */
 static void write_ruleset5(int fd, uint64_t generation, uint64_t sim_tick,
 			   const uint32_t terrain[10][10],
@@ -842,7 +873,7 @@ static void write_ruleset5(int fd, uint64_t generation, uint64_t sim_tick,
 			   const uint16_t *ids, uint32_t nids,
 			   const uint64_t *name_ids, const char *const *names,
 			   uint32_t nnames, const struct test_item *cargo,
-			   uint32_t ncargo)
+			   uint32_t ncargo, uint32_t snap_flags)
 {
 	struct proto_view_snapshot snap;
 	struct proto_view_actions acts;
@@ -857,6 +888,7 @@ static void write_ruleset5(int fd, uint64_t generation, uint64_t sim_tick,
 	memset(&snap, 0, sizeof snap);
 	memset(&acts, 0, sizeof acts);
 	memset(cells, 0, sizeof cells);
+	snap.flags = snap_flags;
 	snap.generation = generation;
 	snap.ruleset_id = 5;
 	snap.sim_tick = sim_tick;
@@ -966,7 +998,7 @@ static void write_plains(int fd, uint64_t generation, uint64_t sim_tick,
 		put_entity(&objs[nobj++], PROTO_PLAYER_OBJECT_BASE + 8,
 			   player_x, player_y, 30);
 	write_ruleset5(fd, generation, sim_tick, terrain, objs, nobj, ids, nids,
-		       NULL, NULL, 0, NULL, 0);
+		       NULL, NULL, 0, NULL, 0, 0);
 }
 
 static void write_plains_cells(int fd, struct proto_map_cell cells[100], int spoil)
@@ -2304,7 +2336,9 @@ done:
  * 2 is a short read. 3 is a wrong magic. 4 is a wrong type.
  * 5 and 6 are counts above the maximum. 8 is a coordinate outside
  * the 10 by 10 grid. 12 is ruleset id 0. 13 is a non-zero snapshot
- * reserved field. 16 is the ruleset5 glyph grid.
+ * reserved field. 16 is the ruleset5 glyph grid. 17 keeps pause
+ * and unpause after drop. 18 sets PROTO_VIEW_PAUSE_GM and puts
+ * those two words after kick.
  */
 static void test_web_session(int kind)
 {
@@ -2491,11 +2525,32 @@ static void test_web_session(int kind)
 		name_text[0] = "deer";
 		name_text[1] = "stone";
 		write_ruleset5(game_fd, 1, 42, terrain, objs, 13, ids, 6,
-			       name_ids, name_text, 2, NULL, 0);
+			       name_ids, name_text, 2, NULL, 0, 0);
+	} else if (kind == 17 || kind == 18) {
+		struct proto_map_object objs[1];
+		uint32_t terrain[10][10];
+		uint16_t ids[4];
+		struct test_item held;
+		uint32_t flags = 0;
+
+		ids[0] = (uint16_t)PROTO_ACTION_KICK;
+		ids[1] = (uint16_t)PROTO_ACTION_DROP;
+		ids[2] = (uint16_t)PROTO_ACTION_PAUSE;
+		ids[3] = (uint16_t)PROTO_ACTION_UNPAUSE;
+		fill_plains(terrain);
+		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + 8, 0, 0, 30);
+		held.object_id = 1000;
+		held.kind = 11;
+		held.quantity = 1;
+		held.name = "meat";
+		if (kind == 18)
+			flags = (uint32_t)PROTO_VIEW_PAUSE_GM;
+		write_ruleset5(game_fd, 1, (uint64_t)kind, terrain, objs, 1, ids, 4,
+			       NULL, NULL, 0, &held, 1, flags);
 	} else {
 		write_plains(game_fd, 1, 1, -1, -1, -1, NULL, 0);
 	}
-	if (kind == 0 || kind == 16) {
+	if (kind == 0 || kind == 16 || kind == 17 || kind == 18) {
 		uint8_t sink;
 		ssize_t got;
 
@@ -2570,6 +2625,57 @@ static void test_web_session(int kind)
 			check(1, "ruleset5 grid");
 		}
 		check(strcmp(cap.err, "account 8\n") == 0, "ruleset5 stderr");
+	} else if (kind == 17 || kind == 18) {
+		char expect[512];
+		char row[16];
+		const char *afford;
+		size_t n = 0;
+		int y;
+		int k;
+
+		afford = kind == 18
+			? "affordances\n"
+			  "k kick\n"
+			  "p pause\n"
+			  "u unpause\n"
+			  "o meat\n"
+			: "affordances\n"
+			  "k kick\n"
+			  "o meat\n"
+			  "p pause\n"
+			  "u unpause\n";
+		k = snprintf(expect, sizeof expect,
+			     "account 8 game 16\ntick %d\n", kind);
+		check(k > 0, "pause place expect head");
+		n = (size_t)k;
+		for (y = 9; y >= 0; y--) {
+			memset(row, ' ', 10);
+			if (y == 0)
+				row[0] = 'h';
+			row[10] = '\n';
+			row[11] = '\0';
+			check(n + 11 < sizeof expect, "pause place expect room");
+			memcpy(expect + n, row, 11);
+			n += 11;
+		}
+		k = snprintf(expect + n, sizeof expect - n,
+			     "%s"
+			     "results\n"
+			     "cargo:\n"
+			     "> meat kind 11 qty 1 id 1000\n",
+			     afford);
+		check(k > 0 && n + (size_t)k < sizeof expect, "pause place expect tail");
+		n += (size_t)k;
+		expect[n] = '\0';
+		check(cap.status == 0, "pause place exits 0");
+		if (strcmp(cap.out, expect) != 0) {
+			fprintf(stderr, "got (%zu):\n%s\nwant:\n%s\n", cap.out_n,
+				cap.out, expect);
+			check(0, kind == 18 ? "pause on gm list" : "pause in field list");
+		} else {
+			check(1, kind == 18 ? "pause on gm list" : "pause in field list");
+		}
+		check(strcmp(cap.err, "account 8\n") == 0, "pause place stderr");
 	} else {
 		check(cap.status == 1, "view failure exits 1");
 		check(strcmp(cap.out, "account 8 game 16\n") == 0, "view failure account");
@@ -3377,7 +3483,7 @@ static void test_play(int kind)
 		name_id = 1;
 		name_text = "deer";
 		write_ruleset5(game_fd, 1, 7, terrain, objs, 2, ids, 5, &name_id,
-			       &name_text, 1, NULL, 0);
+			       &name_text, 1, NULL, 0, 0);
 	} else if (kind == 10) {
 		uint16_t ids[1];
 
@@ -3394,7 +3500,7 @@ static void test_play(int kind)
 		put_entity(&objs[2], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
 		ids[0] = (uint16_t)PROTO_ACTION_HARVEST;
 		write_ruleset5(game_fd, 1, 1, terrain, objs, 3, ids, 1, NULL, NULL, 0,
-			       NULL, 0);
+			       NULL, 0, 0);
 	} else {
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
@@ -3512,7 +3618,7 @@ static void test_play(int kind)
 		name_id = 1;
 		name_text = "deer";
 		write_ruleset5(game_fd, 2, 8, terrain, objs, 2, ids, 5, &name_id,
-			       &name_text, 1, NULL, 0);
+			       &name_text, 1, NULL, 0, 0);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 		    write_fd_all(master, "h") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
@@ -3528,7 +3634,7 @@ static void test_play(int kind)
 		name_text = "hall";
 		ids[0] = (uint16_t)PROTO_ACTION_DEPOSIT;
 		write_ruleset5(game_fd, 3, 9, terrain, objs, 2, ids, 1, &name_id,
-			       &name_text, 1, held, 2);
+			       &name_text, 1, held, 2, 0);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 			check(0, "play ruleset5 redraw");
 			goto done;
@@ -3556,7 +3662,7 @@ static void test_play(int kind)
 		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_DEPOSIT,
 				   (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
 		write_ruleset5(game_fd, 4, 10, terrain, objs, 2, ids, 1, &name_id,
-			       &name_text, 1, held, 2);
+			       &name_text, 1, held, 2, 0);
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 			check(0, "play ruleset5 deposit redraw");
 			goto done;
@@ -3957,6 +4063,8 @@ int main(int argc, char **argv)
 	test_web_session(12);
 	test_web_session(13);
 	test_web_session(16);
+	test_web_session(17);
+	test_web_session(18);
 	test_play(0);
 	test_play(1);
 	test_play(2);

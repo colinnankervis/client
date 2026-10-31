@@ -496,8 +496,10 @@ stays reserved when the chevron is off.
 Kick, destroy, create, and terrain leave that pane. On the curses
 screen they are their own list, each line flush to the right edge,
 starting on the row under the status bar. The list has no reverse
-title. Cargo stops one column short of that list. The pipe still
-prints those lines inside `affordances`.
+title. Pause and unpause stay in the Affordances pane unless the
+snapshot sets `PROTO_VIEW_PAUSE_GM`, which puts those two words
+on that list. Cargo stops one column short of that list. The pipe
+still prints those lines inside `affordances`.
 
 The curses cargo pane starts one column past the right edge of
 the Affordances pane, on the row under the status bar. That edge
