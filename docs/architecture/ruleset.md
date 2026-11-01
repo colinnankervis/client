@@ -83,11 +83,13 @@ file also binds `PROTO_ACTION_KICK` to `k`, `PROTO_ACTION_DESTROY`
 to `x`, `PROTO_ACTION_CREATE` to `c`, `PROTO_ACTION_MODIFY_TERRAIN`
 to `t`, `PROTO_ACTION_PICKUP` to `g`, and `PROTO_ACTION_DROP` to
 `o`. `PROTO_ACTION_PAUSE` is `p` and `PROTO_ACTION_UNPAUSE` is
-`u`. Those eight lines may be omitted. `SAY` is `ENTER`. It is the
+`u`. `PROTO_ACTION_TRACE_MODE` is `F1` and
+`PROTO_ACTION_TRACE_TARGET` is `F2`. Those ten lines may be
+omitted. `SAY` is `ENTER`. It is the
 client's own key, like `QUIT`, and it may be omitted. That key
 edits a line on the bottom row. The `>` is drawn when that line
-opens, and when create or terrain is collecting digits. Enter
-on that open line sends `PROTO_VIEW_SAY`.
+opens, and when create, terrain, trace, or target is collecting
+digits. Enter on that open line sends `PROTO_VIEW_SAY`.
 The result pane shows `name: text`. The name is the one on
 that frame. A line this client speaks uses the HELLO display
 name when it is 1 to 20 letters or digits, and otherwise the
@@ -125,7 +127,11 @@ unpause send `x` 0, `y` 0, and `target_id` 0, and do not raise
 the highlight. Create and terrain wait for digits, and the
 highlight is up while the digits are collected. Enter sends the
 digits and the cell. The digits are the designation, 10 or 20,
-or the terrain id, 1 through 5. Esc ends the wait when it is
+or the terrain id, 1 through 5. Trace and target wait for digits
+and leave the highlight down. Enter sends `x` 0, `y` 0, and the
+typed value. Trace accepts 0, 1, or 2. Target accepts a nonzero
+id. A paused snapshot that still lists the action still sends.
+Esc ends the wait when it is
 not the start of an arrow or function sequence. A snapshot that
 no longer offers the waiting action ends the wait.
 The library is `build/libruleset5.a`, built from `game/ruleset5.c`.
@@ -135,14 +141,14 @@ The framework prints `sim_tick` on the top bar. A snapshot with
 game master puts `GM` at the right edge. It keeps a result
 block, keeps a fixed Affordances pane to the right of the map,
 and keeps the cargo pane one column to the right of that.
-Kick, destroy, create, and terrain are a second list, flush to
-the right edge of the curses screen, on the row under the status
-bar. That list has no title. Pause and unpause stay in the
-Affordances pane. A snapshot with `PROTO_VIEW_PAUSE_GM` set
-draws those two words on the second list instead. The pipe
-still prints the second list inside the affordances block, and
-in that case pause and unpause follow terrain and precede
-pickup and drop.
+Kick, destroy, create, terrain, trace, and target are a second
+list, flush to the right edge of the curses screen, on the row
+under the status bar. That list has no title. Pause and unpause
+stay in the Affordances pane. A snapshot with `PROTO_VIEW_PAUSE_GM`
+set draws those two words on the second list instead, after
+trace and target. The pipe still prints the second list inside
+the affordances block, and in that case pause and unpause follow
+trace and target and precede pickup and drop.
 Each snapshot clears the affordance pane and
 draws this account's affordance set. That set follows the name
 table: `proto_view_affords`, then each actor, each action, and
@@ -156,7 +162,10 @@ A deposit target uses the same shape. With the sample file it is
 `j <cargo name> (x,y)`. The name comes from
 the cargo array, or the decimal id when that id is absent. The
 cell is the hall cell, for display. There can be more than one
-deposit line. Kick and destroy are one word each. A create
+deposit line. Kick and destroy are one word each. Trace and target are one
+word each. With the sample file those lines are `F1 trace` and
+`F2 target`. A result for those ids reads `trace` or `target`
+and the result word. A create
 line is the key, the designation, and a fixed name: `c 10 deer`
 or `c 20 hall`. A terrain line is the key, the terrain id, and
 a fixed name: `t 1 water`, `t 2 coast`, `t 3 plains`,
