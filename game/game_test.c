@@ -514,7 +514,9 @@ static int bare_action(uint16_t id)
 	return id == (uint16_t)PROTO_ACTION_PAUSE ||
 	       id == (uint16_t)PROTO_ACTION_UNPAUSE ||
 	       id == (uint16_t)PROTO_ACTION_KICK ||
-	       id == (uint16_t)PROTO_ACTION_DESTROY;
+	       id == (uint16_t)PROTO_ACTION_DESTROY ||
+	       id == (uint16_t)PROTO_ACTION_TRACE_MODE ||
+	       id == (uint16_t)PROTO_ACTION_TRACE_TARGET;
 }
 
 static int afford_delta(uint16_t id, int32_t *dx, int32_t *dy)
@@ -1396,23 +1398,47 @@ static void test_config(void)
 			"QUIT=q\n"
 			"PROTO_ACTION_KICK=UP\n"
 			"PROTO_ACTION_DESTROY=UP\n";
-		const char *samples[2];
-		const char *bads[3];
-		const char *good_what[2];
-		const char *bad_what[3];
+		const char *good_trace =
+			"PROTO_ACTION_W=w\n"
+			"PROTO_ACTION_A=a\n"
+			"PROTO_ACTION_S=s\n"
+			"PROTO_ACTION_D=d\n"
+			"PROTO_ACTION_HARVEST=h\n"
+			"PROTO_ACTION_DEPOSIT=j\n"
+			"QUIT=q\n"
+			"PROTO_ACTION_TRACE_MODE=F1\n"
+			"PROTO_ACTION_TRACE_TARGET=F2\n";
+		const char *bad_trace_key =
+			"PROTO_ACTION_W=w\n"
+			"PROTO_ACTION_A=a\n"
+			"PROTO_ACTION_S=s\n"
+			"PROTO_ACTION_D=d\n"
+			"PROTO_ACTION_HARVEST=h\n"
+			"PROTO_ACTION_DEPOSIT=j\n"
+			"QUIT=q\n"
+			"PROTO_ACTION_KICK=F1\n"
+			"PROTO_ACTION_TRACE_MODE=F1\n";
+		const char *samples[3];
+		const char *bads[4];
+		const char *good_what[3];
+		const char *bad_what[4];
 		int s;
 
 		samples[0] = need;
 		samples[1] = good_named;
+		samples[2] = good_trace;
 		good_what[0] = "file without CURSOR_* loads";
 		good_what[1] = "config value F1 loads";
+		good_what[2] = "trace binds load";
 		bads[0] = bad_f13;
 		bads[1] = bad_up;
 		bads[2] = bad_twice;
+		bads[3] = bad_trace_key;
 		bad_what[0] = "F13 is bad config";
 		bad_what[1] = "up is bad config";
 		bad_what[2] = "repeated UP is bad config";
-		for (s = 0; s < 2; s++) {
+		bad_what[3] = "trace and kick on F1 is bad config";
+		for (s = 0; s < 3; s++) {
 			char good_path[] = "/tmp/client-conf-XXXXXX";
 			char *av[12];
 			int gfd;
@@ -1452,7 +1478,7 @@ static void test_config(void)
 			check(strstr(cap.err, "bad config") == NULL, good_what[s]);
 			check(strstr(cap.err, "cannot read config") == NULL, good_what[s]);
 		}
-		for (s = 0; s < 3; s++) {
+		for (s = 0; s < 4; s++) {
 			char bad_path[] = "/tmp/client-conf-XXXXXX";
 			char err[160];
 			char *av[12];
@@ -2498,7 +2524,7 @@ static void test_web_session(int kind)
 	} else if (kind == 16) {
 		struct proto_map_object objs[13];
 		uint32_t terrain[10][10];
-		uint16_t ids[6];
+		uint16_t ids[8];
 		uint64_t name_ids[2];
 		const char *name_text[2];
 		uint32_t i;
@@ -2509,6 +2535,8 @@ static void test_web_session(int kind)
 		ids[3] = (uint16_t)PROTO_ACTION_D;
 		ids[4] = (uint16_t)PROTO_ACTION_CREATE;
 		ids[5] = (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
+		ids[6] = (uint16_t)PROTO_ACTION_TRACE_MODE;
+		ids[7] = (uint16_t)PROTO_ACTION_TRACE_TARGET;
 		fill_plains(terrain);
 		terrain[0][0] = PROTO_TERRAIN_WATER;
 		terrain[0][1] = PROTO_TERRAIN_COAST;
@@ -2524,7 +2552,7 @@ static void test_web_session(int kind)
 		name_ids[1] = 3;
 		name_text[0] = "deer";
 		name_text[1] = "stone";
-		write_ruleset5(game_fd, 1, 42, terrain, objs, 13, ids, 6,
+		write_ruleset5(game_fd, 1, 42, terrain, objs, 13, ids, 8,
 			       name_ids, name_text, 2, NULL, 0, 0);
 	} else if (kind == 17 || kind == 18) {
 		struct proto_map_object objs[1];
@@ -2612,6 +2640,8 @@ static void test_web_session(int kind)
 			     "t 3 plains\n"
 			     "t 4 forest\n"
 			     "t 5 mountain\n"
+			     "F1 trace\n"
+			     "F2 target\n"
 			     "results\ncargo:\nempty\n");
 		check(k > 0 && n + (size_t)k < sizeof expect, "ruleset5 expect tail");
 		n += (size_t)k;
@@ -3256,6 +3286,40 @@ static int socket_quiet(int fd)
 	return 0;
 }
 
+/* Read stderr until it stays idle, so a later prompt is new. */
+static int settle_err(int fd, struct captured *cap)
+{
+	for (;;) {
+		struct pollfd pfd;
+		ssize_t got;
+		int rc;
+
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		rc = poll(&pfd, 1, 150);
+		if (rc == 0)
+			return 0;
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (cap->err_n + 1 >= sizeof cap->err)
+			return -1;
+		got = read(fd, cap->err + cap->err_n, sizeof cap->err - 1 - cap->err_n);
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (got == 0)
+			return -1;
+		cap->err_n += (size_t)got;
+		cap->err[cap->err_n] = '\0';
+	}
+}
+
 /* Keys that are not afforded must not become a command. Give the
  * input thread time to read them before checking the socket.
  */
@@ -3313,6 +3377,12 @@ static void check_transcript(const struct captured *cap, const char *body,
  * 10 binds kick to F5. The function key sends nothing. Up and
  * Enter then send kick for the cell above the player. 11 has two
  * deer. h sends nothing. Up and Enter send harvest for that cell.
+ * 19 binds trace mode to F1 and trace target to F2. The first
+ * snapshot is paused and lists both. F1 alone sends nothing.
+ * F1, a digit 0, 1, or 2, and Enter send trace mode with x 0,
+ * y 0, and that value. F1 and 3, F1 and Enter, and F2 and 0
+ * send nothing. F2 and 1001 send trace target. A later snapshot
+ * that omits both, then F1 and 1 and Enter, sends nothing.
  */
 static void test_play(int kind)
 {
@@ -3380,17 +3450,27 @@ static void test_play(int kind)
 	av[8] = "alpha";
 	av[9] = NULL;
 	setenv("GAME_HOME", home, 1);
-	if (kind == 10) {
-		const char *conf =
-			"PROTO_ACTION_W=w\n"
-			"PROTO_ACTION_A=a\n"
-			"PROTO_ACTION_S=s\n"
-			"PROTO_ACTION_D=d\n"
-			"PROTO_ACTION_HARVEST=h\n"
-			"PROTO_ACTION_DEPOSIT=j\n"
-			"QUIT=q\n"
-			"PROTO_ACTION_KICK=F5\n"
-			"SAY=m\n";
+	if (kind == 10 || kind == 19) {
+		const char *conf = kind == 10
+			? "PROTO_ACTION_W=w\n"
+			  "PROTO_ACTION_A=a\n"
+			  "PROTO_ACTION_S=s\n"
+			  "PROTO_ACTION_D=d\n"
+			  "PROTO_ACTION_HARVEST=h\n"
+			  "PROTO_ACTION_DEPOSIT=j\n"
+			  "QUIT=q\n"
+			  "PROTO_ACTION_KICK=F5\n"
+			  "SAY=m\n"
+			: "PROTO_ACTION_W=w\n"
+			  "PROTO_ACTION_A=a\n"
+			  "PROTO_ACTION_S=s\n"
+			  "PROTO_ACTION_D=d\n"
+			  "PROTO_ACTION_HARVEST=h\n"
+			  "PROTO_ACTION_DEPOSIT=j\n"
+			  "QUIT=q\n"
+			  "PROTO_ACTION_TRACE_MODE=F1\n"
+			  "PROTO_ACTION_TRACE_TARGET=F2\n"
+			  "SAY=m\n";
 		int cfd = mkstemp(conf_path);
 		ssize_t wrote;
 
@@ -3489,6 +3569,17 @@ static void test_play(int kind)
 
 		ids[0] = (uint16_t)PROTO_ACTION_KICK;
 		write_plains(game_fd, 1, 1, 1, 0, -1, ids, 1);
+	} else if (kind == 19) {
+		struct proto_map_object objs[1];
+		uint32_t terrain[10][10];
+		uint16_t ids[2];
+
+		fill_plains(terrain);
+		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		ids[0] = (uint16_t)PROTO_ACTION_TRACE_MODE;
+		ids[1] = (uint16_t)PROTO_ACTION_TRACE_TARGET;
+		write_ruleset5(game_fd, 1, 1, terrain, objs, 1, ids, 2, NULL, NULL, 0,
+			       NULL, 0, (uint32_t)PROTO_VIEW_PAUSED);
 	} else if (kind == 11) {
 		struct proto_map_object objs[3];
 		uint32_t terrain[10][10];
@@ -3548,6 +3639,73 @@ static void test_play(int kind)
 		finished = 1;
 		check(cap.status == 0, "play aim exits 0");
 		check(strstr(cap.err, "game: view failed\n") == NULL, "play aim stays up");
+		goto done;
+	}
+	if (kind == 19) {
+		int prompts;
+
+		if (write_fd_all(master, "\033OP") != 0 || !stayed_quiet(game_fd, 120)) {
+			check(0, "play trace F1 alone");
+			goto done;
+		}
+		if (write_fd_all(master, "\033OP0\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play trace mode 0");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_TRACE_MODE, 0);
+		if (write_fd_all(master, "\033OP1\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play trace mode 1");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_TRACE_MODE, 1);
+		if (write_fd_all(master, "\033OP2\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play trace mode 2");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_TRACE_MODE, 2);
+		if (write_fd_all(master, "\033OP3\n") != 0 || !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\033OP\n") != 0 || !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\033OQ0\n") != 0 || !stayed_quiet(game_fd, 120)) {
+			check(0, "play trace rejects");
+			goto done;
+		}
+		if (write_fd_all(master, "\033OQ1001\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play trace target");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_TRACE_TARGET, 1001);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play trace settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		write_plains(game_fd, 2, 2, 1, 0, -1, NULL, 0);
+		if (wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    write_fd_all(master, "\033OP1\n") != 0 || !stayed_quiet(game_fd, 120)) {
+			check(0, "play trace absent");
+			goto done;
+		}
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play trace quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play trace client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play trace closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play trace child");
+		finished = 1;
+		check(cap.status == 0, "play trace exits 0");
+		check(strstr(cap.err, "game: view failed\n") == NULL, "play trace stays up");
 		goto done;
 	}
 	if (kind == 9) {
@@ -4075,6 +4233,7 @@ int main(int argc, char **argv)
 	test_play(9);
 	test_play(10);
 	test_play(11);
+	test_play(19);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

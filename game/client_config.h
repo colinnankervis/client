@@ -1,12 +1,13 @@
 /* Key bindings loaded from the client config.
  *
- * by_action is indexed by the PROTO_ACTION_* value. A zero byte and
- * a zero code means that action has no key. Each bind is one byte
- * or one named key, not both. Codes are UP, DOWN, LEFT, RIGHT,
- * ENTER, and F1 through F12. quit and say are the client's own
- * keys. They are not protocol actions. The four cursor keys are
- * optional. A file that leaves one unset still uses that arrow
- * when the word is not already bound.
+ * by_action is indexed by the PROTO_ACTION_* value. Its length is
+ * one past PROTO_ACTION_TRACE_TARGET. A zero byte and a zero code
+ * means that action has no key. Each bind is one byte or one named
+ * key, not both. Codes are UP, DOWN, LEFT, RIGHT, ENTER, and F1
+ * through F12. CLIENT_KEY_F12 is that last function-key code.
+ * quit and say are the client's own keys. They are not protocol
+ * actions. The four cursor keys are optional. A file that leaves
+ * one unset still uses that arrow when the word is not already bound.
  */
 
 #ifndef GAME_CLIENT_CONFIG_H
@@ -20,9 +21,10 @@ enum {
 	CLIENT_KEY_RIGHT = 4,
 	CLIENT_KEY_ENTER = 5,
 	CLIENT_KEY_F1 = 6,
-	CLIENT_KEY_F12 = 17,
-	CLIENT_BIND_COUNT = 17
+	CLIENT_KEY_F12 = 17
 };
+
+enum { CLIENT_BIND_COUNT = 19 };
 
 struct client_key {
 	unsigned char byte;

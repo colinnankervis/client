@@ -13,7 +13,8 @@
  * affordances. Key characters come from the config file. The sample
  * binds w a s d h b, and q quits. k, x, c, t, g, and o are the
  * edit keys. p pauses and u unpauses when the server offers them.
- * Those two words stay in the Affordances pane unless the snapshot
+ * F1 sets the trace mode and F2 sets the trace target.
+ * Pause and unpause stay in the Affordances pane unless the snapshot
  * sets PROTO_VIEW_PAUSE_GM, which puts them on the game-master list.
  * Enter, from SAY in client.conf, edits a line on the > prompt. The
  * result pane shows the name on the say frame. This client sends
@@ -24,7 +25,9 @@
  * this account's object when agent_mark is 1.
  * A bind is one byte or a word: UP, DOWN, LEFT, RIGHT, ENTER, or
  * F1 through F12. The highlight comes up after a command that
- * needs a cell, and it starts on the player. An id with no linked
+ * needs a cell, and it starts on the player. Trace mode and
+ * trace target collect digits and leave the highlight down.
+ * An id with no linked
  * presentation
  * fails the view. Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
@@ -64,7 +67,7 @@ struct client_binds client_binds;
 
 _Static_assert(PROTO_TOKEN_BYTES == 32, "raw key is 32 bytes");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "wire is little-endian");
-_Static_assert(PROTO_ACTION_DROP + 1u == CLIENT_BIND_COUNT,
+_Static_assert(PROTO_ACTION_TRACE_TARGET + 1u == CLIENT_BIND_COUNT,
 	       "bind table covers every action id");
 _Static_assert(CLIENT_KEY_F1 + 11 == CLIENT_KEY_F12,
 	       "F1 through F12 are contiguous");
@@ -2126,9 +2129,11 @@ static int append_field_lines(const struct view_image *view, char lines[][AFFORD
 	return n;
 }
 
-/* Kick, destroy, create, and terrain. A game master is the only
- * account that receives these rows. Pause and unpause join this
- * list when the snapshot says the pause switch is gm.
+/* Kick, destroy, create, terrain, trace, and target. A game
+ * master is the only account that receives these rows. Pause
+ * and unpause join this list when the snapshot says the pause
+ * switch is gm. Trace and target are one word each. The marker
+ * target is not printed.
  */
 static int format_gm_affordances(const struct view_image *view, char lines[][AFFORD_TEXT], int cap)
 {
@@ -2145,6 +2150,12 @@ static int format_gm_affordances(const struct view_image *view, char lines[][AFF
 				client_binds.by_action[PROTO_ACTION_CREATE], lines, cap, n);
 	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN,
 				client_binds.by_action[PROTO_ACTION_MODIFY_TERRAIN], lines, cap, n);
+	if (afford_row(view, (uint16_t)PROTO_ACTION_TRACE_MODE) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_TRACE_MODE], "trace", lines,
+				cap, n);
+	if (afford_row(view, (uint16_t)PROTO_ACTION_TRACE_TARGET) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_TRACE_TARGET], "target",
+				lines, cap, n);
 	if (pause_on_gm_list(view))
 		n = append_pause_lines(view, lines, cap, n);
 	return n;
@@ -2226,9 +2237,10 @@ static int player_cell(const struct view_image *view, uint64_t account, int32_t 
 }
 
 /* Harvest and pickup stay live only while several targets are
- * published. Kick, destroy, drop, create, and terrain stay live
- * while the action id is still offered. command_allowed is the
- * wrong test for harvest: it is true only for one target.
+ * published. Kick, destroy, drop, create, terrain, trace, and
+ * target stay live while the action id is still offered.
+ * command_allowed is the wrong test for harvest: it is true
+ * only for one target.
  */
 static int aim_still(const struct view_image *view, uint16_t id)
 {
@@ -2509,6 +2521,10 @@ static const char *action_label(uint16_t id, char *tmp, size_t n)
 		return "pickup";
 	if (id == PROTO_ACTION_DROP)
 		return "drop";
+	if (id == PROTO_ACTION_TRACE_MODE)
+		return "trace";
+	if (id == PROTO_ACTION_TRACE_TARGET)
+		return "target";
 	snprintf(tmp, n, "action %u", (unsigned)id);
 	return tmp;
 }
@@ -3086,6 +3102,16 @@ static void format_prompt(char *dst, size_t cap, uint16_t action, uint64_t value
 			snprintf(dst, cap, "terrain %llu", (unsigned long long)value);
 		else
 			snprintf(dst, cap, "terrain");
+	} else if (action == (uint16_t)PROTO_ACTION_TRACE_MODE) {
+		if (digits != 0)
+			snprintf(dst, cap, "trace %llu", (unsigned long long)value);
+		else
+			snprintf(dst, cap, "trace");
+	} else if (action == (uint16_t)PROTO_ACTION_TRACE_TARGET) {
+		if (digits != 0)
+			snprintf(dst, cap, "target %llu", (unsigned long long)value);
+		else
+			snprintf(dst, cap, "target");
 	}
 }
 
@@ -3329,9 +3355,21 @@ static int confirm_aim(struct play_state *st)
 	return queued;
 }
 
+/* TRACE_MODE accepts 0, 1, and 2. TRACE_TARGET accepts a nonzero id. */
+static int trace_value_ok(uint16_t id, uint64_t value)
+{
+	if (id == (uint16_t)PROTO_ACTION_TRACE_MODE)
+		return value <= 2ull;
+	if (id == (uint16_t)PROTO_ACTION_TRACE_TARGET)
+		return value != 0;
+	return 0;
+}
+
 /* 1 when the command was queued. The caller holds st->mu.
  * The previous wait ends first. A command that needs a cell
  * raises the highlight on the player and sends nothing yet.
+ * Trace mode and trace target collect digits and leave the
+ * highlight down.
  */
 static int start_command(struct play_state *st, uint16_t id)
 {
@@ -3339,6 +3377,19 @@ static int start_command(struct play_state *st, uint16_t id)
 	uint64_t ignore = 0;
 
 	drop_wait(st);
+	if (id == (uint16_t)PROTO_ACTION_TRACE_MODE ||
+	    id == (uint16_t)PROTO_ACTION_TRACE_TARGET) {
+		if (afford_row(&st->shown, id) == NULL)
+			return 0;
+		st->arg_action = id;
+		st->arg_value = 0;
+		st->arg_digits = 0;
+		st->aim_action = 0;
+		st->cursor_live = 0;
+		st->tick++;
+		pthread_cond_broadcast(&st->cv);
+		return 0;
+	}
 	if (id == (uint16_t)PROTO_ACTION_CREATE ||
 	    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
 		st->arg_action = id;
@@ -3714,9 +3765,17 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		return 0;
 	}
 	if (st->arg_action != 0 && code == CLIENT_KEY_ENTER) {
-		if (st->arg_digits > 0 &&
-		    afford_entity(&st->shown, st->arg_action, st->arg_value, NULL, NULL))
+		if (st->arg_action == (uint16_t)PROTO_ACTION_TRACE_MODE ||
+		    st->arg_action == (uint16_t)PROTO_ACTION_TRACE_TARGET) {
+			if (st->arg_digits > 0 &&
+			    trace_value_ok(st->arg_action, st->arg_value) &&
+			    afford_row(&st->shown, st->arg_action) != NULL)
+				queued = queue_action(st, st->arg_action, st->arg_value);
+		} else if (st->arg_digits > 0 &&
+			   afford_entity(&st->shown, st->arg_action, st->arg_value, NULL,
+					 NULL)) {
 			queued = queue_action(st, st->arg_action, st->arg_value);
+		}
 		drop_wait(st);
 		pthread_mutex_unlock(&st->mu);
 		if (queued)
@@ -3977,7 +4036,9 @@ static void close_play_fd(struct play_state *st)
 
 /* 1 when this command should be written. Movement, a single
  * harvest, and deposit keep x and y at 0. The cursor cell is
- * the kick, destroy, drop, create, and terrain cell.
+ * the kick, destroy, drop, create, and terrain cell. Trace mode
+ * and trace target keep x and y at 0 and put the typed value
+ * in target_id.
  */
 static int aim_command(const struct view_image *live, uint16_t id, uint64_t typed,
 		      int32_t cx, int32_t cy, uint64_t selected, int32_t *x, int32_t *y,
@@ -4045,6 +4106,13 @@ static int aim_command(const struct view_image *live, uint16_t id, uint64_t type
 	if (id == (uint16_t)PROTO_ACTION_PAUSE || id == (uint16_t)PROTO_ACTION_UNPAUSE) {
 		if (!command_allowed(live, id))
 			return 0;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_TRACE_MODE ||
+	    id == (uint16_t)PROTO_ACTION_TRACE_TARGET) {
+		if (!command_allowed(live, id) || !trace_value_ok(id, typed))
+			return 0;
+		*target = typed;
 		return 1;
 	}
 	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY) {
@@ -4497,8 +4565,9 @@ static int password_text_ok(const char *text)
  * this client's keys. ENTER and LEAVE may be omitted. A line
  * still named PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored.
  * The six movement and cargo actions and QUIT are required. Kick,
- * destroy, create, terrain, pickup, drop, pause, and unpause
- * may be omitted. SAY and the cursor names may be omitted. A
+ * destroy, create, terrain, pickup, drop, pause, unpause, trace
+ * mode, and trace target may be omitted. SAY and the cursor names
+ * may be omitted. A
  * value is one byte or one of UP, DOWN, LEFT, RIGHT, ENTER, and
  * F1 through F12. A byte or a word used twice is a bad file.
  */
@@ -4525,6 +4594,8 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_DROP", (int)PROTO_ACTION_DROP, 0 },
 	{ "PROTO_ACTION_PAUSE", (int)PROTO_ACTION_PAUSE, 0 },
 	{ "PROTO_ACTION_UNPAUSE", (int)PROTO_ACTION_UNPAUSE, 0 },
+	{ "PROTO_ACTION_TRACE_MODE", (int)PROTO_ACTION_TRACE_MODE, 0 },
+	{ "PROTO_ACTION_TRACE_TARGET", (int)PROTO_ACTION_TRACE_TARGET, 0 },
 	{ "QUIT", -1, 1 },
 	{ "SAY", -2, 0 },
 	{ "CURSOR_UP", -3, 0 },
