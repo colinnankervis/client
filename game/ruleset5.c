@@ -1,10 +1,14 @@
 /* ruleset5. A 10 by 10 grid. A cell shows terrain unless an
- * entity stands on it. A player's letter is fixed by account id:
- * account 1 is a and account 26 is z. Any other account is @.
- * Designation 10 is D and designation 20 is H. Command characters
- * come from the client config.
- * The only
- * exported symbol is client_ruleset5_export.
+ * entity stands on it. The five terrain types stay distinct.
+ * Water draws ~ and mountain draws ^. Coast, plains, and forest
+ * draw a space for now. A player's letter is fixed
+ * by account id: account 1 is a and account 26 is z. Any other
+ * account is @. An agent body, agent_mark 1 with actor_id at
+ * or above PROTO_AGENT_ACTOR_BASE, is A through Z from the raw
+ * id, and @ when that raw id is 0 or above 26. Designation 10
+ * is &, designation 20 is #, and designation 11 is {. Anything
+ * else is ?. Command characters come from the client config.
+ * The only exported symbol is client_ruleset5_export.
  * docs/architecture/ruleset.md.
  */
 
@@ -52,12 +56,32 @@ static char player_glyph(uint64_t object_id)
 	return (char)('a' + (int)(account - 1u));
 }
 
-/* Earlier letters cover later ones. @ is past z, so it loses to a letter. */
-static int glyph_rank(char glyph)
+/* Earlier letters cover later ones. @ sits past Z or z, so a letter wins. */
+static int glyph_rank(char glyph, char first)
 {
-	if (glyph >= 'a' && glyph <= 'z')
-		return (int)(glyph - 'a');
+	if (glyph >= first && glyph <= (char)(first + 25))
+		return (int)(glyph - first);
 	return 26;
+}
+
+/* Raw agent id 1 is A and raw id 26 is Z. The actor id is the
+ * protocol base plus that raw id.
+ */
+static int is_agent_body(const struct proto_map_object *obj)
+{
+	return obj->agent_mark == 1 && obj->actor_id >= PROTO_AGENT_ACTOR_BASE;
+}
+
+static char agent_glyph(uint64_t actor_id)
+{
+	uint64_t raw;
+
+	if (actor_id < PROTO_AGENT_ACTOR_BASE)
+		return '@';
+	raw = actor_id - PROTO_AGENT_ACTOR_BASE;
+	if (raw < 1u || raw > 26u)
+		return '@';
+	return (char)('A' + (int)(raw - 1u));
 }
 
 /* Every pair (x, y) for x and y in 0..9, once each. Terrain is
@@ -101,11 +125,11 @@ static char terrain_glyph(uint32_t terrain)
 	if (terrain == PROTO_TERRAIN_WATER)
 		return '~';
 	if (terrain == PROTO_TERRAIN_COAST)
-		return '.';
+		return ' ';
 	if (terrain == PROTO_TERRAIN_PLAINS)
 		return ' ';
 	if (terrain == PROTO_TERRAIN_FOREST)
-		return ':';
+		return ' ';
 	if (terrain == PROTO_TERRAIN_MOUNTAIN)
 		return '^';
 	return '?';
@@ -122,12 +146,14 @@ static char terrain_at(const struct view_image *view, int32_t x, int32_t y)
 	return '?';
 }
 
-/* A player covers a deer, a hall, and anything else. The earliest
- * letter on the cell wins. Up is +y, so y 9 is the first row.
+/* A player letter covers the cell. An agent letter is next. Then
+ * a deer, a hall, meat, and any other object. The earliest letter
+ * of each alphabet wins. Up is +y, so y 9 is the first row.
  */
 static char ruleset5_glyph(const struct view_image *view, int32_t x, int32_t y)
 {
-	char best = 0;
+	char best_player = 0;
+	char best_agent = 0;
 	int deer = 0;
 	int hall = 0;
 	int meat = 0;
@@ -142,8 +168,16 @@ static char ruleset5_glyph(const struct view_image *view, int32_t x, int32_t y)
 			continue;
 		if (is_player(obj)) {
 			glyph = player_glyph(obj->object_id);
-			if (best == 0 || glyph_rank(glyph) < glyph_rank(best))
-				best = glyph;
+			if (best_player == 0 ||
+			    glyph_rank(glyph, 'a') < glyph_rank(best_player, 'a'))
+				best_player = glyph;
+			continue;
+		}
+		if (is_agent_body(obj)) {
+			glyph = agent_glyph(obj->actor_id);
+			if (best_agent == 0 ||
+			    glyph_rank(glyph, 'A') < glyph_rank(best_agent, 'A'))
+				best_agent = glyph;
 			continue;
 		}
 		if (obj->designation_id == RULESET5_KIND_DEER)
@@ -155,14 +189,16 @@ static char ruleset5_glyph(const struct view_image *view, int32_t x, int32_t y)
 		else
 			other = 1;
 	}
-	if (best != 0)
-		return best;
+	if (best_player != 0)
+		return best_player;
+	if (best_agent != 0)
+		return best_agent;
 	if (deer)
-		return 'D';
+		return '&';
 	if (hall)
-		return 'H';
+		return '#';
 	if (meat)
-		return 'M';
+		return '{';
 	if (other)
 		return '?';
 	return terrain_at(view, x, y);

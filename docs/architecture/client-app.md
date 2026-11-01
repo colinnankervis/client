@@ -444,11 +444,16 @@ account name stays in the logs.
 The map is the 10 by 10 grid from `game/ruleset5.c`. Row numbers
 and the column axis are not drawn. Terrain comes
 from `proto_map_cell.material_id`, which is `terrain_id` on this
-ruleset: `~` water, `.` coast, a space for plains, `:` forest,
-`^` mountain. Entities cover the terrain. Designation 10 is
-`D`. Designation 20 is `H`.
+ruleset. The five terrain types stay distinct: water, coast,
+plains, forest, and mountain. Water draws `~` and mountain
+draws `^`. Coast, plains, and forest draw a space for now.
+Entities cover the terrain. Designation 10 is
+`&`. Designation 20 is `#`. Designation 11 is `{`.
 A player's letter is fixed by account id. Account 1 is `a` and
-account 26 is `z`. Any other account is `@`. Any other object is `?`. The name table after
+account 26 is `z`. Any other account is `@`. An agent body,
+`agent_mark` 1 with `actor_id` at or above `PROTO_AGENT_ACTOR_BASE`,
+is `A` through `Z` from the raw id, and `@` when that raw id is 0
+or above 26. Any other object is `?`. The name table after
 the object list names positioned entities. Harvest uses the one
 published harvest entity as `target_id`. Deposit uses the selected
 cargo id. Movement still sends target 1.
