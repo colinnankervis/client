@@ -2522,7 +2522,7 @@ static void test_web_session(int kind)
 		write_view_msg(game_fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC,
 			       &acts, sizeof acts);
 	} else if (kind == 16) {
-		struct proto_map_object objs[13];
+		struct proto_map_object objs[20];
 		uint32_t terrain[10][10];
 		uint16_t ids[8];
 		uint64_t name_ids[2];
@@ -2545,14 +2545,35 @@ static void test_web_session(int kind)
 		put_entity(&objs[0], 1, 5, 0, 99);
 		put_entity(&objs[1], 2, 6, 0, 20);
 		put_entity(&objs[2], 3, 7, 0, 4);
-		for (i = 0; i < 10; i++)
+		for (i = 0; i < 10; i++) {
 			put_entity(&objs[3 + i], PROTO_PLAYER_OBJECT_BASE + (i + 1),
 				   (int32_t)i, 1, 30);
+			objs[3 + i].agent_mark = 1;
+			objs[3 + i].actor_id = (uint64_t)(i + 1);
+		}
+		put_entity(&objs[13], 10, 0, 2, 30);
+		objs[13].agent_mark = 1;
+		objs[13].actor_id = PROTO_AGENT_ACTOR_BASE + 1;
+		put_entity(&objs[14], 11, 1, 2, 30);
+		objs[14].agent_mark = 1;
+		objs[14].actor_id = PROTO_AGENT_ACTOR_BASE + 26;
+		put_entity(&objs[15], 12, 2, 2, 30);
+		objs[15].agent_mark = 1;
+		objs[15].actor_id = PROTO_AGENT_ACTOR_BASE;
+		put_entity(&objs[16], 13, 3, 2, 30);
+		objs[16].agent_mark = 1;
+		objs[16].actor_id = PROTO_AGENT_ACTOR_BASE + 27;
+		put_entity(&objs[17], 14, 4, 2, 10);
+		objs[17].agent_mark = 1;
+		objs[17].actor_id = PROTO_AGENT_ACTOR_BASE + 2;
+		put_entity(&objs[18], 15, 5, 2, 10);
+		objs[18].actor_id = PROTO_AGENT_ACTOR_BASE + 1;
+		put_entity(&objs[19], 16, 6, 2, 11);
 		name_ids[0] = 1;
 		name_ids[1] = 3;
 		name_text[0] = "deer";
 		name_text[1] = "stone";
-		write_ruleset5(game_fd, 1, 42, terrain, objs, 13, ids, 8,
+		write_ruleset5(game_fd, 1, 42, terrain, objs, 20, ids, 8,
 			       name_ids, name_text, 2, NULL, 0, 0);
 	} else if (kind == 17 || kind == 18) {
 		struct proto_map_object objs[1];
@@ -2611,13 +2632,20 @@ static void test_web_session(int kind)
 			memset(glyphs, ' ', sizeof glyphs);
 			if (y == 1)
 				memcpy(glyphs, "abcdefghij", 10);
+			if (y == 2) {
+				glyphs[0] = 'A';
+				glyphs[1] = 'Z';
+				glyphs[2] = '@';
+				glyphs[3] = '@';
+				glyphs[4] = 'B';
+				glyphs[5] = '&';
+				glyphs[6] = '{';
+			}
 			if (y == 0) {
 				glyphs[0] = '~';
-				glyphs[1] = '.';
-				glyphs[3] = ':';
 				glyphs[4] = '^';
 				glyphs[5] = '?';
-				glyphs[6] = 'H';
+				glyphs[6] = '#';
 				glyphs[7] = '?';
 			}
 			memcpy(row, glyphs, 10);
@@ -3760,7 +3788,7 @@ static void test_play(int kind)
 		hall_row = strstr(hall_grid, "~h^");
 		check(hall_row != NULL, "play ruleset5 hall row");
 		if (hall_row != NULL)
-			hall_row[2] = 'H';
+			hall_row[2] = '#';
 		if (write_fd_all(master, "rAj") != 0 ||
 		    !stayed_quiet(game_fd, 120) ||
 		    write_fd_all(master, "a") != 0 ||
@@ -3909,7 +3937,7 @@ static void test_play(int kind)
 		check(cap.status == 0, "play ruleset5 exits 0");
 		check_transcript(&cap, transcript, "play ruleset5 transcript");
 		check(strstr(cap.out, "~h^") != NULL, "play ruleset5 glyph stayed");
-		check(strstr(cap.out, "~hH") != NULL, "play ruleset5 hall glyph");
+		check(strstr(cap.out, "~h#") != NULL, "play ruleset5 hall glyph");
 		check(strstr(cap.err, "game: view failed\n") == NULL,
 		      "play ruleset5 stays up");
 		goto done;

@@ -65,14 +65,19 @@ ruleset5
 `client_ruleset5_export` returns the presentation for snapshot id 5.
 The picture is the 10 by 10 grid, with y 9 on the top row. The
 row numbers and the column axis are not drawn. The
-cell's `material_id` is `terrain_id`. 1 is `~` (water), 2 is `.`
-(coast), 3 is a space (plains),
-4 is `:` (forest), and 5 is `^` (mountain). An entity covers the
+cell's `material_id` is `terrain_id`. The five types stay
+distinct: 1 water, 2 coast, 3 plains, 4 forest, and 5 mountain.
+Water draws `~` and mountain draws `^`. Coast, plains, and
+forest draw a space for now. An entity covers the
 terrain. Players are objects at or above `PROTO_PLAYER_OBJECT_BASE`.
 The account id is that object id minus the base. Account 1 is `a`
 and account 26 is `z`. Any other account is `@`. The letter stays
-with the account. Designation
-10 is `D`. Designation 20 is `H`. Anything else is `?`.
+with the account. An object with `agent_mark` 1 and `actor_id` at
+or above `PROTO_AGENT_ACTOR_BASE` is an uppercase letter. The raw
+id is that actor id minus the base. Raw 1 is `A` and raw 26 is `Z`.
+Raw 0 or above 26 is `@`. A player letter covers that cell.
+Designation 10 is `&`. Designation 20 is `#`. Designation 11 is
+`{`. Anything else is `?`.
 Command characters come from the key file. The names are the
 protocol symbols. `QUIT` is the client's own key. The sample
 `client.conf` binds `PROTO_ACTION_W` to `w` (north),
