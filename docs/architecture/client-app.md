@@ -450,10 +450,11 @@ draws `^`. Coast, plains, and forest draw a space for now.
 Entities cover the terrain. Designation 10 is
 `&`. Designation 20 is `#`. Designation 11 is `{`.
 A player's letter is fixed by account id. Account 1 is `a` and
-account 26 is `z`. Any other account is `@`. An agent body,
-`agent_mark` 1 with `actor_id` at or above `PROTO_AGENT_ACTOR_BASE`,
-is `A` through `Z` from the raw id, and `@` when that raw id is 0
-or above 26. Any other object is `?`. The name table after
+account 26 is `z`. Any other account is `@`. An agent body is
+drawn before that test. Its object id is the player base plus its
+actor id, `agent_mark` is 1, and `actor_id` is at or above
+`PROTO_AGENT_ACTOR_BASE`. The letter is `A` through `Z` from the
+raw id, and `@` when that raw id is 0 or above 26. Any other object is `?`. The name table after
 the object list names positioned entities. Harvest uses the one
 published harvest entity as `target_id`. Deposit uses the selected
 cargo id. Movement still sends target 1.

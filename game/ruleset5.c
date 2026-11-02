@@ -149,6 +149,8 @@ static char terrain_at(const struct view_image *view, int32_t x, int32_t y)
 /* A player letter covers the cell. An agent letter is next. Then
  * a deer, a hall, meat, and any other object. The earliest letter
  * of each alphabet wins. Up is +y, so y 9 is the first row.
+ * An agent entity id is the player base plus the actor id, so the
+ * agent test comes before the player-base test.
  */
 static char ruleset5_glyph(const struct view_image *view, int32_t x, int32_t y)
 {
@@ -166,18 +168,18 @@ static char ruleset5_glyph(const struct view_image *view, int32_t x, int32_t y)
 
 		if (obj->x != x || obj->y != y)
 			continue;
-		if (is_player(obj)) {
-			glyph = player_glyph(obj->object_id);
-			if (best_player == 0 ||
-			    glyph_rank(glyph, 'a') < glyph_rank(best_player, 'a'))
-				best_player = glyph;
-			continue;
-		}
 		if (is_agent_body(obj)) {
 			glyph = agent_glyph(obj->actor_id);
 			if (best_agent == 0 ||
 			    glyph_rank(glyph, 'A') < glyph_rank(best_agent, 'A'))
 				best_agent = glyph;
+			continue;
+		}
+		if (is_player(obj)) {
+			glyph = player_glyph(obj->object_id);
+			if (best_player == 0 ||
+			    glyph_rank(glyph, 'a') < glyph_rank(best_player, 'a'))
+				best_player = glyph;
 			continue;
 		}
 		if (obj->designation_id == RULESET5_KIND_DEER)
