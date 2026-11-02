@@ -2551,7 +2551,8 @@ static void test_web_session(int kind)
 			objs[3 + i].agent_mark = 1;
 			objs[3 + i].actor_id = (uint64_t)(i + 1);
 		}
-		put_entity(&objs[13], 10, 0, 2, 30);
+		put_entity(&objs[13], PROTO_PLAYER_OBJECT_BASE + PROTO_AGENT_ACTOR_BASE + 1,
+			   0, 2, 30);
 		objs[13].agent_mark = 1;
 		objs[13].actor_id = PROTO_AGENT_ACTOR_BASE + 1;
 		put_entity(&objs[14], 11, 1, 2, 30);

@@ -69,13 +69,15 @@ cell's `material_id` is `terrain_id`. The five types stay
 distinct: 1 water, 2 coast, 3 plains, 4 forest, and 5 mountain.
 Water draws `~` and mountain draws `^`. Coast, plains, and
 forest draw a space for now. An entity covers the
-terrain. Players are objects at or above `PROTO_PLAYER_OBJECT_BASE`.
-The account id is that object id minus the base. Account 1 is `a`
-and account 26 is `z`. Any other account is `@`. The letter stays
-with the account. An object with `agent_mark` 1 and `actor_id` at
-or above `PROTO_AGENT_ACTOR_BASE` is an uppercase letter. The raw
-id is that actor id minus the base. Raw 1 is `A` and raw 26 is `Z`.
-Raw 0 or above 26 is `@`. A player letter covers that cell.
+terrain. An agent body is tested first. Its object id is
+`PROTO_PLAYER_OBJECT_BASE` plus its actor id, and `agent_mark` is 1
+with `actor_id` at or above `PROTO_AGENT_ACTOR_BASE`. The raw id is
+that actor id minus the agent base. Raw 1 is `A` and raw 26 is `Z`.
+Raw 0 or above 26 is `@`. A player is an object at or above
+`PROTO_PLAYER_OBJECT_BASE` that is not an agent body. The account
+id is that object id minus the base. Account 1 is `a` and account
+26 is `z`. Any other account is `@`. The letter stays with the
+account. A player letter covers that cell.
 Designation 10 is `&`. Designation 20 is `#`. Designation 11 is
 `{`. Anything else is `?`.
 Command characters come from the key file. The names are the
