@@ -12,17 +12,11 @@
  * docs/architecture/ruleset.md.
  */
 
-#include "game/ruleset5.h"
+#include "rulesets/ruleset5/ruleset5.h"
+#include "rulesets/ruleset5.h"
 #include "game/client_config.h"
 
 #include <string.h>
-
-/* Kind values the ruleset5 simulation publishes. The glyph
- * follows the designation.
- */
-#define RULESET5_KIND_DEER 10u
-#define RULESET5_KIND_HALL 20u
-#define RULESET5_KIND_MEAT 11u
 
 struct text_buf {
 	char *data;

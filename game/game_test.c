@@ -55,12 +55,12 @@ static void set_game_bin(const char *argv0)
 	int n;
 
 	if (slash == NULL)
-		n = snprintf(game_bin, sizeof game_bin, "game");
+		n = snprintf(game_bin, sizeof game_bin, "cclient");
 	else
-		n = snprintf(game_bin, sizeof game_bin, "%.*s/game",
+		n = snprintf(game_bin, sizeof game_bin, "%.*s/cclient",
 			     (int)(slash - argv0), argv0);
 	if (n < 0 || (size_t)n >= sizeof game_bin) {
-		fprintf(stderr, "fail: game path\n");
+		fprintf(stderr, "fail: cclient path\n");
 		exit(1);
 	}
 }
@@ -1212,7 +1212,7 @@ static void test_flags(void)
 	run_args(help, &cap);
 	check(cap.status == 0, "--help exits 0");
 	check(strcmp(cap.out,
-		     "usage: game\n"
+		     "usage: cclient\n"
 		     "   or: game --web ORIGIN\n"
 		     "   or: game --web ORIGIN --username NAME\n"
 		     "   or: game --web ORIGIN --username NAME --password PASS\n"
@@ -1302,7 +1302,7 @@ static void test_config(void)
 
 	run_args(missing, &cap);
 	check(cap.status == 1, "missing --config file exits 1");
-	check(strcmp(cap.err, "game: cannot read config /no/such/client.conf\n") == 0,
+	check(strcmp(cap.err, "cclient: cannot read config /no/such/client.conf\n") == 0,
 	      "missing --config file message");
 	check(cap.out_n == 0, "missing --config file stdout empty");
 
@@ -1310,7 +1310,7 @@ static void test_config(void)
 	run_args(env_missing, &cap);
 	unsetenv("CLIENT_CONFIG");
 	check(cap.status == 1, "missing CLIENT_CONFIG file exits 1");
-	check(strcmp(cap.err, "game: cannot read config /no/such/client.conf\n") == 0,
+	check(strcmp(cap.err, "cclient: cannot read config /no/such/client.conf\n") == 0,
 	      "missing CLIENT_CONFIG file message");
 	check(cap.out_n == 0, "missing CLIENT_CONFIG stdout empty");
 
@@ -1347,7 +1347,7 @@ static void test_config(void)
 	run_args(bad_av, &cap);
 	unsetenv("CLIENT_CONFIG");
 	unlink(path);
-	snprintf(bad_err, sizeof bad_err, "game: bad config %s\n", path);
+	snprintf(bad_err, sizeof bad_err, "cclient: bad config %s\n", path);
 	check(cap.status == 1, "incomplete key file exits 1");
 	check(strcmp(cap.err, bad_err) == 0, "incomplete key file message");
 	check(cap.out_n == 0, "incomplete key file stdout empty");
@@ -1515,7 +1515,7 @@ static void test_config(void)
 			av[11] = NULL;
 			run_args(av, &cap);
 			unlink(bad_path);
-			snprintf(err, sizeof err, "game: bad config %s\n", bad_path);
+			snprintf(err, sizeof err, "cclient: bad config %s\n", bad_path);
 			check(cap.status == 1, bad_what[s]);
 			check(strcmp(cap.err, err) == 0, bad_what[s]);
 		}
@@ -1847,7 +1847,7 @@ static void test_web_down(void)
 	unsetenv("GAME_HOME");
 	check(cap.status == 1, "website down exits 1");
 	check(cap.out_n == 0, "website down stdout");
-	check(strcmp(cap.err, "game: join failed\n") == 0, "website down reason");
+	check(strcmp(cap.err, "cclient: join failed\n") == 0, "website down reason");
 	check_hidden(&cap, "a&b");
 	rmdir(home);
 }
@@ -2027,7 +2027,7 @@ static void test_web_bad_body(int kind)
 	finished = 1;
 	check(cap.status == 1, "bad body exits 1");
 	check(cap.out_n == 0, "bad body stdout empty");
-	check(strcmp(cap.err, "game: bad join response\n") == 0, "bad body reason");
+	check(strcmp(cap.err, "cclient: bad join response\n") == 0, "bad body reason");
 	check_hidden(&cap, hex);
 	check_hidden(&cap, "a&b");
 	check_no_connect(game_l);
@@ -2738,7 +2738,7 @@ static void test_web_session(int kind)
 	} else {
 		check(cap.status == 1, "view failure exits 1");
 		check(strcmp(cap.out, "account 8 game 16\n") == 0, "view failure account");
-		check(strcmp(cap.err, "account 8\ngame: view failed\n") == 0,
+		check(strcmp(cap.err, "account 8\ncclient: view failed\n") == 0,
 		      "view failure reason");
 	}
 	check_hidden(&cap, "a&b");
@@ -2868,15 +2868,15 @@ static const char *list_err(int kind)
 	case 1:
 	case 2:
 	case 4:
-		return "game: no such game\n";
+		return "cclient: no such game\n";
 	case 3:
-		return "game: game name is not unique\n";
+		return "cclient: game name is not unique\n";
 	case 5:
 		return "join denied\n";
 	case 6:
 		return "bad request\n";
 	default:
-		return "game: bad game list\n";
+		return "cclient: bad game list\n";
 	}
 }
 
@@ -3150,7 +3150,7 @@ static void test_web_pick(int kind)
 		finished = 1;
 		check(cap.status == 1, "empty list exits 1");
 		check(cap.out_n == 0, "empty list stdout");
-		check(strcmp(cap.err, "game: no games\n") == 0, "empty list reason");
+		check(strcmp(cap.err, "cclient: no games\n") == 0, "empty list reason");
 		check_hidden(&cap, "a&b");
 		check_no_connect(http_l);
 		check_no_connect(game_l);
@@ -3172,7 +3172,7 @@ static void test_web_pick(int kind)
 			     "1 id 4 name beta\n"
 			     "2 id 16 name alpha\n"
 			     "3 id 20 name gamma\n"
-			     "pick: game: pick a game from the list\n") == 0,
+			     "pick: cclient: pick a game from the list\n") == 0,
 		      "bad pick reason");
 		check_hidden(&cap, "a&b");
 		check_no_connect(http_l);
@@ -3667,7 +3667,7 @@ static void test_play(int kind)
 			check(0, "play aim child");
 		finished = 1;
 		check(cap.status == 0, "play aim exits 0");
-		check(strstr(cap.err, "game: view failed\n") == NULL, "play aim stays up");
+		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play aim stays up");
 		goto done;
 	}
 	if (kind == 19) {
@@ -3734,7 +3734,7 @@ static void test_play(int kind)
 			check(0, "play trace child");
 		finished = 1;
 		check(cap.status == 0, "play trace exits 0");
-		check(strstr(cap.err, "game: view failed\n") == NULL, "play trace stays up");
+		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play trace stays up");
 		goto done;
 	}
 	if (kind == 9) {
@@ -3939,7 +3939,7 @@ static void test_play(int kind)
 		check_transcript(&cap, transcript, "play ruleset5 transcript");
 		check(strstr(cap.out, "~h^") != NULL, "play ruleset5 glyph stayed");
 		check(strstr(cap.out, "~h#") != NULL, "play ruleset5 hall glyph");
-		check(strstr(cap.err, "game: view failed\n") == NULL,
+		check(strstr(cap.err, "cclient: view failed\n") == NULL,
 		      "play ruleset5 stays up");
 		goto done;
 	}
@@ -3988,7 +3988,7 @@ static void test_play(int kind)
 		}
 		check(cap.status == 0, "play push exits 0");
 		check_transcript(&cap, transcript, "play push transcript");
-		check(strstr(cap.err, "game: view failed\n") == NULL,
+		check(strstr(cap.err, "cclient: view failed\n") == NULL,
 		      "play push stays up");
 		goto done;
 	}
@@ -4025,7 +4025,7 @@ static void test_play(int kind)
 			check(0, "play silence end");
 		check(cap.status == 0, "play silence exits 0");
 		check_transcript(&cap, transcript, "play silence transcript");
-		check(strstr(cap.err, "game: view failed\n") == NULL,
+		check(strstr(cap.err, "cclient: view failed\n") == NULL,
 		      "play silence is not a failure");
 		goto done;
 	}
@@ -4044,7 +4044,7 @@ static void test_play(int kind)
 		check_transcript(&cap, transcript, "play full transcript");
 		check(strstr(cap.out, "command refused\n") == NULL,
 		      "play full is not a refusal");
-		check(strstr(cap.err, "game: view failed\n") != NULL,
+		check(strstr(cap.err, "cclient: view failed\n") != NULL,
 		      "play full reason");
 		goto done;
 	}
@@ -4089,7 +4089,7 @@ static void test_play(int kind)
 		}
 		check(cap.status == 0, "play reject exits 0");
 		check_transcript(&cap, transcript, "play reject transcript");
-		check(strstr(cap.err, "game: command refused\n") == NULL,
+		check(strstr(cap.err, "cclient: command refused\n") == NULL,
 		      "play reject stays on stdout");
 		goto done;
 	}
@@ -4278,8 +4278,8 @@ int main(int argc, char **argv)
 	test_web_pick(2);
 	test_web_prompt_login();
 	test_web_prompt_reject("alice!\n", NULL,
-			       "game: username must be 1 to 20 letters or digits\n");
-	test_web_prompt_reject("alice\n", "\n", "game: password is required\n");
+			       "cclient: username must be 1 to 20 letters or digits\n");
+	test_web_prompt_reject("alice\n", "\n", "cclient: password is required\n");
 	{
 		char long_pass[24];
 
@@ -4287,7 +4287,7 @@ int main(int argc, char **argv)
 		long_pass[21] = '\n';
 		long_pass[22] = '\0';
 		test_web_prompt_reject("alice\n", long_pass,
-				       "game: password must be one line of 1 to 20 bytes\n");
+				       "cclient: password must be one line of 1 to 20 bytes\n");
 	}
 	if (failures != 0) {
 		fprintf(stderr, "%d check%s failed\n", failures,

@@ -165,8 +165,8 @@ line to stderr and exit 2. A missing argument to a flag does the same.
 The key file is `--config`, otherwise `CLIENT_CONFIG` when that
 variable is set and not empty, otherwise `./client.conf`. The
 program opens that one path. A missing file prints
-`game: cannot read config PATH` and exits 1. A file that does
-not parse prints `game: bad config PATH` and exits 1. `--help`
+`cclient: cannot read config PATH` and exits 1. A file that does
+not parse prints `cclient: bad config PATH` and exits 1. `--help`
 and `--version` do not open it. A usage error exits 2 before
 the file is opened.
 
@@ -367,7 +367,7 @@ The server is the single point for the account.
 From a terminal, stderr is a terminal. Print the short banner to
 stderr, then the prompt.
 
-    game: ready
+    cclient: ready
     home: /home/user/.game.d
 
 From a pipe, there is no banner and no prompt. Read, run, exit. The
@@ -441,7 +441,7 @@ name is 1 to 20 letters or digits. A longer name, or a name
 with an underscore, sends the typed username instead. The
 account name stays in the logs.
 
-The map is the 10 by 10 grid from `game/ruleset5.c`. Row numbers
+The map is the 10 by 10 grid from `rulesets/ruleset5/ruleset5.c`. Row numbers
 and the column axis are not drawn. Terrain comes
 from `proto_map_cell.material_id`, which is `terrain_id` on this
 ruleset. The five terrain types stay distinct: water, coast,
