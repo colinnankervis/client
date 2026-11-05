@@ -3479,7 +3479,7 @@ static void test_play(int kind)
 	av[8] = "alpha";
 	av[9] = NULL;
 	setenv("GAME_HOME", home, 1);
-	if (kind == 10 || kind == 19) {
+	if (kind == 10 || kind == 19 || kind == 20) {
 		const char *conf = kind == 10
 			? "PROTO_ACTION_W=w\n"
 			  "PROTO_ACTION_A=a\n"
@@ -3490,7 +3490,8 @@ static void test_play(int kind)
 			  "QUIT=q\n"
 			  "PROTO_ACTION_KICK=F5\n"
 			  "SAY=m\n"
-			: "PROTO_ACTION_W=w\n"
+			: kind == 19
+			? "PROTO_ACTION_W=w\n"
 			  "PROTO_ACTION_A=a\n"
 			  "PROTO_ACTION_S=s\n"
 			  "PROTO_ACTION_D=d\n"
@@ -3499,6 +3500,16 @@ static void test_play(int kind)
 			  "QUIT=q\n"
 			  "PROTO_ACTION_TRACE_MODE=F1\n"
 			  "PROTO_ACTION_TRACE_TARGET=F2\n"
+			  "SAY=m\n"
+			: "PROTO_ACTION_W=w\n"
+			  "PROTO_ACTION_A=a\n"
+			  "PROTO_ACTION_S=s\n"
+			  "PROTO_ACTION_D=d\n"
+			  "PROTO_ACTION_HARVEST=h\n"
+			  "PROTO_ACTION_DEPOSIT=j\n"
+			  "QUIT=q\n"
+			  "PROTO_ACTION_CREATE=c\n"
+			  "PROTO_ACTION_MODIFY_TERRAIN=t\n"
 			  "SAY=m\n";
 		int cfd = mkstemp(conf_path);
 		ssize_t wrote;
@@ -3609,6 +3620,11 @@ static void test_play(int kind)
 		ids[1] = (uint16_t)PROTO_ACTION_TRACE_TARGET;
 		write_ruleset5(game_fd, 1, 1, terrain, objs, 1, ids, 2, NULL, NULL, 0,
 			       NULL, 0, (uint32_t)PROTO_VIEW_PAUSED);
+	} else if (kind == 20) {
+		uint16_t ids[1];
+
+		ids[0] = (uint16_t)PROTO_ACTION_W;
+		write_plains(game_fd, 1, 1, 3, 4, -1, ids, 1);
 	} else if (kind == 11) {
 		struct proto_map_object objs[3];
 		uint32_t terrain[10][10];
@@ -3735,6 +3751,83 @@ static void test_play(int kind)
 		finished = 1;
 		check(cap.status == 0, "play trace exits 0");
 		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play trace stays up");
+		goto done;
+	}
+	if (kind == 20) {
+		int prompts;
+		uint16_t ids[2];
+
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play edit settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, "c") != 0 ||
+		    settle_err(child.err_fd, &cap) != 0 ||
+		    count_of(cap.err, "> ") != prompts ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "t") != 0 ||
+		    settle_err(child.err_fd, &cap) != 0 ||
+		    count_of(cap.err, "> ") != prompts ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "c10\n") != 0 ||
+		    settle_err(child.err_fd, &cap) != 0 ||
+		    count_of(cap.err, "> ") != prompts ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "t3\n") != 0 ||
+		    settle_err(child.err_fd, &cap) != 0 ||
+		    count_of(cap.err, "> ") != prompts ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play edit absent");
+			goto done;
+		}
+		ids[0] = (uint16_t)PROTO_ACTION_CREATE;
+		ids[1] = (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
+		write_plains(game_fd, 2, 2, 3, 4, -1, ids, 2);
+		if (wait_marks(child.err_fd, master, &cap, prompts + 1) != 0) {
+			check(0, "play edit offered");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, "c") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    write_fd_all(master, "10\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play create");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_CREATE, 3, 4, 10);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play create settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, "t") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    write_fd_all(master, "3\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play terrain");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account,
+			    (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, 3, 4, 3);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play edit quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play edit client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play edit closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play edit child");
+		finished = 1;
+		check(cap.status == 0, "play edit exits 0");
+		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play edit stays up");
 		goto done;
 	}
 	if (kind == 9) {
@@ -4263,6 +4356,7 @@ int main(int argc, char **argv)
 	test_play(10);
 	test_play(11);
 	test_play(19);
+	test_play(20);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

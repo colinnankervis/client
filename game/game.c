@@ -3369,7 +3369,8 @@ static int trace_value_ok(uint16_t id, uint64_t value)
  * The previous wait ends first. A command that needs a cell
  * raises the highlight on the player and sends nothing yet.
  * Trace mode and trace target collect digits and leave the
- * highlight down.
+ * highlight down. Create and terrain collect digits and raise
+ * the highlight only when this account's set lists the action.
  */
 static int start_command(struct play_state *st, uint16_t id)
 {
@@ -3392,6 +3393,8 @@ static int start_command(struct play_state *st, uint16_t id)
 	}
 	if (id == (uint16_t)PROTO_ACTION_CREATE ||
 	    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
+		if (!command_allowed(&st->shown, id))
+			return 0;
 		st->arg_action = id;
 		st->arg_value = 0;
 		st->arg_digits = 0;
