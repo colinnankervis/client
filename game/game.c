@@ -39,7 +39,7 @@
 
 #include "session/session.h"
 #include "game/client_config.h"
-#include "game/ruleset5.h"
+#include "rulesets/ruleset5/ruleset5.h"
 #include "login/login.h"
 #include "view/view.h"
 #include "queue/queue.h"
@@ -73,7 +73,7 @@ _Static_assert(CLIENT_KEY_F1 + 11 == CLIENT_KEY_F12,
 	       "F1 through F12 are contiguous");
 
 static const char usage_text[] =
-	"usage: game\n"
+	"usage: cclient\n"
 	"   or: game --web ORIGIN\n"
 	"   or: game --web ORIGIN --username NAME\n"
 	"   or: game --web ORIGIN --username NAME --password PASS\n"
@@ -130,24 +130,24 @@ static int resolve_home(char *dst, size_t dst_sz)
 	int n;
 
 	if (home == NULL || home[0] == '\0') {
-		fprintf(stderr, "game: HOME is required\n");
+		fprintf(stderr, "cclient: HOME is required\n");
 		return -1;
 	}
 	if (game_home != NULL) {
 		if (game_home[0] != '/') {
-			fprintf(stderr, "game: GAME_HOME is not absolute\n");
+			fprintf(stderr, "cclient: GAME_HOME is not absolute\n");
 			return -1;
 		}
 		n = snprintf(dst, dst_sz, "%s", game_home);
 		if (n < 0 || (size_t)n >= dst_sz) {
-			fprintf(stderr, "game: GAME_HOME is too long\n");
+			fprintf(stderr, "cclient: GAME_HOME is too long\n");
 			return -1;
 		}
 		return 0;
 	}
 	n = snprintf(dst, dst_sz, "%s/.game.d", home);
 	if (n < 0 || (size_t)n >= dst_sz || dst[0] != '/') {
-		fprintf(stderr, "game: home is not absolute\n");
+		fprintf(stderr, "cclient: home is not absolute\n");
 		return -1;
 	}
 	return 0;
@@ -687,11 +687,11 @@ static int report_status(int status, const char *body, size_t body_n)
 		if (body_is_denied(body, body_n))
 			fprintf(stderr, "join denied\n");
 		else
-			fprintf(stderr, "game: join failed\n");
+			fprintf(stderr, "cclient: join failed\n");
 		return -1;
 	}
 	if (status != 200) {
-		fprintf(stderr, "game: join failed\n");
+		fprintf(stderr, "cclient: join failed\n");
 		return -1;
 	}
 	return 0;
@@ -859,21 +859,21 @@ static int fetch_list(const struct web_origin *origin, const char *username,
 	*count = 0;
 	if (form_auth(form, sizeof form, &form_n, username, password, password_len,
 		      0, 0) != 0) {
-		fprintf(stderr, "game: join failed\n");
+		fprintf(stderr, "cclient: join failed\n");
 		goto out;
 	}
 	if (http_exchange(origin, "/games.php", form, form_n, resp, sizeof resp,
 			  &status, &body, &body_n) != 0) {
-		fprintf(stderr, "game: join failed\n");
+		fprintf(stderr, "cclient: join failed\n");
 		goto out;
 	}
 	if (report_status(status, body, body_n) != 0)
 		goto out;
 	parsed = parse_list(body, body_n, rows, cap, count);
 	if (parsed == -2)
-		fprintf(stderr, "game: game list is too long\n");
+		fprintf(stderr, "cclient: game list is too long\n");
 	else if (parsed != 0)
-		fprintf(stderr, "game: bad game list\n");
+		fprintf(stderr, "cclient: bad game list\n");
 	else
 		ok = 1;
 out:
@@ -897,11 +897,11 @@ static int choose_named(const struct listed_game *rows, size_t count,
 		}
 	}
 	if (matches == 0) {
-		fprintf(stderr, "game: no such game\n");
+		fprintf(stderr, "cclient: no such game\n");
 		return -1;
 	}
 	if (matches > 1) {
-		fprintf(stderr, "game: game name is not unique\n");
+		fprintf(stderr, "cclient: game name is not unique\n");
 		return -1;
 	}
 	*id_out = found;
@@ -930,18 +930,18 @@ static int fetch_join(const struct web_origin *origin, const char *username,
 	memset(key, 0, PROTO_TOKEN_BYTES);
 	if (form_auth(form, sizeof form, &form_n, username, password, password_len,
 		      1, catalog_id) != 0) {
-		fprintf(stderr, "game: join failed\n");
+		fprintf(stderr, "cclient: join failed\n");
 		goto out;
 	}
 	if (http_exchange(origin, "/join.php", form, form_n, resp, sizeof resp,
 			  &status, &body, &body_n) != 0) {
-		fprintf(stderr, "game: join failed\n");
+		fprintf(stderr, "cclient: join failed\n");
 		goto out;
 	}
 	if (report_status(status, body, body_n) != 0)
 		goto out;
 	if (parse_join_body(body, body_n, key, host, host_sz, game_port) != 0) {
-		fprintf(stderr, "game: bad join response\n");
+		fprintf(stderr, "cclient: bad join response\n");
 		goto out;
 	}
 	ok = 1;
@@ -1167,11 +1167,11 @@ static int prompt_origin(struct web_origin *origin)
 		return 0;
 	}
 	if (line == LINE_IO)
-		fprintf(stderr, "game: could not read origin\n");
+		fprintf(stderr, "cclient: could not read origin\n");
 	else if (line == LINE_EOF)
-		fprintf(stderr, "game: origin is required\n");
+		fprintf(stderr, "cclient: origin is required\n");
 	else
-		fprintf(stderr, "game: origin must be a scheme and host\n");
+		fprintf(stderr, "cclient: origin must be a scheme and host\n");
 	explicit_bzero(buf, sizeof buf);
 	return -1;
 }
@@ -1186,11 +1186,11 @@ static int prompt_user(char *dst)
 	if (line == LINE_OK && valid_username(dst))
 		return 0;
 	if (line == LINE_IO)
-		fprintf(stderr, "game: could not read username\n");
+		fprintf(stderr, "cclient: could not read username\n");
 	else if (line == LINE_EOF)
-		fprintf(stderr, "game: username is required\n");
+		fprintf(stderr, "cclient: username is required\n");
 	else
-		fprintf(stderr, "game: username must be 1 to 20 letters or digits\n");
+		fprintf(stderr, "cclient: username must be 1 to 20 letters or digits\n");
 	return -1;
 }
 
@@ -1205,11 +1205,11 @@ static int prompt_secret(char *dst, size_t *len_out)
 	if (line == LINE_OK)
 		return 0;
 	if (line == LINE_BAD)
-		fprintf(stderr, "game: password must be one line of 1 to 20 bytes\n");
+		fprintf(stderr, "cclient: password must be one line of 1 to 20 bytes\n");
 	else if (line == LINE_IO)
-		fprintf(stderr, "game: could not read password\n");
+		fprintf(stderr, "cclient: could not read password\n");
 	else
-		fprintf(stderr, "game: password is required\n");
+		fprintf(stderr, "cclient: password is required\n");
 	return -1;
 }
 
@@ -1223,28 +1223,28 @@ static int prompt_pick(const struct listed_game *rows, size_t count, uint64_t *i
 	uint64_t pick = 0;
 
 	if (count == 0) {
-		fprintf(stderr, "game: no games\n");
+		fprintf(stderr, "cclient: no games\n");
 		return -1;
 	}
 	for (i = 0; i < count; i++) {
 		if (fprintf(stderr, "%zu id %llu name %s\n", i + 1,
 			    (unsigned long long)rows[i].id, rows[i].name) < 0) {
-			fprintf(stderr, "game: could not read a game\n");
+			fprintf(stderr, "cclient: could not read a game\n");
 			return -1;
 		}
 	}
 	memset(buf, 0, sizeof buf);
 	line = prompt_line("pick: ", buf, 20, &len);
 	if (line == LINE_IO) {
-		fprintf(stderr, "game: could not read a game\n");
+		fprintf(stderr, "cclient: could not read a game\n");
 		return -1;
 	}
 	if (line == LINE_EOF) {
-		fprintf(stderr, "game: a game is required\n");
+		fprintf(stderr, "cclient: a game is required\n");
 		return -1;
 	}
 	if (line != LINE_OK || parse_catalog(buf, &pick) != 0 || pick > count) {
-		fprintf(stderr, "game: pick a game from the list\n");
+		fprintf(stderr, "cclient: pick a game from the list\n");
 		return -1;
 	}
 	*id_out = rows[pick - 1].id;
@@ -4824,7 +4824,7 @@ static int load_client_config(const char *flag_path)
 	}
 	fp = fopen(path, "r");
 	if (fp == NULL) {
-		fprintf(stderr, "game: cannot read config %s\n", path);
+		fprintf(stderr, "cclient: cannot read config %s\n", path);
 		return -1;
 	}
 	memset(&next, 0, sizeof next);
@@ -4835,18 +4835,18 @@ static int load_client_config(const char *flag_path)
 		if ((n + 1 == sizeof buf && buf[n - 1] != '\n') ||
 		    parse_bind_line(buf, &next, seen, &quit_seen, &say_seen) != 0) {
 			fclose(fp);
-			fprintf(stderr, "game: bad config %s\n", path);
+			fprintf(stderr, "cclient: bad config %s\n", path);
 			return -1;
 		}
 	}
 	if (ferror(fp)) {
 		fclose(fp);
-		fprintf(stderr, "game: cannot read config %s\n", path);
+		fprintf(stderr, "cclient: cannot read config %s\n", path);
 		return -1;
 	}
 	fclose(fp);
 	if (binds_complete(&next, seen, quit_seen) != 0) {
-		fprintf(stderr, "game: bad config %s\n", path);
+		fprintf(stderr, "cclient: bad config %s\n", path);
 		return -1;
 	}
 	fill_cursor_defaults(&next);
@@ -4889,7 +4889,7 @@ int main(int argc, char **argv)
 	memset(&origin, 0, sizeof origin);
 	keep_stdio();
 	if (geteuid() == 0) {
-		fprintf(stderr, "game: refusing to run as root\n");
+		fprintf(stderr, "cclient: refusing to run as root\n");
 		explicit_bzero(password, sizeof password);
 		explicit_bzero(key, sizeof key);
 		return 1;
@@ -5017,7 +5017,7 @@ int main(int argc, char **argv)
 	}
 	rows = calloc(LIST_MAX, sizeof *rows);
 	if (rows == NULL)
-		fprintf(stderr, "game: join failed\n");
+		fprintf(stderr, "cclient: join failed\n");
 	if (rows == NULL ||
 	    fetch_list(&origin, username, password, password_len, rows, LIST_MAX,
 		       &list_n) != 0 ||
@@ -5057,7 +5057,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (status != CLIENT_SESSION_OK) {
-		fprintf(stderr, "game: login failed\n");
+		fprintf(stderr, "cclient: login failed\n");
 		return 1;
 	}
 	printf("account %llu game %llu\n",
@@ -5070,7 +5070,7 @@ int main(int argc, char **argv)
 	if (read_view(session.fd, &view, session.account_id) != 0 ||
 	    play(&session.fd, session.account_id, session.kind, session.expires_unix,
 		 &view, shown_user, session.display_name, shown_game) != 0) {
-		fprintf(stderr, "game: view failed\n");
+		fprintf(stderr, "cclient: view failed\n");
 		client_session_close(&session);
 		return 1;
 	}

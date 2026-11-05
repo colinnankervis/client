@@ -6,5 +6,4 @@
 ## Branch rules
 
 - Work on `code` only. Stay on that branch. It is the source of truth for the programs and the notes. Update markdown there. Do not check out `main` or `docs`.
-- `docs` is for the grok.com web UI. A discussion there may add a new context file. Bring that new file to `main`, then into `code`. Do not take any other change from `docs`.
-- Overwrite `docs` from `main` after `code` is merged. Do not merge `docs` into `main` or `code`.
+- `docs` is the branch the Grok.com web UI pushes. A session may add markdown under `docs/architecture` there. `merge-to-main.sh docs` merges that branch into `main`. `merge-to-main.sh code` merges `code` into `main`. Then `sync-lanes.sh` brings `main` back into `code` and `docs`.

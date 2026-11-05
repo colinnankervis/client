@@ -22,7 +22,7 @@ Design
 - Keep the simulation interface in protocol. A ruleset may include
   `rulesets/ruleset_contract.h`. The client does not define a second
   `struct sim_ruleset`.
-- Keep the presentation interface in one header. `game/ruleset_contract.h`
+- Keep the presentation interface in one header. `rulesets/ruleset5/ruleset_contract.h`
   is that contract. A ruleset includes it. The framework does not
   define a second `struct ruleset_client`.
 - Registration is data-driven and optional. The entry point is
@@ -33,7 +33,7 @@ Design
 - Hide private state. Drawing helpers stay static in the ruleset
   file. The framework calls `draw`, `map_key`, and `fits`. The
   ruleset does not include the terminal, the socket, or ncurses.
-  The dependency arrow points from the ruleset to `game/ruleset_contract.h`
+  The dependency arrow points from the ruleset to `rulesets/ruleset5/ruleset_contract.h`
   and to protocol records (`proto_map_cell`, `proto_map_object`,
   and the action ids in `queue/queue.h`). A protocol header does
   not include a client ruleset.
@@ -44,8 +44,8 @@ Design
 - Each ruleset lives in its own static library. That library
   exports only its `client_rulesetN_export` function. ruleset5
   exports `client_ruleset5_export` and no other symbol.
-  `game/ruleset5.h` declares that function and includes
-  `game/ruleset_contract.h`. It does not define a second struct.
+  `rulesets/ruleset5/ruleset5.h` declares that function and includes
+  `rulesets/ruleset5/ruleset_contract.h`. It does not define a second struct.
 
 The snapshot carries a small id, not the name. 0 names no ruleset.
 5 is ruleset5. An id with no linked presentation fails the view.
@@ -141,7 +141,7 @@ id. A paused snapshot that still lists the action still sends.
 Esc ends the wait when it is
 not the start of an arrow or function sequence. A snapshot that
 no longer offers the waiting action ends the wait.
-The library is `build/libruleset5.a`, built from `game/ruleset5.c`.
+The library is `build/libruleset5.a`, built from `rulesets/ruleset5/ruleset5.c`.
 
 The framework prints `sim_tick` on the top bar. A snapshot with
 `PROTO_VIEW_PAUSED` set adds `PAUSE` on that bar. A HELLO kind of
