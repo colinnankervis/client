@@ -477,7 +477,8 @@ waits for a cell after the key. Enter, or the same key, sends
 when the cell is one of the targets. Drop, kick, and destroy
 wait the same way. The first press does not send. Create and
 terrain already wait for digits, and the highlight is up during
-that wait. The deposit key sends when the set lists
+that wait. `c` and `t` open that wait only when the action is
+in this account's latest set. The deposit key sends when the set lists
 deposit with at least one target and the selected id is one of
 them. The sample binds those keys to `h` and `j`. A bind may be
 a byte or one of `UP`, `DOWN`, `LEFT`, `RIGHT`, `ENTER`, and

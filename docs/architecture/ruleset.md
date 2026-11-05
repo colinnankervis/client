@@ -132,7 +132,9 @@ key sends the cursor cell. Kick and destroy use `target_id` 0.
 Drop sends the selected cargo id with that cell. Pause and
 unpause send `x` 0, `y` 0, and `target_id` 0, and do not raise
 the highlight. Create and terrain wait for digits, and the
-highlight is up while the digits are collected. Enter sends the
+highlight is up while the digits are collected. `c` and `t`
+open that wait only when the action is in this account's latest
+set. Enter sends the
 digits and the cell. The digits are the designation, 10 or 20,
 or the terrain id, 1 through 5. Trace and target wait for digits
 and leave the highlight down. Enter sends `x` 0, `y` 0, and the
