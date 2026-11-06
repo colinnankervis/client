@@ -3387,6 +3387,109 @@ static void check_transcript(const struct captured *cap, const char *body,
 	check(1, what);
 }
 
+static void fill_delta_head(struct proto_view_delta *delta, uint64_t generation,
+			    uint64_t sim_tick, uint64_t base, uint64_t world,
+			    uint64_t agent_version)
+{
+	memset(delta, 0, sizeof *delta);
+	delta->generation = generation;
+	delta->op_count = 1;
+	delta->ruleset_id = 5;
+	delta->sim_tick = sim_tick;
+	delta->base_world_version = base;
+	delta->world_version = world;
+	delta->agent_version = agent_version;
+}
+
+static void write_object_replace(int fd, uint64_t generation, uint64_t sim_tick,
+				 uint64_t base, uint64_t world, uint64_t agent_version,
+				 const struct proto_map_object *obj)
+{
+	uint8_t payload[sizeof(struct proto_view_delta) + sizeof(struct proto_delta_op) +
+			sizeof(struct proto_map_object) + 4u];
+	struct proto_view_delta delta;
+	struct proto_delta_op op;
+	uint16_t name_len = 0;
+	uint16_t name_reserved = 0;
+	size_t n = 0;
+
+	memset(payload, 0, sizeof payload);
+	fill_delta_head(&delta, generation, sim_tick, base, world, agent_version);
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+	op.nbytes = (uint32_t)(sizeof *obj + 4u);
+	memcpy(payload + n, &delta, sizeof delta);
+	n += sizeof delta;
+	memcpy(payload + n, &op, sizeof op);
+	n += sizeof op;
+	memcpy(payload + n, obj, sizeof *obj);
+	n += sizeof *obj;
+	memcpy(payload + n, &name_len, sizeof name_len);
+	n += sizeof name_len;
+	memcpy(payload + n, &name_reserved, sizeof name_reserved);
+	n += sizeof name_reserved;
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_DELTA, PROTO_VIEW_MAGIC, payload, n);
+}
+
+static void write_object_remove(int fd, uint64_t generation, uint64_t sim_tick,
+				uint64_t base, uint64_t world, uint64_t agent_version,
+				uint64_t object_id)
+{
+	uint8_t payload[sizeof(struct proto_view_delta) + sizeof(struct proto_delta_op) +
+			sizeof object_id];
+	struct proto_view_delta delta;
+	struct proto_delta_op op;
+	size_t n = 0;
+
+	memset(payload, 0, sizeof payload);
+	fill_delta_head(&delta, generation, sim_tick, base, world, agent_version);
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_OBJECT_REMOVE;
+	op.nbytes = (uint32_t)sizeof object_id;
+	memcpy(payload + n, &delta, sizeof delta);
+	n += sizeof delta;
+	memcpy(payload + n, &op, sizeof op);
+	n += sizeof op;
+	memcpy(payload + n, &object_id, sizeof object_id);
+	n += sizeof object_id;
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_DELTA, PROTO_VIEW_MAGIC, payload, n);
+}
+
+/* Bottom row of a plains grid. Account 8 is h. A deer is &.
+ * A negative column omits that glyph. h is drawn over the deer.
+ */
+static void y0_row(char *row, int hx, int deer)
+{
+	int x;
+
+	for (x = 0; x < 10; x++)
+		row[x] = ' ';
+	if (deer >= 0 && deer < 10)
+		row[deer] = '&';
+	if (hx >= 0 && hx < 10)
+		row[hx] = 'h';
+	row[10] = '\n';
+	row[11] = '\0';
+}
+
+static int take_request_full(int fd, const char *what)
+{
+	struct proto_frame req;
+	uint8_t buf[sizeof req];
+	size_t got = 0;
+
+	if (read_some(fd, buf, sizeof buf, &got) != 0) {
+		check(0, what);
+		return -1;
+	}
+	memcpy(&req, buf, sizeof req);
+	check(req.magic == PROTO_VIEW_MAGIC && req.version == (uint16_t)PROTO_LAYOUT_VERSION &&
+		      req.type == (uint16_t)PROTO_VIEW_REQUEST_FULL && req.nbytes == 0 &&
+		      req.reserved == 0,
+	      what);
+	return 0;
+}
+
 /* Every play kind is a ruleset5 plains grid, except kind 9, which
  * is the water and harvest picture. 0 plays w, B, h, j, and an
  * up arrow while no command is waiting, then d, w, and q.
@@ -3418,6 +3521,11 @@ static void check_transcript(const struct captured *cap, const char *body,
  * y 0, and that value. F1 and 3, F1 and Enter, and F2 and 0
  * send nothing. F2 and 1001 send trace target. A later snapshot
  * that omits both, then F1 and 1 and Enter, sends nothing.
+ * 21 sends a delta whose base is not the snapshot world_version.
+ * The client asks for one full snapshot and leaves the player
+ * on the snapshot cell. 22 applies a matching move and a matching
+ * deer removal. A missing object and a stale base each ask for
+ * one full snapshot and leave the map as it was. d still moves.
  */
 static void test_play(int kind)
 {
@@ -3643,6 +3751,15 @@ static void test_play(int kind)
 		ids[0] = (uint16_t)PROTO_ACTION_HARVEST;
 		write_ruleset5(game_fd, 1, 1, terrain, objs, 3, ids, 1, NULL, NULL, 0,
 			       NULL, 0, 0);
+	} else if (kind == 22) {
+		struct proto_map_object objs[2];
+		uint32_t terrain[10][10];
+
+		fill_plains(terrain);
+		put_entity(&objs[0], 1, 4, 0, 10);
+		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		write_ruleset5(game_fd, 1, 1, terrain, objs, 2, east_only, 1, NULL, NULL, 0,
+			       NULL, 0, 0);
 	} else {
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
@@ -3670,7 +3787,7 @@ static void test_play(int kind)
 		delta.op_count = 1;
 		delta.ruleset_id = 5;
 		delta.sim_tick = 2;
-		delta.base_world_version = 0;
+		delta.base_world_version = 9;
 		delta.world_version = 1;
 		delta.agent_version = 1;
 		memset(&op, 0, sizeof op);
@@ -3717,6 +3834,69 @@ static void test_play(int kind)
 		finished = 1;
 		check(cap.status == 0, "play delta exits 0");
 		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play delta stays up");
+		check(strstr(cap.out, "   h      \n") == NULL, "play delta leaves the player");
+		goto done;
+	}
+	if (kind == 22) {
+		struct proto_map_object moved;
+		struct proto_map_object ahead;
+		char row[12];
+		uint8_t sink;
+		ssize_t closed;
+
+		put_entity(&moved, PROTO_PLAYER_OBJECT_BASE + account, 3, 0, 30);
+		put_entity(&ahead, PROTO_PLAYER_OBJECT_BASE + account, 5, 0, 30);
+		write_object_replace(game_fd, 2, 2, 0, 0, 1, &moved);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd)) {
+			check(0, "play apply move");
+			goto done;
+		}
+		write_object_remove(game_fd, 3, 3, 0, 0, 2, 99);
+		if (take_request_full(game_fd, "play missing object asks for a full snapshot") != 0 ||
+		    !socket_quiet(game_fd)) {
+			check(0, "play missing object");
+			goto done;
+		}
+		write_object_remove(game_fd, 4, 4, 0, 0, 3, 1);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd)) {
+			check(0, "play apply destroy");
+			goto done;
+		}
+		write_object_replace(game_fd, 5, 5, 9, 9, 4, &ahead);
+		if (take_request_full(game_fd, "play stale base asks for a full snapshot") != 0 ||
+		    !socket_quiet(game_fd) || write_fd_all(master, "d") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play apply command");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D, 1);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play apply quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play apply client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "play apply closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play apply child");
+		finished = 1;
+		check(cap.status == 0, "play apply exits 0");
+		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play apply stays up");
+		y0_row(row, 1, 4);
+		check(count_of(cap.out, row) == 1, "play apply keeps the opening row");
+		y0_row(row, 3, 4);
+		check(count_of(cap.out, row) == 1, "play apply moves the player");
+		y0_row(row, 3, -1);
+		check(count_of(cap.out, row) == 1, "play apply removes the deer");
+		y0_row(row, 5, -1);
+		check(count_of(cap.out, row) == 0, "play apply ignores the stale cell");
+		check(strstr(cap.out, "tick 3\n") == NULL, "play apply does not draw a failed op");
+		check(strstr(cap.out, "tick 5\n") == NULL, "play apply does not draw a stale delta");
 		goto done;
 	}
 	if (kind == 0) {
@@ -4433,6 +4613,7 @@ int main(int argc, char **argv)
 	test_play(19);
 	test_play(20);
 	test_play(21);
+	test_play(22);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);
