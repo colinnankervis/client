@@ -1602,10 +1602,25 @@ static int take_snapshot(int fd, const struct proto_view_snapshot *snap,
 	return 1;
 }
 
+static int send_request_full(int fd)
+{
+	struct proto_frame frame;
+
+	memset(&frame, 0, sizeof frame);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = (uint16_t)PROTO_VIEW_REQUEST_FULL;
+	frame.nbytes = 0;
+	frame.reserved = 0;
+	return send_all(fd, &frame, sizeof frame);
+}
+
 /* 1 applied a newer snapshot. 2 is REJECT NOT_ALLOWED.
  * 3 stored a RESULT or a SAY and left the map as it was.
- * 0 is a snapshot that was not newer. -1 closes the view:
- * a short read, a bad frame, or a rejection that drops the socket.
+ * 4 consumed a delta, left the map as it was, and asked for a
+ * full snapshot. 0 is a snapshot that was not newer. -1 closes
+ * the view: a short read, a bad frame, or a rejection that
+ * drops the socket.
  */
 static int take_frame(int fd, struct view_image *view, uint64_t account)
 {
@@ -1644,6 +1659,38 @@ static int take_frame(int fd, struct view_image *view, uint64_t account)
 			return 2;
 		return -1;
 	}
+	if (frame.type == PROTO_VIEW_DELTA) {
+		uint8_t payload[sizeof(struct proto_view_delta) + PROTO_DELTA_MAX];
+		struct proto_view_delta delta;
+		uint32_t off;
+		uint32_t i;
+
+		if (frame.nbytes < sizeof delta ||
+		    frame.nbytes > sizeof payload)
+			return -1;
+		if (view_read(fd, payload, frame.nbytes) != 0)
+			return -1;
+		memcpy(&delta, payload, sizeof delta);
+		if (delta.reserved != 0)
+			return -1;
+		off = (uint32_t)sizeof delta;
+		for (i = 0; i < delta.op_count; i++) {
+			struct proto_delta_op op;
+
+			if (off > frame.nbytes || sizeof op > frame.nbytes - off)
+				return -1;
+			memcpy(&op, payload + off, sizeof op);
+			off += (uint32_t)sizeof op;
+			if (op.reserved != 0 || op.nbytes > frame.nbytes - off)
+				return -1;
+			off += op.nbytes;
+		}
+		if (off != frame.nbytes)
+			return -1;
+		if (send_request_full(fd) != 0)
+			return -1;
+		return 4;
+	}
 	if (frame.type != PROTO_VIEW_SNAPSHOT || frame.nbytes != sizeof snap)
 		return -1;
 	memset(&snap, 0, sizeof snap);
@@ -1658,7 +1705,7 @@ static int read_view(int fd, struct view_image *view, uint64_t account)
 	for (;;) {
 		int got = take_frame(fd, view, account);
 
-		if (got == 3)
+		if (got == 3 || got == 4)
 			continue;
 		if (got != 1)
 			return -1;
@@ -4284,10 +4331,11 @@ static void *network_main(void *arg)
 			/* A tick's results sit in front of its snapshot.
 			 * Read what is already buffered and draw once.
 			 */
-			while (got == 3) {
+			while (got == 3 || got == 4) {
 				struct pollfd more;
 
-				noted = 1;
+				if (got == 3)
+					noted = 1;
 				more.fd = st->fd;
 				more.events = POLLIN;
 				more.revents = 0;
@@ -4314,7 +4362,7 @@ static void *network_main(void *arg)
 			}
 			if (got < 0)
 				break;
-			if (got == 0) {
+			if (got == 0 || got == 4) {
 				if (noted)
 					publish_view(st, &live, 3);
 				continue;

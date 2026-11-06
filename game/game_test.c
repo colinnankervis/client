@@ -3650,6 +3650,75 @@ static void test_play(int kind)
 		check(0, "play first prompt");
 		goto done;
 	}
+	if (kind == 21) {
+		uint8_t payload[sizeof(struct proto_view_delta) + sizeof(struct proto_delta_op) +
+				sizeof(struct proto_map_object) + 4u];
+		struct proto_view_delta delta;
+		struct proto_delta_op op;
+		struct proto_map_object obj;
+		struct proto_frame req;
+		uint16_t name_len = 0;
+		uint16_t name_reserved = 0;
+		uint8_t req_buf[sizeof req];
+		size_t req_got = 0;
+		uint8_t sink;
+		ssize_t closed;
+
+		memset(payload, 0, sizeof payload);
+		memset(&delta, 0, sizeof delta);
+		delta.generation = 2;
+		delta.op_count = 1;
+		delta.ruleset_id = 5;
+		delta.sim_tick = 2;
+		delta.base_world_version = 0;
+		delta.world_version = 1;
+		delta.agent_version = 1;
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+		op.nbytes = (uint32_t)(sizeof obj + 4u);
+		put_entity(&obj, PROTO_PLAYER_OBJECT_BASE + account, 3, 0, 30);
+		memcpy(payload, &delta, sizeof delta);
+		memcpy(payload + sizeof delta, &op, sizeof op);
+		memcpy(payload + sizeof delta + sizeof op, &obj, sizeof obj);
+		memcpy(payload + sizeof delta + sizeof op + sizeof obj, &name_len, sizeof name_len);
+		memcpy(payload + sizeof delta + sizeof op + sizeof obj + sizeof name_len,
+		       &name_reserved, sizeof name_reserved);
+		write_view_msg(game_fd, (uint16_t)PROTO_VIEW_DELTA, PROTO_VIEW_MAGIC, payload,
+			       sizeof payload);
+		if (read_some(game_fd, req_buf, sizeof req_buf, &req_got) != 0) {
+			check(0, "play delta request");
+			goto done;
+		}
+		memcpy(&req, req_buf, sizeof req);
+		check(req.magic == PROTO_VIEW_MAGIC && req.version == (uint16_t)PROTO_LAYOUT_VERSION &&
+			      req.type == (uint16_t)PROTO_VIEW_REQUEST_FULL && req.nbytes == 0 &&
+			      req.reserved == 0,
+		      "play delta asks for a full snapshot");
+		write_plains(game_fd, 2, 2, 1, 0, -1, east_only, 1);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    write_fd_all(master, "d") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play delta move");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D, 1);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play delta quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play delta client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "play delta closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play delta child");
+		finished = 1;
+		check(cap.status == 0, "play delta exits 0");
+		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play delta stays up");
+		goto done;
+	}
 	if (kind == 0) {
 		if (write_fd_all(master, "wBhj\033[A") != 0 ||
 		    !stayed_quiet(game_fd, 120)) {
@@ -4363,6 +4432,7 @@ int main(int argc, char **argv)
 	test_play(11);
 	test_play(19);
 	test_play(20);
+	test_play(21);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);
