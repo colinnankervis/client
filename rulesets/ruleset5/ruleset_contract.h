@@ -11,12 +11,14 @@
  * is the explicit export. There is no constructor and no
  * linker-only table.
  *
- * The framework fills sim_tick from the snapshot header. On
- * ruleset5 it also fills the name table, the affordance sets,
- * and the cargo section that follow the objects. The sets kept
- * are this account's. The pack is that cargo section. A newer
- * snapshot replaces it. Result lines are session notes. A later
- * snapshot keeps them. A spoken line is one of those notes.
+ * The framework fills sim_tick, world_version, and agent_version
+ * from the snapshot header. On ruleset5 it also fills the name
+ * table, the affordance sets, and the cargo section that follow
+ * the objects. The sets kept are this account's. The pack is
+ * that cargo section. A newer snapshot replaces it. A matching
+ * delta advances world_version and agent_version on that image.
+ * Result lines are session notes. A later snapshot keeps them.
+ * A spoken line is one of those notes.
  */
 
 #ifndef GAME_RULESET_CONTRACT_H
@@ -78,6 +80,8 @@ struct view_image {
 	uint32_t ruleset_id;
 	uint32_t flags;
 	uint64_t sim_tick;
+	uint64_t world_version;
+	uint64_t agent_version;
 	struct view_name names[PROTO_VIEW_MAX_OBJECTS];
 	uint32_t name_count;
 	struct view_result results[VIEW_RESULT_CAP];

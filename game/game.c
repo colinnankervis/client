@@ -31,7 +31,9 @@
  * presentation
  * fails the view. Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
- * only when its generation is newer. On a terminal, one thread draws
+ * only when its generation is newer. A delta is applied when its
+ * base world_version matches and its generation is newer. A
+ * mismatch asks for a full snapshot. On a terminal, one thread draws
  * the view, one reads the keys, and one owns the socket. The quit
  * key prints "end program" and exits. A heartbeat goes out on its
  * own; a move does not refresh the server expiry.
@@ -1502,6 +1504,8 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 	view->object_count = snap->object_count;
 	view->generation = snap->generation;
 	view->sim_tick = snap->sim_tick;
+	view->world_version = snap->world_version;
+	view->agent_version = snap->agent_version;
 	view->flags = snap->flags;
 	if (snap->ruleset_id == 5u &&
 	    (read_name_table(fd, view) != 0 || read_affords(fd, view, account) != 0 ||
@@ -1615,12 +1619,357 @@ static int send_request_full(int fd)
 	return send_all(fd, &frame, sizeof frame);
 }
 
-/* 1 applied a newer snapshot. 2 is REJECT NOT_ALLOWED.
- * 3 stored a RESULT or a SAY and left the map as it was.
- * 4 consumed a delta, left the map as it was, and asked for a
- * full snapshot. 0 is a snapshot that was not newer. -1 closes
- * the view: a short read, a bad frame, or a rejection that
- * drops the socket.
+static uint32_t delta_name_pad(uint16_t len)
+{
+	return (4u - ((uint32_t)len % 4u)) % 4u;
+}
+
+static void drop_view_slot(void *base, size_t stride, uint32_t index, uint32_t count)
+{
+	uint8_t *bytes = base;
+
+	if (index + 1u < count)
+		memmove(bytes + (size_t)index * stride,
+			bytes + ((size_t)index + 1u) * stride,
+			((size_t)count - (size_t)index - 1u) * stride);
+	memset(bytes + ((size_t)count - 1u) * stride, 0, stride);
+}
+
+static int find_cell(const struct view_image *view, int32_t x, int32_t y)
+{
+	uint32_t i;
+	uint32_t n = view->cell_count;
+
+	if (n > PROTO_VIEW_MAX_CELLS)
+		n = PROTO_VIEW_MAX_CELLS;
+	for (i = 0; i < n; i++) {
+		if (view->cells[i].x == x && view->cells[i].y == y)
+			return (int)i;
+	}
+	return -1;
+}
+
+static int find_object(const struct view_image *view, uint64_t object_id)
+{
+	uint32_t i;
+	uint32_t n = view->object_count;
+
+	if (n > PROTO_VIEW_MAX_OBJECTS)
+		n = PROTO_VIEW_MAX_OBJECTS;
+	for (i = 0; i < n; i++) {
+		if (view->objects[i].object_id == object_id)
+			return (int)i;
+	}
+	return -1;
+}
+
+static int find_afford(const struct view_image *view, uint16_t action_id)
+{
+	uint32_t i;
+	uint32_t n = view->afford_count;
+
+	if (n > PROTO_MAP5_AFFORD_ACTIONS)
+		n = PROTO_MAP5_AFFORD_ACTIONS;
+	for (i = 0; i < n; i++) {
+		if (view->affords[i].action_id == action_id)
+			return (int)i;
+	}
+	return -1;
+}
+
+static int find_cargo(const struct view_image *view, uint64_t object_id)
+{
+	uint32_t i;
+	uint32_t n = view->cargo_count;
+
+	if (n > PROTO_MAP5_CARGO_CAP)
+		n = PROTO_MAP5_CARGO_CAP;
+	for (i = 0; i < n; i++) {
+		if (view->cargo[i].object_id == object_id)
+			return (int)i;
+	}
+	return -1;
+}
+
+static int take_object_body(const uint8_t *body, uint32_t n, struct proto_map_object *obj)
+{
+	uint16_t name_len;
+	uint16_t reserved;
+
+	if (n < sizeof *obj + 4u)
+		return -1;
+	memcpy(obj, body, sizeof *obj);
+	memcpy(&name_len, body + sizeof *obj, sizeof name_len);
+	memcpy(&reserved, body + sizeof *obj + sizeof name_len, sizeof reserved);
+	if (reserved != 0 || name_len > PROTO_MAP5_NAME_MAX)
+		return -1;
+	if (n != (uint32_t)sizeof *obj + 4u + name_len + delta_name_pad(name_len))
+		return -1;
+	return 0;
+}
+
+/* 0 applied this op to the scratch. -1 rejects the whole delta.
+ * Another account's afford or cargo row is skipped.
+ */
+static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
+		     const uint8_t *body, uint32_t n)
+{
+	if (code == PROTO_DELTA_CELL_REPLACE || code == PROTO_DELTA_CELL_ADD) {
+		struct proto_map_cell cell;
+		int slot;
+
+		if (n != sizeof cell)
+			return -1;
+		memcpy(&cell, body, sizeof cell);
+		slot = find_cell(view, cell.x, cell.y);
+		if (code == PROTO_DELTA_CELL_REPLACE) {
+			if (slot < 0)
+				return -1;
+			view->cells[slot] = cell;
+			return 0;
+		}
+		if (slot >= 0 || view->cell_count >= PROTO_VIEW_MAX_CELLS)
+			return -1;
+		view->cells[view->cell_count++] = cell;
+		return 0;
+	}
+	if (code == PROTO_DELTA_CELL_REMOVE) {
+		int32_t x;
+		int32_t y;
+		int slot;
+
+		if (n != 8u)
+			return -1;
+		memcpy(&x, body, sizeof x);
+		memcpy(&y, body + sizeof x, sizeof y);
+		slot = find_cell(view, x, y);
+		if (slot < 0 || view->cell_count == 0)
+			return -1;
+		drop_view_slot(view->cells, sizeof view->cells[0], (uint32_t)slot,
+			       view->cell_count);
+		view->cell_count--;
+		return 0;
+	}
+	if (code == PROTO_DELTA_OBJECT_REPLACE || code == PROTO_DELTA_OBJECT_ADD) {
+		struct proto_map_object obj;
+		int slot;
+
+		if (take_object_body(body, n, &obj) != 0)
+			return -1;
+		slot = find_object(view, obj.object_id);
+		if (code == PROTO_DELTA_OBJECT_REPLACE) {
+			if (slot < 0)
+				return -1;
+			view->objects[slot] = obj;
+			return 0;
+		}
+		if (slot >= 0 || view->object_count >= PROTO_VIEW_MAX_OBJECTS)
+			return -1;
+		view->objects[view->object_count++] = obj;
+		return 0;
+	}
+	if (code == PROTO_DELTA_OBJECT_REMOVE) {
+		uint64_t object_id;
+		int slot;
+
+		if (n != sizeof object_id)
+			return -1;
+		memcpy(&object_id, body, sizeof object_id);
+		slot = find_object(view, object_id);
+		if (slot < 0 || view->object_count == 0)
+			return -1;
+		drop_view_slot(view->objects, sizeof view->objects[0], (uint32_t)slot,
+			       view->object_count);
+		view->object_count--;
+		return 0;
+	}
+	if (code == PROTO_DELTA_AFFORD_REPLACE || code == PROTO_DELTA_AFFORD_ADD ||
+	    code == PROTO_DELTA_AFFORD_REMOVE) {
+		uint64_t actor_id;
+		uint16_t action_id;
+		uint16_t target_count = 0;
+		uint16_t reserved0 = 0;
+		uint32_t reserved = 0;
+		int slot;
+
+		if (code == PROTO_DELTA_AFFORD_REMOVE) {
+			if (n != 16u)
+				return -1;
+			memcpy(&actor_id, body, sizeof actor_id);
+			memcpy(&action_id, body + 8, sizeof action_id);
+			memcpy(&reserved0, body + 10, sizeof reserved0);
+			memcpy(&reserved, body + 12, sizeof reserved);
+			if (reserved0 != 0 || reserved != 0)
+				return -1;
+		} else {
+			if (n < 16u)
+				return -1;
+			memcpy(&actor_id, body, sizeof actor_id);
+			memcpy(&action_id, body + 8, sizeof action_id);
+			memcpy(&target_count, body + 10, sizeof target_count);
+			memcpy(&reserved, body + 12, sizeof reserved);
+			if (reserved != 0 || target_count > PROTO_MAP5_AFFORD_TARGETS)
+				return -1;
+			if (n != 16u + (uint32_t)target_count *
+					       (uint32_t)sizeof(struct proto_afford_target))
+				return -1;
+		}
+		if (actor_id != account)
+			return 0;
+		slot = find_afford(view, action_id);
+		if (code == PROTO_DELTA_AFFORD_REMOVE) {
+			if (slot < 0 || view->afford_count == 0)
+				return -1;
+			drop_view_slot(view->affords, sizeof view->affords[0], (uint32_t)slot,
+				       view->afford_count);
+			view->afford_count--;
+			return 0;
+		}
+		if (code == PROTO_DELTA_AFFORD_REPLACE) {
+			if (slot < 0)
+				return -1;
+		} else if (slot >= 0 || view->afford_count >= PROTO_MAP5_AFFORD_ACTIONS) {
+			return -1;
+		} else {
+			slot = (int)view->afford_count;
+			view->afford_count++;
+		}
+		memset(&view->affords[slot], 0, sizeof view->affords[slot]);
+		view->affords[slot].action_id = action_id;
+		view->affords[slot].target_count = target_count;
+		if (target_count != 0)
+			memcpy(view->affords[slot].targets, body + 16,
+			       (size_t)target_count * sizeof(struct proto_afford_target));
+		return 0;
+	}
+	if (code == PROTO_DELTA_CARGO_REPLACE || code == PROTO_DELTA_CARGO_ADD ||
+	    code == PROTO_DELTA_CARGO_REMOVE) {
+		uint64_t account_id;
+		uint64_t object_id;
+		uint32_t designation = 0;
+		int32_t quantity = 0;
+		uint16_t name_len = 0;
+		uint16_t reserved = 0;
+		int slot;
+
+		if (code == PROTO_DELTA_CARGO_REMOVE) {
+			if (n != 16u)
+				return -1;
+			memcpy(&account_id, body, sizeof account_id);
+			memcpy(&object_id, body + 8, sizeof object_id);
+		} else {
+			if (n < 28u)
+				return -1;
+			memcpy(&account_id, body, sizeof account_id);
+			memcpy(&object_id, body + 8, sizeof object_id);
+			memcpy(&designation, body + 16, sizeof designation);
+			memcpy(&quantity, body + 20, sizeof quantity);
+			memcpy(&name_len, body + 24, sizeof name_len);
+			memcpy(&reserved, body + 26, sizeof reserved);
+			if (reserved != 0 || name_len > PROTO_MAP5_NAME_MAX)
+				return -1;
+			if (n != 28u + name_len + delta_name_pad(name_len))
+				return -1;
+		}
+		if (account_id != account)
+			return 0;
+		slot = find_cargo(view, object_id);
+		if (code == PROTO_DELTA_CARGO_REMOVE) {
+			if (slot < 0 || view->cargo_count == 0)
+				return -1;
+			drop_view_slot(view->cargo, sizeof view->cargo[0], (uint32_t)slot,
+				       view->cargo_count);
+			view->cargo_count--;
+			return 0;
+		}
+		if (code == PROTO_DELTA_CARGO_REPLACE) {
+			if (slot < 0)
+				return -1;
+		} else if (slot >= 0 || view->cargo_count >= PROTO_MAP5_CARGO_CAP) {
+			return -1;
+		} else {
+			slot = (int)view->cargo_count;
+			memset(&view->cargo[slot], 0, sizeof view->cargo[slot]);
+			view->cargo[slot].object_id = object_id;
+			view->cargo_count++;
+		}
+		view->cargo[slot].designation_id = designation;
+		view->cargo[slot].quantity = quantity;
+		memset(view->cargo[slot].name, 0, sizeof view->cargo[slot].name);
+		if (name_len != 0)
+			memcpy(view->cargo[slot].name, body + 28, name_len);
+		return 0;
+	}
+	return -1;
+}
+
+/* 4 when the delta was not applied and a full snapshot was
+ * requested. The scratch stays local, so a failed op leaves
+ * the caller's image unchanged.
+ */
+static int refuse_delta(int fd)
+{
+	if (send_request_full(fd) != 0)
+		return -1;
+	return 4;
+}
+
+/* 1 the scratch replaced the image. 4 the image was left as it
+ * was. 0 a matching delta was not newer. -1 the ruleset changed
+ * or the request could not be sent. The caller has already
+ * checked that the frame bytes form a complete op list.
+ */
+static int apply_delta(int fd, struct view_image *view, uint64_t account,
+		       const struct proto_view_delta *delta, const uint8_t *ops,
+		       uint32_t op_bytes)
+{
+	struct view_image scratch;
+	uint32_t off = 0;
+	uint32_t i;
+
+	if (!view->have_generation)
+		return 4;
+	if (delta->ruleset_id != view->ruleset_id)
+		return -1;
+	if (delta->base_world_version != view->world_version ||
+	    (delta->flags & (uint32_t)PROTO_VIEW_MORE) != 0)
+		return refuse_delta(fd);
+	if (delta->generation <= view->generation)
+		return 0;
+	scratch = *view;
+	for (i = 0; i < delta->op_count; i++) {
+		struct proto_delta_op op;
+
+		if (off > op_bytes || sizeof op > op_bytes - off)
+			return refuse_delta(fd);
+		memcpy(&op, ops + off, sizeof op);
+		off += (uint32_t)sizeof op;
+		if (op.reserved != 0 || op.nbytes > op_bytes - off)
+			return refuse_delta(fd);
+		if (apply_one(&scratch, account, op.code, ops + off, op.nbytes) != 0)
+			return refuse_delta(fd);
+		off += op.nbytes;
+	}
+	if (off != op_bytes)
+		return refuse_delta(fd);
+	scratch.generation = delta->generation;
+	scratch.sim_tick = delta->sim_tick;
+	scratch.flags = delta->flags &
+			((uint32_t)PROTO_VIEW_PAUSED | (uint32_t)PROTO_VIEW_PAUSE_GM);
+	scratch.world_version = delta->world_version;
+	scratch.agent_version = delta->agent_version;
+	scratch.have_generation = 1;
+	*view = scratch;
+	return 1;
+}
+
+/* 1 applied a newer snapshot or a matching delta. 2 is REJECT
+ * NOT_ALLOWED. 3 stored a RESULT or a SAY and left the map as
+ * it was. 4 consumed a delta and left the map as it was. A
+ * mismatch, MORE, or a failed op also asks for a full snapshot.
+ * 0 is a snapshot or a matching delta that was not newer. -1
+ * closes the view: a short read, a bad frame, or a rejection
+ * that drops the socket.
  */
 static int take_frame(int fd, struct view_image *view, uint64_t account)
 {
@@ -1687,9 +2036,8 @@ static int take_frame(int fd, struct view_image *view, uint64_t account)
 		}
 		if (off != frame.nbytes)
 			return -1;
-		if (send_request_full(fd) != 0)
-			return -1;
-		return 4;
+		return apply_delta(fd, view, account, &delta, payload + sizeof delta,
+				   frame.nbytes - (uint32_t)sizeof delta);
 	}
 	if (frame.type != PROTO_VIEW_SNAPSHOT || frame.nbytes != sizeof snap)
 		return -1;
