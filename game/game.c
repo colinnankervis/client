@@ -1697,6 +1697,22 @@ static uint64_t command_target(const struct view_image *view, uint16_t action_id
 	return entity;
 }
 
+static uint64_t player_seq;
+
+static void fill_player_token(struct proto_action *action)
+{
+	char text[PROTO_RESUME_TOKEN_MAX];
+	int n;
+
+	player_seq++;
+	n = snprintf(text, sizeof text, "player:%llu", (unsigned long long)player_seq);
+	if (n < 1 || n >= (int)sizeof text)
+		n = 0;
+	action->token_len = (uint16_t)n;
+	if (n > 0)
+		memcpy(action->resume_token, text, (size_t)n);
+}
+
 static int send_command(int fd, uint64_t actor, uint16_t action_id, int32_t x, int32_t y,
 			uint64_t target)
 {
@@ -1715,11 +1731,11 @@ static int send_command(int fd, uint64_t actor, uint16_t action_id, int32_t x, i
 	cmd.action.seq = 0;
 	cmd.action.actor_id = actor;
 	cmd.action.action_id = action_id;
-	cmd.action.reserved0 = 0;
 	cmd.action.reserved1 = 0;
 	cmd.action.x = x;
 	cmd.action.y = y;
 	cmd.action.target_id = target;
+	fill_player_token(&cmd.action);
 	memcpy(msg, &frame, sizeof frame);
 	memcpy(msg + sizeof frame, &cmd, sizeof cmd);
 	return send_all(fd, msg, sizeof msg);

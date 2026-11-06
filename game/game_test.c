@@ -1080,7 +1080,12 @@ static void check_aimed(const uint8_t *msg, size_t n, uint64_t actor,
 	check(cmd.action.seq == 0, "command seq");
 	check(cmd.action.actor_id == actor, "command actor");
 	check(cmd.action.action_id == action_id, "command action");
-	check(cmd.action.reserved0 == 0, "command reserved0");
+	check(cmd.action.token_len >= 8 && cmd.action.token_len <= PROTO_RESUME_TOKEN_MAX,
+	      "command token len");
+	check(memcmp(cmd.action.resume_token, "player:", 7) == 0, "command token prefix");
+	check(cmd.action.token_len < PROTO_RESUME_TOKEN_MAX &&
+		      cmd.action.resume_token[cmd.action.token_len] == 0,
+	      "command token tail");
 	check(cmd.action.reserved1 == 0, "command reserved1");
 	check(cmd.action.x == x, "command x");
 	check(cmd.action.y == y, "command y");
@@ -1140,7 +1145,7 @@ static void write_reject(int fd, uint16_t reason, uint32_t action_id)
 	frame.nbytes = (uint32_t)sizeof rej;
 	frame.reserved = 0;
 	rej.reason = reason;
-	rej.reserved = 0;
+	rej.token_len = 0;
 	rej.action_id = action_id;
 	memcpy(msg, &frame, sizeof frame);
 	memcpy(msg + sizeof frame, &rej, sizeof rej);
