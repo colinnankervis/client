@@ -3866,7 +3866,21 @@ static void test_play(int kind)
 		}
 		write_object_replace(game_fd, 5, 5, 9, 9, 4, &ahead);
 		if (take_request_full(game_fd, "play stale base asks for a full snapshot") != 0 ||
-		    !socket_quiet(game_fd) || write_fd_all(master, "d") != 0 ||
+		    !socket_quiet(game_fd)) {
+			check(0, "play stale base");
+			goto done;
+		}
+		{
+			const char cap_body[] = "(:capability-request)";
+
+			write_view_msg(game_fd, (uint16_t)PROTO_VIEW_CAPABILITY, PROTO_VIEW_MAGIC,
+				       cap_body, sizeof cap_body - 1u);
+			if (!socket_quiet(game_fd)) {
+				check(0, "play capability ignored");
+				goto done;
+			}
+		}
+		if (write_fd_all(master, "d") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 			check(0, "play apply command");
 			goto done;

@@ -2039,6 +2039,15 @@ static int take_frame(int fd, struct view_image *view, uint64_t account)
 		return apply_delta(fd, view, account, &delta, payload + sizeof delta,
 				   frame.nbytes - (uint32_t)sizeof delta);
 	}
+	if (frame.type == PROTO_VIEW_CAPABILITY) {
+		uint8_t body[PROTO_CAPABILITY_MAX];
+
+		if (frame.nbytes == 0 || frame.nbytes > PROTO_CAPABILITY_MAX)
+			return -1;
+		if (view_read(fd, body, frame.nbytes) != 0)
+			return -1;
+		return 4;
+	}
 	if (frame.type != PROTO_VIEW_SNAPSHOT || frame.nbytes != sizeof snap)
 		return -1;
 	memset(&snap, 0, sizeof snap);
