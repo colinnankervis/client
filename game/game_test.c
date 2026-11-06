@@ -361,7 +361,8 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 			   const void *payload, size_t n)
 {
 	struct proto_frame frame;
-	uint8_t msg[sizeof frame + sizeof(struct proto_view_say)];
+	/* RESULT is larger than SAY after the version fields. */
+	uint8_t msg[sizeof frame + sizeof(struct proto_view_result)];
 
 	if (n > sizeof msg - sizeof frame) {
 		check(0, "view payload fits");
