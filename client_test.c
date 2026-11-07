@@ -55,12 +55,12 @@ static void set_game_bin(const char *argv0)
 	int n;
 
 	if (slash == NULL)
-		n = snprintf(game_bin, sizeof game_bin, "cclient");
+		n = snprintf(game_bin, sizeof game_bin, "client");
 	else
-		n = snprintf(game_bin, sizeof game_bin, "%.*s/cclient",
+		n = snprintf(game_bin, sizeof game_bin, "%.*s/client",
 			     (int)(slash - argv0), argv0);
 	if (n < 0 || (size_t)n >= sizeof game_bin) {
-		fprintf(stderr, "fail: cclient path\n");
+		fprintf(stderr, "fail: client path\n");
 		exit(1);
 	}
 }

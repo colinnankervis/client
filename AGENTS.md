@@ -1,6 +1,7 @@
 # Project instructions
 
 - Clients only. A same-named type in protocol/ is the definition; this tree is an implementation.
+- The program is `client.c`. The test is `client_test.c`. The binary is `build/client`.
 - text/ and gui/ have no anchor yet. Do not invent one in a source file.
 
 ## Branch rules
