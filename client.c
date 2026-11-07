@@ -40,7 +40,7 @@
  */
 
 #include "session/session.h"
-#include "game/client_config.h"
+#include "client_config.h"
 #include "rulesets/ruleset5/ruleset5.h"
 #include "login/login.h"
 #include "view/view.h"

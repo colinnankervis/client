@@ -14,7 +14,7 @@
 
 #include "rulesets/ruleset5/ruleset5.h"
 #include "rulesets/ruleset5.h"
-#include "game/client_config.h"
+#include "client_config.h"
 
 #include <string.h>
 
