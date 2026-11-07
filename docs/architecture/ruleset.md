@@ -1,6 +1,8 @@
 Client ruleset presentation
 ===========================
 
+Clients get a **presentation**; agents get a **readout**. Both are the consumer’s perception of the ruleset. The simulation contract itself stays in the protocol repository.
+
 The simulation contract stays in the protocol repository,
 `rulesets/ruleset_contract.h`, and is described in that repository's
 `docs/architecture/ruleset.md`. This note does not redefine
@@ -83,7 +85,8 @@ Designation 10 is `&`. Designation 20 is `#`. Designation 11 is
 Command characters come from the key file. The names are the
 protocol symbols. `QUIT` is the client's own key. The sample
 `client.conf` binds `PROTO_ACTION_W` to `w` (north),
-`PROTO_ACTION_A` to `a` (west), `PROTO_ACTION_S` to `s` (south),
+`PROTO_ACTION_A` to `a` (west),
+`PROTO_ACTION_S` to `s` (south),
 `PROTO_ACTION_D` to `d` (east), `PROTO_ACTION_HARVEST` to `h`,
 and `PROTO_ACTION_DEPOSIT` to `b`. `QUIT` is `q`. The same
 file also binds `PROTO_ACTION_KICK` to `k`, `PROTO_ACTION_DESTROY`
