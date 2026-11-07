@@ -2,15 +2,15 @@
 
 Companion to protocol docs/architecture/map6.md.
 
-## Local map (cache)
+## Presentation
 
-The client holds one sparse local map (same geometry as the world) that starts empty. It is a non-authoritative cache. The server-side belief map is the source of truth and is loaded on login when present and geometry matches.
+The client’s perception of the ruleset is called the presentation. The client holds one sparse local map (same geometry as the world) that starts empty. It is a non-authoritative cache. The server-side belief map is the source of truth and is loaded on login when present and geometry matches.
 
 ## Merge
 
 One merge routine accepts a sequence of ordinary snapshots. Each carries origin/offset, publisher tag, geometry id, and per-cell generation watermark. A lone player is the degenerate case of a single publisher (tag 0, own 9×9). The same path will later accept teammate snapshots without change.
 
-Cells and objects are placed at world coordinates. The live window is the 9×9 centered on the player (derived on the fly). Cells outside it are remembered. The curses viewport keeps the player body fixed at center and slides the map underneath; live cells are full intensity, remembered cells are dimmer.
+Cells and objects are placed at world coordinates. The live window is the 9×9 centered on the player (derived on the fly). Cells outside it are remembered. The presentation (curses viewport) keeps the player body fixed at center and slides the map underneath; live cells are full intensity, remembered cells are dimmer.
 
 ## Persistence
 
