@@ -33,7 +33,8 @@
 
 /* Recent PROTO_VIEW_RESULT rows and spoken lines. The newest is
  * the last. say_account 0 is an action result. A spoken line
- * also keeps the username from that frame.
+ * also keeps the username from that frame. A gm_note row prints
+ * say_text with no action label and no "name:" prefix.
  */
 #define VIEW_RESULT_CAP 8u
 
@@ -49,6 +50,7 @@ struct view_result {
 	uint64_t say_account;
 	char say_text[PROTO_SAY_MAX + 1];
 	char say_name[PROTO_SAY_NAME_MAX + 1];
+	int gm_note;
 };
 
 /* One action from this account's published affordance set. */
