@@ -1579,6 +1579,46 @@ static void note_say(struct view_image *view, const struct proto_view_say *row)
 	push_result(view, &kept);
 }
 
+static void note_gm_line(struct view_image *view, const char *text)
+{
+	struct view_result kept;
+	size_t n;
+
+	memset(&kept, 0, sizeof kept);
+	kept.gm_note = 1;
+	n = text != NULL ? strlen(text) : 0;
+	if (n > PROTO_SAY_MAX)
+		n = PROTO_SAY_MAX;
+	if (n > 0)
+		memcpy(kept.say_text, text, n);
+	kept.say_text[n] = '\0';
+	push_result(view, &kept);
+}
+
+static void note_gm_text(struct view_image *view, const uint8_t *text, uint16_t len)
+{
+	uint16_t i = 0;
+
+	while (i < len) {
+		uint16_t start = i;
+		char line[PROTO_SAY_MAX + 1];
+		uint16_t n;
+
+		while (i < len && text[i] != '\n')
+			i++;
+		n = (uint16_t)(i - start);
+		if (n > PROTO_SAY_MAX)
+			n = PROTO_SAY_MAX;
+		if (n > 0) {
+			memcpy(line, text + start, n);
+			line[n] = '\0';
+			note_gm_line(view, line);
+		}
+		if (i < len && text[i] == '\n')
+			i++;
+	}
+}
+
 /* 1 the generation was newer and is now stored. 0 the frame was
  * older or the same and was discarded. -1 is a bad frame.
  */
@@ -2000,6 +2040,18 @@ static int take_frame(int fd, struct view_image *view, uint64_t account)
 		note_say(view, &said);
 		return 3;
 	}
+	if (frame.type == PROTO_VIEW_GM_REPLY &&
+	    frame.nbytes == sizeof(struct proto_gm_reply)) {
+		struct proto_gm_reply reply;
+
+		memset(&reply, 0, sizeof reply);
+		if (view_read(fd, &reply, sizeof reply) != 0)
+			return -1;
+		if (reply.reserved != 0 || reply.text_len > PROTO_GM_TEXT_MAX)
+			return -1;
+		note_gm_text(view, reply.text, reply.text_len);
+		return 3;
+	}
 	if (frame.type == PROTO_VIEW_REJECT && frame.nbytes == sizeof rej) {
 		memset(&rej, 0, sizeof rej);
 		if (view_read(fd, &rej, sizeof rej) != 0)
@@ -2216,6 +2268,118 @@ static int send_say(int fd, const char *name, const char *text, uint16_t text_le
 	memcpy(msg, &frame, sizeof frame);
 	memcpy(msg + sizeof frame, &body, sizeof body);
 	return send_all(fd, msg, sizeof msg);
+}
+
+static int send_gm(int fd, const struct proto_gm_admin *body)
+{
+	struct proto_frame frame;
+	uint8_t msg[sizeof frame + sizeof *body];
+
+	if (body == NULL || !proto_gm_admin_ok(body))
+		return -1;
+	memset(&frame, 0, sizeof frame);
+	memset(msg, 0, sizeof msg);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = (uint16_t)PROTO_VIEW_GM;
+	frame.nbytes = (uint32_t)sizeof *body;
+	memcpy(msg, &frame, sizeof frame);
+	memcpy(msg + sizeof frame, body, sizeof *body);
+	return send_all(fd, msg, sizeof msg);
+}
+
+static int gm_name_token(const char *text, uint8_t *dst, uint8_t *len_out)
+{
+	size_t n;
+
+	if (text == NULL)
+		return -1;
+	n = strlen(text);
+	if (n == 0 || n > 31)
+		return -1;
+	memset(dst, 0, 32);
+	memcpy(dst, text, n);
+	*len_out = (uint8_t)n;
+	return 0;
+}
+
+static int gm_slot_token(const char *text, uint16_t *out)
+{
+	char *end = NULL;
+	unsigned long n;
+
+	if (text == NULL || text[0] < '0' || text[0] > '9')
+		return -1;
+	errno = 0;
+	n = strtoul(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0' || n > 7ul)
+		return -1;
+	*out = (uint16_t)n;
+	return 0;
+}
+
+static int gm_caste_token(const char *text, int32_t *out)
+{
+	char *end = NULL;
+	unsigned long n;
+
+	if (text == NULL || text[0] < '0' || text[0] > '9')
+		return -1;
+	errno = 0;
+	n = strtoul(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0' || n < 1ul || n > 2147483647ul)
+		return -1;
+	*out = (int32_t)n;
+	return 0;
+}
+
+/* 0 filled a frame proto_gm_admin_ok accepts. -1 the line is not a command. */
+static int parse_gm_line(const char *line, struct proto_gm_admin *out)
+{
+	char buf[PROTO_SAY_MAX + 1];
+	char *tok[5];
+	char *p;
+	int nt = 0;
+
+	memset(out, 0, sizeof *out);
+	if (line == NULL)
+		return -1;
+	snprintf(buf, sizeof buf, "%s", line);
+	p = buf;
+	while (*p == ' ')
+		p++;
+	while (*p != '\0' && nt < 5) {
+		tok[nt++] = p;
+		while (*p != '\0' && *p != ' ')
+			p++;
+		if (*p == ' ') {
+			*p++ = '\0';
+			while (*p == ' ')
+				p++;
+		}
+	}
+	if (*p != '\0')
+		return -1;
+	if (nt == 2 && strcmp(tok[0], "slots") == 0) {
+		out->op = (uint16_t)PROTO_GM_SLOTS;
+		if (gm_name_token(tok[1], out->worker, &out->worker_len) != 0)
+			return -1;
+	} else if (nt == 3 && strcmp(tok[0], "unload") == 0) {
+		out->op = (uint16_t)PROTO_GM_UNLOAD;
+		if (gm_name_token(tok[1], out->worker, &out->worker_len) != 0 ||
+		    gm_slot_token(tok[2], &out->slot) != 0)
+			return -1;
+	} else if (nt == 5 && strcmp(tok[0], "load") == 0) {
+		out->op = (uint16_t)PROTO_GM_LOAD;
+		if (gm_name_token(tok[1], out->worker, &out->worker_len) != 0 ||
+		    gm_slot_token(tok[2], &out->slot) != 0 ||
+		    gm_name_token(tok[3], out->selector, &out->selector_len) != 0 ||
+		    gm_caste_token(tok[4], &out->caste_id) != 0)
+			return -1;
+	} else {
+		return -1;
+	}
+	return proto_gm_admin_ok(out) ? 0 : -1;
 }
 
 static int64_t mono_ms(void)
@@ -2781,7 +2945,7 @@ enum {
 	STOP_FAIL = 4
 };
 
-enum { PLAY_QCAP = 8, SAY_QCAP = 4 };
+enum { PLAY_QCAP = 8, SAY_QCAP = 4, GM_QCAP = 4 };
 
 struct play_cmd {
 	uint16_t id;
@@ -2839,6 +3003,11 @@ struct play_state {
 	int say_qh;
 	int say_qt;
 	int say_qn;
+	int gming;
+	struct proto_gm_admin gm_q[GM_QCAP];
+	int gm_qh;
+	int gm_qt;
+	int gm_qn;
 	uint64_t selected_id;
 	struct termios saved_termios;
 	int termios_ok;
@@ -2981,6 +3150,12 @@ static void format_result(char *dst, size_t cap, const struct view_result *row)
 	if (dst == NULL || cap == 0)
 		return;
 	dst[0] = '\0';
+	if (row->gm_note) {
+		n = snprintf(dst, cap, "%s", row->say_text);
+		if (n < 0)
+			dst[0] = '\0';
+		return;
+	}
 	if (row->say_account != 0) {
 		if (row->say_name[0] != '\0')
 			snprintf(who, sizeof who, "%s", row->say_name);
@@ -3603,7 +3778,7 @@ static void *display_main(void *arg)
 		arg_action = st->arg_action;
 		arg_value = st->arg_value;
 		arg_digits = st->arg_digits;
-		saying = st->saying;
+		saying = st->saying || st->gming;
 		memcpy(say_text, st->say_text, sizeof say_text);
 		memcpy(status, st->status, sizeof status);
 		if (st->tick != seen) {
@@ -3649,7 +3824,7 @@ static void *display_main(void *arg)
 		arg_action = st->arg_action;
 		arg_value = st->arg_value;
 		arg_digits = st->arg_digits;
-		saying = st->saying;
+		saying = st->saying || st->gming;
 		memcpy(say_text, st->say_text, sizeof say_text);
 		memcpy(status, st->status, sizeof status);
 		pthread_mutex_unlock(&st->mu);
@@ -3695,6 +3870,24 @@ static int queue_say(struct play_state *st)
 	st->say_qlen[st->say_qt] = (uint16_t)st->say_len;
 	st->say_qt = (st->say_qt + 1) % SAY_QCAP;
 	st->say_qn++;
+	return 1;
+}
+
+static int queue_gm(struct play_state *st)
+{
+	struct proto_gm_admin body;
+
+	if (st->say_len <= 0 || parse_gm_line(st->say_text, &body) != 0) {
+		note_gm_line(&st->shown, "bad gm command");
+		st->tick++;
+		pthread_cond_broadcast(&st->cv);
+		return 0;
+	}
+	if (st->gm_qn >= GM_QCAP)
+		return 0;
+	st->gm_q[st->gm_qt] = body;
+	st->gm_qt = (st->gm_qt + 1) % GM_QCAP;
+	st->gm_qn++;
 	return 1;
 }
 
@@ -4112,9 +4305,12 @@ static int handle_byte(struct play_state *st, unsigned char c)
 	int dy = 0;
 
 	pthread_mutex_lock(&st->mu);
-	if (st->saying) {
+	if (st->saying || st->gming) {
+		int gm_line = st->gming;
+
 		if (c == 0x1b) {
 			st->saying = 0;
+			st->gming = 0;
 			st->say_len = 0;
 			st->say_text[0] = '\0';
 			touch_prompt(st);
@@ -4123,8 +4319,9 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		}
 		if (c == '\n' || c == '\r') {
 			if (st->say_len > 0)
-				queued = queue_say(st);
+				queued = gm_line ? queue_gm(st) : queue_say(st);
 			st->saying = 0;
+			st->gming = 0;
 			st->say_len = 0;
 			st->say_text[0] = '\0';
 			touch_prompt(st);
@@ -4220,6 +4417,17 @@ static int handle_byte(struct play_state *st, unsigned char c)
 	if (st->arg_action == 0 && bind_hit(&client_binds.say, byte, code)) {
 		drop_wait(st);
 		st->saying = 1;
+		st->gming = 0;
+		st->say_len = 0;
+		st->say_text[0] = '\0';
+		touch_prompt(st);
+		pthread_mutex_unlock(&st->mu);
+		return 0;
+	}
+	if (st->gm && st->arg_action == 0 && bind_hit(&client_binds.gm, byte, code)) {
+		drop_wait(st);
+		st->gming = 1;
+		st->saying = 0;
 		st->say_len = 0;
 		st->say_text[0] = '\0';
 		touch_prompt(st);
@@ -4648,6 +4856,26 @@ static void *network_main(void *arg)
 				continue;
 			}
 		}
+		{
+			struct proto_gm_admin gm_body;
+			int have_gm = 0;
+
+			pthread_mutex_lock(&st->mu);
+			if (st->gm_qn > 0) {
+				gm_body = st->gm_q[st->gm_qh];
+				st->gm_qh = (st->gm_qh + 1) % GM_QCAP;
+				st->gm_qn--;
+				have_gm = 1;
+			}
+			pthread_mutex_unlock(&st->mu);
+			if (have_gm) {
+				if (send_gm(st->fd, &gm_body) != 0) {
+					request_stop(st, STOP_FAIL);
+					break;
+				}
+				continue;
+			}
+		}
 		left = next_hb - now;
 		if (left > 200)
 			left = 200;
@@ -4990,8 +5218,8 @@ static int password_text_ok(const char *text)
  * still named PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored.
  * The six movement and cargo actions and QUIT are required. Kick,
  * destroy, create, terrain, pickup, drop, pause, unpause, trace
- * mode, and trace target may be omitted. SAY and the cursor names
- * may be omitted. A
+ * mode, and trace target may be omitted. SAY, GM, and the cursor names
+ * may be omitted. An omitted GM uses ':' when that byte is free. A
  * value is one byte or one of UP, DOWN, LEFT, RIGHT, ENTER, and
  * F1 through F12. A byte or a word used twice is a bad file.
  */
@@ -5022,6 +5250,7 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_TRACE_TARGET", (int)PROTO_ACTION_TRACE_TARGET, 0 },
 	{ "QUIT", -1, 1 },
 	{ "SAY", -2, 0 },
+	{ "GM", -7, 0 },
 	{ "CURSOR_UP", -3, 0 },
 	{ "CURSOR_DOWN", -4, 0 },
 	{ "CURSOR_LEFT", -5, 0 },
@@ -5084,7 +5313,7 @@ static int key_taken(const struct client_binds *b, const struct client_key *key)
 {
 	int i;
 
-	if (same_key(&b->quit, key) || same_key(&b->say, key) ||
+	if (same_key(&b->quit, key) || same_key(&b->say, key) || same_key(&b->gm, key) ||
 	    same_key(&b->cursor_up, key) || same_key(&b->cursor_down, key) ||
 	    same_key(&b->cursor_left, key) || same_key(&b->cursor_right, key))
 		return 1;
@@ -5127,6 +5356,12 @@ static int assign_bind(struct client_binds *b, int seen[], int *quit_seen,
 			return -1;
 		b->say = *key;
 		*say_seen = 1;
+		return 0;
+	}
+	if (id == -7) {
+		if (b->gm.byte != 0 || b->gm.code != 0)
+			return -1;
+		b->gm = *key;
 		return 0;
 	}
 	if (id < 0) {
@@ -5222,6 +5457,19 @@ static void fill_cursor_defaults(struct client_binds *b)
 	}
 }
 
+/* An omitted GM name uses ':', unless that byte is already a command. */
+static void fill_gm_default(struct client_binds *b)
+{
+	struct client_key key;
+
+	if (b->gm.byte != 0 || b->gm.code != 0)
+		return;
+	memset(&key, 0, sizeof key);
+	key.byte = ':';
+	if (!key_taken(b, &key))
+		b->gm = key;
+}
+
 /* 0 loaded. -1 already reported. flag_path wins. Otherwise a
  * non-empty CLIENT_CONFIG. Otherwise ./client.conf. The chosen
  * path does not fall through to the next one.
@@ -5274,6 +5522,7 @@ static int load_client_config(const char *flag_path)
 		return -1;
 	}
 	fill_cursor_defaults(&next);
+	fill_gm_default(&next);
 	client_binds = next;
 	return 0;
 }

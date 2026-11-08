@@ -309,7 +309,8 @@ static void check_login_frame(const uint8_t *msg, size_t n, const uint8_t *key)
 	check(memcmp(body.key, key, PROTO_TOKEN_BYTES) == 0, "login key bytes");
 }
 
-static void write_hello(int fd, uint64_t account, uint64_t game, int dirty)
+static void write_hello_kind(int fd, uint64_t account, uint64_t game, int dirty,
+			     uint16_t kind)
 {
 	struct proto_frame frame;
 	struct proto_view_hello hello;
@@ -322,7 +323,7 @@ static void write_hello(int fd, uint64_t account, uint64_t game, int dirty)
 	frame.type = PROTO_VIEW_HELLO;
 	frame.nbytes = (uint32_t)sizeof hello;
 	hello.token.account_id = account;
-	hello.token.kind = PROTO_ACCOUNT_PLAYER;
+	hello.token.kind = kind;
 	hello.token.expires_unix = 1700000000;
 	hello.game_id = game;
 	if (dirty)
@@ -330,6 +331,11 @@ static void write_hello(int fd, uint64_t account, uint64_t game, int dirty)
 	memcpy(msg, &frame, sizeof frame);
 	memcpy(msg + sizeof frame, &hello, sizeof hello);
 	check(write_all(fd, msg, sizeof msg) == 0, "write hello");
+}
+
+static void write_hello(int fd, uint64_t account, uint64_t game, int dirty)
+{
+	write_hello_kind(fd, account, game, dirty, PROTO_ACCOUNT_PLAYER);
 }
 
 static void write_hello_named(int fd, uint64_t account, uint64_t game, const char *name)
@@ -361,8 +367,8 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 			   const void *payload, size_t n)
 {
 	struct proto_frame frame;
-	/* RESULT is larger than SAY after the version fields. */
-	uint8_t msg[sizeof frame + sizeof(struct proto_view_result)];
+	/* GM_REPLY is the largest view body this peer writes. */
+	uint8_t msg[sizeof frame + sizeof(struct proto_gm_reply)];
 
 	if (n > sizeof msg - sizeof frame) {
 		check(0, "view payload fits");
@@ -4585,6 +4591,369 @@ done:
 	remove_tree(home, account);
 }
 
+static void test_gm_admin_ok(void)
+{
+	struct proto_gm_admin row;
+
+	memset(&row, 0, sizeof row);
+	row.op = (uint16_t)PROTO_GM_SLOTS;
+	row.worker_len = 7;
+	memcpy(row.worker, "worker1", 7);
+	check(proto_gm_admin_ok(&row), "slots admin ok");
+	row.slot = 1;
+	check(!proto_gm_admin_ok(&row), "slots slot rejected");
+	memset(&row, 0, sizeof row);
+	row.op = (uint16_t)PROTO_GM_UNLOAD;
+	row.worker_len = 7;
+	memcpy(row.worker, "worker1", 7);
+	row.slot = 8;
+	check(!proto_gm_admin_ok(&row), "unload slot rejected");
+	row.slot = 0;
+	check(proto_gm_admin_ok(&row), "unload admin ok");
+	memset(&row, 0, sizeof row);
+	row.op = (uint16_t)PROTO_GM_LOAD;
+	row.worker_len = 7;
+	memcpy(row.worker, "worker1", 7);
+	row.slot = 0;
+	row.selector_len = 10;
+	memcpy(row.selector, "testagent1", 10);
+	row.caste_id = 0;
+	check(!proto_gm_admin_ok(&row), "load caste rejected");
+	row.caste_id = 1;
+	check(proto_gm_admin_ok(&row), "load admin ok");
+	row.selector[3] = ' ';
+	check(!proto_gm_admin_ok(&row), "load selector rejected");
+}
+
+static void write_gm_reply(int fd, const char *text)
+{
+	struct proto_gm_reply body;
+	size_t n;
+
+	memset(&body, 0, sizeof body);
+	n = strlen(text);
+	if (n > PROTO_GM_TEXT_MAX)
+		n = PROTO_GM_TEXT_MAX;
+	body.op = (uint16_t)PROTO_GM_SLOTS;
+	body.status = 0;
+	body.text_len = (uint16_t)n;
+	memcpy(body.text, text, n);
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_GM_REPLY, PROTO_VIEW_MAGIC, &body,
+		       sizeof body);
+}
+
+static void check_gm_admin(const uint8_t *msg, size_t n, uint16_t op, uint16_t slot,
+			   int32_t caste, const char *worker, const char *selector)
+{
+	struct proto_frame frame;
+	struct proto_gm_admin body;
+	size_t worker_n;
+	size_t selector_n;
+
+	check(n == sizeof frame + sizeof body, "gm length");
+	if (n < sizeof frame + sizeof body)
+		return;
+	memcpy(&frame, msg, sizeof frame);
+	memcpy(&body, msg + sizeof frame, sizeof body);
+	check(frame.magic == PROTO_VIEW_MAGIC, "gm magic");
+	check(frame.version == (uint16_t)PROTO_LAYOUT_VERSION, "gm version");
+	check(frame.type == (uint16_t)PROTO_VIEW_GM, "gm type");
+	check(frame.nbytes == sizeof body, "gm nbytes");
+	check(frame.reserved == 0, "gm reserved");
+	check(proto_gm_admin_ok(&body), "gm admin ok");
+	check(body.op == op, "gm op");
+	check(body.slot == slot, "gm slot");
+	check(body.caste_id == caste, "gm caste");
+	worker_n = strlen(worker);
+	check(body.worker_len == worker_n &&
+		      memcmp(body.worker, worker, worker_n) == 0,
+	      "gm worker");
+	if (selector == NULL || selector[0] == '\0')
+		check(body.selector_len == 0, "gm selector empty");
+	else {
+		selector_n = strlen(selector);
+		check(body.selector_len == selector_n &&
+			      memcmp(body.selector, selector, selector_n) == 0,
+		      "gm selector");
+	}
+}
+
+/* kind 0 prints a slots reply and a local bad line. kind 1 sends
+ * slots, unload, and load. kind 2 is a player: ':' does not open
+ * the line, and q still quits.
+ */
+static void test_gm_session(int kind)
+{
+	static const char conf[] =
+		"PROTO_ACTION_W=w\n"
+		"PROTO_ACTION_A=a\n"
+		"PROTO_ACTION_S=s\n"
+		"PROTO_ACTION_D=d\n"
+		"PROTO_ACTION_HARVEST=h\n"
+		"PROTO_ACTION_DEPOSIT=j\n"
+		"QUIT=q\n"
+		"SAY=m\n";
+	char home[] = "/tmp/game-lab.XXXXXX";
+	char conf_path[] = "/tmp/client-gm-XXXXXX";
+	char origin[64];
+	char body[256];
+	char hex[65];
+	char req[2048];
+	uint8_t key[PROTO_TOKEN_BYTES];
+	uint8_t msg[128];
+	uint8_t frame[sizeof(struct proto_frame) + sizeof(struct proto_gm_admin)];
+	struct child child;
+	struct captured cap;
+	uint16_t http_port = 0;
+	uint16_t game_port = 0;
+	uint16_t east_only[1];
+	int http_l = -1;
+	int game_l = -1;
+	int list_fd = -1;
+	int http_fd = -1;
+	int game_fd = -1;
+	int master = -1;
+	int slave = -1;
+	int started = 0;
+	int finished = 0;
+	int conf_made = 0;
+	int marks = 1;
+	int cfd;
+	size_t req_n = 0;
+	size_t n = 0;
+	size_t frame_n = 0;
+	const uint64_t account = 8;
+	const uint64_t game = 16;
+	uint16_t hello_kind = kind == 2 ? (uint16_t)PROTO_ACCOUNT_PLAYER
+				       : (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+	char *av[10];
+	ssize_t wrote;
+
+	east_only[0] = (uint16_t)PROTO_ACTION_D;
+	with_home(home);
+	if (home[0] == '\0')
+		return;
+	fill_key(key, 0x5a);
+	put_hex(key, hex, 0);
+	hex[64] = '\0';
+	http_l = listen_local(&http_port);
+	game_l = listen_local(&game_port);
+	check(http_l >= 0 && game_l >= 0, "gm listen");
+	if (http_l < 0 || game_l < 0 || open_pty(&master, &slave) != 0) {
+		check(0, "gm pty");
+		goto done;
+	}
+	cfd = mkstemp(conf_path);
+	if (cfd < 0) {
+		check(0, "gm config");
+		goto done;
+	}
+	wrote = write(cfd, conf, sizeof conf - 1);
+	if (wrote < 0 || (size_t)wrote != sizeof conf - 1) {
+		close(cfd);
+		unlink(conf_path);
+		check(0, "gm config write");
+		goto done;
+	}
+	if (close(cfd) != 0) {
+		unlink(conf_path);
+		check(0, "gm config write");
+		goto done;
+	}
+	setenv("CLIENT_CONFIG", conf_path, 1);
+	conf_made = 1;
+	snprintf(body, sizeof body, "key %s\nhost 127.0.0.1\nport %u\n", hex,
+		 (unsigned)game_port);
+	snprintf(origin, sizeof origin, "http://127.0.0.1:%u", (unsigned)http_port);
+	av[0] = game_bin;
+	av[1] = "--web";
+	av[2] = origin;
+	av[3] = "--username";
+	av[4] = "alice";
+	av[5] = "--password";
+	av[6] = "a&b";
+	av[7] = "--game";
+	av[8] = "alpha";
+	av[9] = NULL;
+	setenv("GAME_HOME", home, 1);
+	memset(&cap, 0, sizeof cap);
+	if (start_child_in(av, &child, slave) != 0) {
+		check(0, "gm start");
+		goto done;
+	}
+	started = 1;
+	close(slave);
+	slave = -1;
+	if (serve_list(http_l, http_port, "id 16 name alpha\n", &list_fd) != 0) {
+		check(0, "gm game list");
+		goto done;
+	}
+	if (wait_fd(http_l, POLLIN, 2000) <= 0) {
+		check(0, "gm accept timed out");
+		goto done;
+	}
+	http_fd = accept(http_l, NULL, NULL);
+	if (http_fd < 0 || read_http_request(http_fd, req, sizeof req, &req_n) != 0) {
+		check(0, "gm read request");
+		goto done;
+	}
+	check_http_closed(list_fd);
+	check_join_request(req, http_port);
+	if (write_http(http_fd, 200, "OK", body) != 0) {
+		check(0, "gm write join");
+		goto done;
+	}
+	if (wait_fd(game_l, POLLIN, 2000) <= 0) {
+		check(0, "gm game port timed out");
+		goto done;
+	}
+	game_fd = accept(game_l, NULL, NULL);
+	if (game_fd < 0) {
+		check(0, "gm game accept");
+		goto done;
+	}
+	check_http_closed(http_fd);
+	if (read_some(game_fd, msg,
+		      sizeof(struct proto_frame) + sizeof(struct proto_login_key),
+		      &n) != 0) {
+		check(0, "gm read login");
+		goto done;
+	}
+	check_login_frame(msg, n, key);
+	write_hello_kind(game_fd, account, game, 0, hello_kind);
+	write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
+	if (wait_marks(child.err_fd, master, &cap, marks) != 0) {
+		check(0, "gm first prompt");
+		goto done;
+	}
+	if (kind == 2) {
+		uint8_t sink;
+		ssize_t got;
+
+		if (write_fd_all(master, ":") != 0 || !stayed_quiet(game_fd, 150)) {
+			check(0, "gm player colon");
+			goto done;
+		}
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "gm player quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0) {
+			check(0, "gm player did not close");
+			goto done;
+		}
+		got = recv(game_fd, &sink, 1, 0);
+		check(got == 0, "gm player closed");
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "gm player child");
+		finished = 1;
+		check(cap.status == 0, "gm player exits 0");
+		check(strstr(cap.out, "bad gm command\n") == NULL, "gm player no editor");
+		goto done;
+	}
+	if (kind == 0) {
+		write_gm_reply(game_fd, "0 testagent1 1 ready\n1 empty\n");
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+			check(0, "gm reply prompt");
+			goto done;
+		}
+		if (write_fd_all(master, ":nope\n") != 0 || !stayed_quiet(game_fd, 200)) {
+			check(0, "gm bad line sent nothing");
+			goto done;
+		}
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "gm show quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0) {
+			check(0, "gm show did not close");
+			goto done;
+		}
+		{
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "gm show closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "gm show child");
+		finished = 1;
+		check(cap.status == 0, "gm show exits 0");
+		check(strstr(cap.out, "results\n0 testagent1 1 ready\n1 empty\n") != NULL,
+		      "gm reply lines");
+		check(strstr(cap.out, "bad gm command\n") != NULL, "gm bad command");
+		goto done;
+	}
+	if (write_fd_all(master, ":slots worker1\n") != 0 ||
+	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
+		check(0, "gm slots send");
+		goto done;
+	}
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_SLOTS, 0, 0, "worker1", "");
+	if (write_fd_all(master, ":unload worker1 0\n") != 0 ||
+	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
+		check(0, "gm unload send");
+		goto done;
+	}
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_UNLOAD, 0, 0, "worker1", "");
+	if (write_fd_all(master, ":load worker1 0 testagent1 1\n") != 0 ||
+	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
+		check(0, "gm load send");
+		goto done;
+	}
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_LOAD, 0, 1, "worker1",
+		       "testagent1");
+	if (write_fd_all(master, "q\n") != 0) {
+		check(0, "gm send quit");
+		goto done;
+	}
+	if (wait_fd(game_fd, POLLIN, 2000) <= 0) {
+		check(0, "gm send did not close");
+		goto done;
+	}
+	{
+		uint8_t sink;
+		ssize_t got = recv(game_fd, &sink, 1, 0);
+
+		check(got == 0, "gm send closed");
+	}
+	if (finish_child(&child, &cap, 2000) != 0)
+		check(0, "gm send child");
+	finished = 1;
+	check(cap.status == 0, "gm send exits 0");
+done:
+	if (started && !finished)
+		finish_child(&child, &cap, 200);
+	if (game_fd >= 0)
+		close(game_fd);
+	if (http_fd >= 0)
+		close(http_fd);
+	if (list_fd >= 0)
+		close(list_fd);
+	if (http_l >= 0)
+		close(http_l);
+	if (game_l >= 0)
+		close(game_l);
+	if (slave >= 0)
+		close(slave);
+	if (master >= 0)
+		close(master);
+	unsetenv("GAME_HOME");
+	if (conf_made) {
+		unsetenv("CLIENT_CONFIG");
+		unlink(conf_path);
+	}
+	remove_tree(home, account);
+}
+
+static void test_gm(void)
+{
+	test_gm_admin_ok();
+	test_gm_session(0);
+	test_gm_session(1);
+	test_gm_session(2);
+}
+
 int main(int argc, char **argv)
 {
 	(void)argc;
@@ -4614,6 +4983,7 @@ int main(int argc, char **argv)
 	test_web_session(16);
 	test_web_session(17);
 	test_web_session(18);
+	test_gm();
 	test_play(0);
 	test_play(1);
 	test_play(2);
