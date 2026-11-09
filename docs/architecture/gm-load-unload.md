@@ -6,8 +6,8 @@ Companion to agent and protocol `gm-load-unload.md`.
 
 ```
 slots <worker>
-loadagent  <key> <script> <none|single|multi>
-loadfamily <family> <script> <none|single|multi>
+loadagent  <key> <script>
+loadfamily <family> <script>
 unloadagent <key>
 unloadfamily <caste_type>-<ordinal>
 spawnunit <caste_id> <x> <y>
@@ -17,9 +17,9 @@ Examples:
 
 ```
 slots worker1
-loadagent testagent1 harvest multi
-loadfamily testfamily1 soldier multi
-loadfamily testfamily1 overmind none
+loadagent testagent1 harvest
+loadfamily testfamily1 soldier
+loadfamily testfamily1 overmind
 spawnunit 40 3 4
 ```
 
@@ -33,4 +33,4 @@ spawnunit 40 3 4
 
 ## Running parser
 
-`parse_gm_line` still accepts `slots`, `unload <worker> <slot>`, and `load <worker> <slot> <selector> <caste_id>`. A sixth token is a bad command. This file is the grammar that parser changes to.
+`parse_gm_line` accepts `slots <worker>`, `loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily <caste_type>-<ordinal>`. The split is the last hyphen whose suffix is an integer of 1 or more, with no leading zero. A fourth token, or `load <worker> <slot> <selector> <caste_id>`, sends nothing.

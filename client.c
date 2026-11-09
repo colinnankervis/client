@@ -2303,33 +2303,40 @@ static int gm_name_token(const char *text, uint8_t *dst, uint8_t *len_out)
 	return 0;
 }
 
-static int gm_slot_token(const char *text, uint16_t *out)
+/* Last '-' whose suffix is a decimal integer >= 1 with no leading zero.
+ * The prefix must pass proto_gm_name_ok. soldier-elite-12 is type
+ * soldier-elite, ordinal 12.
+ */
+static int gm_display_token(const char *text, uint8_t *script, uint8_t *script_len,
+			    uint32_t *ordinal)
 {
+	const char *dash;
+	const char *suf;
 	char *end = NULL;
 	unsigned long n;
+	size_t pre;
 
-	if (text == NULL || text[0] < '0' || text[0] > '9')
+	if (text == NULL)
+		return -1;
+	dash = strrchr(text, '-');
+	if (dash == NULL || dash == text)
+		return -1;
+	suf = dash + 1;
+	if (suf[0] < '1' || suf[0] > '9')
 		return -1;
 	errno = 0;
-	n = strtoul(text, &end, 10);
-	if (errno != 0 || end == text || *end != '\0' || n > 7ul)
+	n = strtoul(suf, &end, 10);
+	if (errno != 0 || end == suf || *end != '\0' || n < 1ul || n > 4294967295ul)
 		return -1;
-	*out = (uint16_t)n;
-	return 0;
-}
-
-static int gm_caste_token(const char *text, int32_t *out)
-{
-	char *end = NULL;
-	unsigned long n;
-
-	if (text == NULL || text[0] < '0' || text[0] > '9')
+	pre = (size_t)(dash - text);
+	if (pre == 0 || pre > 31)
 		return -1;
-	errno = 0;
-	n = strtoul(text, &end, 10);
-	if (errno != 0 || end == text || *end != '\0' || n < 1ul || n > 2147483647ul)
+	memset(script, 0, 32);
+	memcpy(script, text, pre);
+	*script_len = (uint8_t)pre;
+	if (!proto_gm_name_ok(script, *script_len, 32))
 		return -1;
-	*out = (int32_t)n;
+	*ordinal = (uint32_t)n;
 	return 0;
 }
 
@@ -2337,7 +2344,7 @@ static int gm_caste_token(const char *text, int32_t *out)
 static int parse_gm_line(const char *line, struct proto_gm_admin *out)
 {
 	char buf[PROTO_SAY_MAX + 1];
-	char *tok[5];
+	char *tok[4];
 	char *p;
 	int nt = 0;
 
@@ -2348,7 +2355,7 @@ static int parse_gm_line(const char *line, struct proto_gm_admin *out)
 	p = buf;
 	while (*p == ' ')
 		p++;
-	while (*p != '\0' && nt < 5) {
+	while (*p != '\0' && nt < 4) {
 		tok[nt++] = p;
 		while (*p != '\0' && *p != ' ')
 			p++;
@@ -2364,17 +2371,28 @@ static int parse_gm_line(const char *line, struct proto_gm_admin *out)
 		out->op = (uint16_t)PROTO_GM_SLOTS;
 		if (gm_name_token(tok[1], out->worker, &out->worker_len) != 0)
 			return -1;
-	} else if (nt == 3 && strcmp(tok[0], "unload") == 0) {
+	} else if (nt == 2 && strcmp(tok[0], "unloadagent") == 0) {
 		out->op = (uint16_t)PROTO_GM_UNLOAD;
-		if (gm_name_token(tok[1], out->worker, &out->worker_len) != 0 ||
-		    gm_slot_token(tok[2], &out->slot) != 0)
+		out->kind = 2;
+		if (gm_name_token(tok[1], out->key, &out->key_len) != 0)
 			return -1;
-	} else if (nt == 5 && strcmp(tok[0], "load") == 0) {
+	} else if (nt == 2 && strcmp(tok[0], "unloadfamily") == 0) {
+		out->op = (uint16_t)PROTO_GM_UNLOAD;
+		out->kind = 3;
+		if (gm_display_token(tok[1], out->script, &out->script_len,
+				     &out->ordinal) != 0)
+			return -1;
+	} else if (nt == 3 && strcmp(tok[0], "loadagent") == 0) {
 		out->op = (uint16_t)PROTO_GM_LOAD;
-		if (gm_name_token(tok[1], out->worker, &out->worker_len) != 0 ||
-		    gm_slot_token(tok[2], &out->slot) != 0 ||
-		    gm_name_token(tok[3], out->selector, &out->selector_len) != 0 ||
-		    gm_caste_token(tok[4], &out->caste_id) != 0)
+		out->kind = 2;
+		if (gm_name_token(tok[1], out->key, &out->key_len) != 0 ||
+		    gm_name_token(tok[2], out->script, &out->script_len) != 0)
+			return -1;
+	} else if (nt == 3 && strcmp(tok[0], "loadfamily") == 0) {
+		out->op = (uint16_t)PROTO_GM_LOAD;
+		out->kind = 3;
+		if (gm_name_token(tok[1], out->key, &out->key_len) != 0 ||
+		    gm_name_token(tok[2], out->script, &out->script_len) != 0)
 			return -1;
 	} else {
 		return -1;
