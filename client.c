@@ -2371,26 +2371,14 @@ static int parse_gm_line(const char *line, struct proto_gm_admin *out)
 		out->op = (uint16_t)PROTO_GM_SLOTS;
 		if (gm_name_token(tok[1], out->worker, &out->worker_len) != 0)
 			return -1;
-	} else if (nt == 2 && strcmp(tok[0], "unloadagent") == 0) {
+	} else if (nt == 3 && strcmp(tok[0], "unload") == 0) {
 		out->op = (uint16_t)PROTO_GM_UNLOAD;
-		out->kind = 2;
-		if (gm_name_token(tok[1], out->key, &out->key_len) != 0)
-			return -1;
-	} else if (nt == 2 && strcmp(tok[0], "unloadfamily") == 0) {
-		out->op = (uint16_t)PROTO_GM_UNLOAD;
-		out->kind = 3;
-		if (gm_display_token(tok[1], out->script, &out->script_len,
+		if (gm_name_token(tok[1], out->key, &out->key_len) != 0 ||
+		    gm_display_token(tok[2], out->script, &out->script_len,
 				     &out->ordinal) != 0)
 			return -1;
-	} else if (nt == 3 && strcmp(tok[0], "loadagent") == 0) {
+	} else if (nt == 3 && strcmp(tok[0], "load") == 0) {
 		out->op = (uint16_t)PROTO_GM_LOAD;
-		out->kind = 2;
-		if (gm_name_token(tok[1], out->key, &out->key_len) != 0 ||
-		    gm_name_token(tok[2], out->script, &out->script_len) != 0)
-			return -1;
-	} else if (nt == 3 && strcmp(tok[0], "loadfamily") == 0) {
-		out->op = (uint16_t)PROTO_GM_LOAD;
-		out->kind = 3;
 		if (gm_name_token(tok[1], out->key, &out->key_len) != 0 ||
 		    gm_name_token(tok[2], out->script, &out->script_len) != 0)
 			return -1;

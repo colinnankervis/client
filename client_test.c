@@ -4605,33 +4605,31 @@ static void test_gm_admin_ok(void)
 	check(!proto_gm_admin_ok(&row), "slots key rejected");
 	memset(&row, 0, sizeof row);
 	row.op = (uint16_t)PROTO_GM_UNLOAD;
-	row.kind = 2;
 	row.worker_len = 7;
 	memcpy(row.worker, "worker1", 7);
 	check(!proto_gm_admin_ok(&row), "unload worker rejected");
 	memset(&row, 0, sizeof row);
 	row.op = (uint16_t)PROTO_GM_UNLOAD;
-	row.kind = 2;
 	row.key_len = 10;
 	memcpy(row.key, "testagent1", 10);
-	check(proto_gm_admin_ok(&row), "unload agent ok");
-	memset(&row, 0, sizeof row);
-	row.op = (uint16_t)PROTO_GM_UNLOAD;
-	row.kind = 3;
 	row.script_len = 13;
 	memcpy(row.script, "soldier-elite", 13);
 	row.ordinal = 0;
-	check(!proto_gm_admin_ok(&row), "unload family ordinal rejected");
+	check(!proto_gm_admin_ok(&row), "unload ordinal rejected");
 	row.ordinal = 12;
-	check(proto_gm_admin_ok(&row), "unload family ok");
+	check(proto_gm_admin_ok(&row), "unload ok");
+	row.kind = 2;
+	check(!proto_gm_admin_ok(&row), "unload kind rejected");
 	memset(&row, 0, sizeof row);
 	row.op = (uint16_t)PROTO_GM_LOAD;
-	row.kind = 2;
 	row.key_len = 10;
 	memcpy(row.key, "testagent1", 10);
 	row.script_len = 7;
 	memcpy(row.script, "harvest", 7);
-	check(proto_gm_admin_ok(&row), "load agent ok");
+	check(proto_gm_admin_ok(&row), "load ok");
+	row.kind = 2;
+	check(!proto_gm_admin_ok(&row), "load kind rejected");
+	row.kind = 0;
 	row.reserved1 = 2;
 	check(!proto_gm_admin_ok(&row), "load reserved rejected");
 	row.reserved1 = 0;
@@ -4874,7 +4872,7 @@ static void test_gm_session(int kind)
 		goto done;
 	}
 	if (kind == 0) {
-		write_gm_reply(game_fd, "0 empty\n1 agent testagent1 harvest ready\n");
+		write_gm_reply(game_fd, "0 empty\n1 testagent1 harvest-1 harvest id 4 ready\n");
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 			check(0, "gm reply prompt");
 			goto done;
@@ -4901,7 +4899,7 @@ static void test_gm_session(int kind)
 			check(0, "gm show child");
 		finished = 1;
 		check(cap.status == 0, "gm show exits 0");
-		check(strstr(cap.out, "results\n0 empty\n1 agent testagent1 harvest ready\n") != NULL,
+		check(strstr(cap.out, "results\n0 empty\n1 testagent1 harvest-1 harvest id 4 ready\n") != NULL,
 		      "gm reply lines");
 		check(strstr(cap.out, "bad gm command\n") != NULL, "gm bad command");
 		goto done;
@@ -4912,38 +4910,46 @@ static void test_gm_session(int kind)
 		goto done;
 	}
 	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_SLOTS, 0, 0, "worker1", "", "");
-	if (write_fd_all(master, ":unloadagent testagent1\n") != 0 ||
+	if (write_fd_all(master, ":unload testagent1 soldier-elite-12\n") != 0 ||
 	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
 		check(0, "gm unload send");
 		goto done;
 	}
-	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_UNLOAD, 2, 0, "",
-		       "testagent1", "");
-	if (write_fd_all(master, ":loadagent testagent1 harvest\n") != 0 ||
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_UNLOAD, 0, 12, "",
+		       "testagent1", "soldier-elite");
+	if (write_fd_all(master, ":load testagent1 harvest\n") != 0 ||
 	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
 		check(0, "gm load send");
 		goto done;
 	}
-	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_LOAD, 2, 0, "",
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_LOAD, 0, 0, "",
 		       "testagent1", "harvest");
-	if (write_fd_all(master, ":unloadfamily soldier-elite-12\n") != 0 ||
-	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
-		check(0, "gm unload family send");
+	if (write_fd_all(master, ":unloadagent testagent1\n") != 0 ||
+	    !stayed_quiet(game_fd, 200)) {
+		check(0, "gm unloadagent sent nothing");
 		goto done;
 	}
-	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_UNLOAD, 3, 12, "", "",
-		       "soldier-elite");
+	if (write_fd_all(master, ":loadagent testagent1 harvest\n") != 0 ||
+	    !stayed_quiet(game_fd, 200)) {
+		check(0, "gm loadagent sent nothing");
+		goto done;
+	}
+	if (write_fd_all(master, ":loadfamily testagent1 soldier\n") != 0 ||
+	    !stayed_quiet(game_fd, 200)) {
+		check(0, "gm loadfamily sent nothing");
+		goto done;
+	}
+	if (write_fd_all(master, ":unloadfamily soldier-elite-12\n") != 0 ||
+	    !stayed_quiet(game_fd, 200)) {
+		check(0, "gm unloadfamily sent nothing");
+		goto done;
+	}
 	if (write_fd_all(master, ":load worker1 0 testagent1 1\n") != 0 ||
 	    !stayed_quiet(game_fd, 200)) {
 		check(0, "gm old load sent nothing");
 		goto done;
 	}
-	if (write_fd_all(master, ":loadagent testagent1 harvest multi\n") != 0 ||
-	    !stayed_quiet(game_fd, 200)) {
-		check(0, "gm old cap sent nothing");
-		goto done;
-	}
-	if (write_fd_all(master, ":loadagent testagent1 harvest extra\n") != 0 ||
+	if (write_fd_all(master, ":load testagent1 harvest extra\n") != 0 ||
 	    !stayed_quiet(game_fd, 200)) {
 		check(0, "gm extra token sent nothing");
 		goto done;
