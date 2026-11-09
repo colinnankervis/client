@@ -372,7 +372,7 @@ int main(void)
 	test_bad_hello(0, PROTO_ACCOUNT_PLAYER, 0, 7);
 	test_bad_hello(0, PROTO_ACCOUNT_PLAYER, 42, 0);
 	test_bad_hello(0, PROTO_ACCOUNT_AGENT, 42, 7);
-	test_bad_hello(0, PROTO_ACCOUNT_FAMILY, 42, 7);
+	test_bad_hello(0, 5, 42, 7);
 	{
 		uint8_t key[PROTO_TOKEN_BYTES];
 		struct peer plan;
