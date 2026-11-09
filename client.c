@@ -2340,6 +2340,22 @@ static int gm_display_token(const char *text, uint8_t *script, uint8_t *script_l
 	return 0;
 }
 
+/* A decimal integer >= 1 with no leading zero. */
+static int gm_ordinal_token(const char *text, uint32_t *ordinal)
+{
+	char *end = NULL;
+	unsigned long n;
+
+	if (text == NULL || text[0] < '1' || text[0] > '9')
+		return -1;
+	errno = 0;
+	n = strtoul(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0' || n < 1ul || n > 4294967295ul)
+		return -1;
+	*ordinal = (uint32_t)n;
+	return 0;
+}
+
 /* 0 filled a frame proto_gm_admin_ok accepts. -1 the line is not a command. */
 static int parse_gm_line(const char *line, struct proto_gm_admin *out)
 {
@@ -2377,11 +2393,24 @@ static int parse_gm_line(const char *line, struct proto_gm_admin *out)
 		    gm_display_token(tok[2], out->script, &out->script_len,
 				     &out->ordinal) != 0)
 			return -1;
-	} else if (nt == 3 && strcmp(tok[0], "load") == 0) {
+	} else if (nt == 3 && strcmp(tok[0], "drop") == 0) {
+		out->op = (uint16_t)PROTO_GM_DROP;
+		if (gm_name_token(tok[1], out->key, &out->key_len) != 0 ||
+		    gm_display_token(tok[2], out->script, &out->script_len,
+				     &out->ordinal) != 0)
+			return -1;
+	} else if ((nt == 3 || nt == 4) && strcmp(tok[0], "load") == 0) {
 		out->op = (uint16_t)PROTO_GM_LOAD;
 		if (gm_name_token(tok[1], out->key, &out->key_len) != 0 ||
 		    gm_name_token(tok[2], out->script, &out->script_len) != 0)
 			return -1;
+		if (nt == 4) {
+			if (strcmp(tok[3], "new") == 0) {
+				out->op = (uint16_t)PROTO_GM_LOAD_NEW;
+			} else if (gm_ordinal_token(tok[3], &out->ordinal) != 0) {
+				return -1;
+			}
+		}
 	} else {
 		return -1;
 	}
@@ -2956,6 +2985,9 @@ enum { PLAY_QCAP = 8, SAY_QCAP = 4, GM_QCAP = 4 };
 struct play_cmd {
 	uint16_t id;
 	uint64_t typed;
+	int32_t x;
+	int32_t y;
+	int have_cell;
 };
 
 struct play_state {
@@ -3860,6 +3892,9 @@ static int queue_action(struct play_state *st, uint16_t id, uint64_t typed)
 		return 0;
 	st->q[st->qt].id = id;
 	st->q[st->qt].typed = typed;
+	st->q[st->qt].x = 0;
+	st->q[st->qt].y = 0;
+	st->q[st->qt].have_cell = 0;
 	st->qt = (st->qt + 1) % PLAY_QCAP;
 	st->qn++;
 	return 1;
@@ -3879,10 +3914,78 @@ static int queue_say(struct play_state *st)
 	return 1;
 }
 
+/* spawnunit <caste_id> <x> <y>. A view command, not a host command. */
+static int parse_spawn_line(const char *line, uint64_t *caste, int32_t *x, int32_t *y)
+{
+	char buf[PROTO_SAY_MAX + 1];
+	char *tok[4];
+	char *p;
+	char *end = NULL;
+	int nt = 0;
+	unsigned long id;
+	long cx;
+	long cy;
+
+	if (line == NULL)
+		return -1;
+	snprintf(buf, sizeof buf, "%s", line);
+	p = buf;
+	while (*p == ' ')
+		p++;
+	while (*p != '\0' && nt < 4) {
+		tok[nt++] = p;
+		while (*p != '\0' && *p != ' ')
+			p++;
+		if (*p == ' ') {
+			*p++ = '\0';
+			while (*p == ' ')
+				p++;
+		}
+	}
+	if (*p != '\0' || nt != 4 || strcmp(tok[0], "spawnunit") != 0)
+		return -1;
+	if (tok[1][0] < '1' || tok[1][0] > '9')
+		return -1;
+	errno = 0;
+	id = strtoul(tok[1], &end, 10);
+	if (errno != 0 || end == tok[1] || *end != '\0' || id < 1ul ||
+	    id > (unsigned long)INT32_MAX)
+		return -1;
+	errno = 0;
+	cx = strtol(tok[2], &end, 10);
+	if (errno != 0 || end == tok[2] || *end != '\0' || cx < (-2147483647L - 1) ||
+	    cx > 2147483647L)
+		return -1;
+	errno = 0;
+	cy = strtol(tok[3], &end, 10);
+	if (errno != 0 || end == tok[3] || *end != '\0' || cy < (-2147483647L - 1) ||
+	    cy > 2147483647L)
+		return -1;
+	*caste = (uint64_t)id;
+	*x = (int32_t)cx;
+	*y = (int32_t)cy;
+	return 0;
+}
+
 static int queue_gm(struct play_state *st)
 {
 	struct proto_gm_admin body;
+	uint64_t caste = 0;
+	int32_t sx = 0;
+	int32_t sy = 0;
 
+	if (st->say_len > 0 && parse_spawn_line(st->say_text, &caste, &sx, &sy) == 0) {
+		if (st->qn >= PLAY_QCAP)
+			return 0;
+		st->q[st->qt].id = (uint16_t)PROTO_ACTION_SPAWNUNIT;
+		st->q[st->qt].typed = caste;
+		st->q[st->qt].x = sx;
+		st->q[st->qt].y = sy;
+		st->q[st->qt].have_cell = 1;
+		st->qt = (st->qt + 1) % PLAY_QCAP;
+		st->qn++;
+		return 1;
+	}
 	if (st->say_len <= 0 || parse_gm_line(st->say_text, &body) != 0) {
 		note_gm_line(&st->shown, "bad gm command");
 		st->tick++;
@@ -4826,6 +4929,14 @@ static void *network_main(void *arg)
 			cy = st->cursor_y;
 			sel = st->selected_id;
 			pthread_mutex_unlock(&st->mu);
+			if (cmd.id == (uint16_t)PROTO_ACTION_SPAWNUNIT && cmd.have_cell) {
+				if (send_command(st->fd, st->account, cmd.id, cmd.x, cmd.y,
+						 cmd.typed) != 0) {
+					request_stop(st, STOP_FAIL);
+					break;
+				}
+				continue;
+			}
 			if (aim_command(&live, cmd.id, cmd.typed, cx, cy, sel, &x, &y,
 					&target) &&
 			    send_command(st->fd, st->account, cmd.id, x, y, target) != 0) {
