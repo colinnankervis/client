@@ -63,7 +63,9 @@ static int glyph_rank(char glyph, char first)
  */
 static int is_agent_body(const struct proto_map_object *obj)
 {
-	return obj->agent_mark == 1 && obj->actor_id >= PROTO_AGENT_ACTOR_BASE;
+	return obj->agent_mark == 1 &&
+	       obj->actor_id >= PROTO_AGENT_ACTOR_BASE &&
+	       obj->actor_id < PROTO_PLAYER_OBJECT_BASE;
 }
 
 static char agent_glyph(uint64_t actor_id)
