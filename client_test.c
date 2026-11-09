@@ -4600,29 +4600,48 @@ static void test_gm_admin_ok(void)
 	row.worker_len = 7;
 	memcpy(row.worker, "worker1", 7);
 	check(proto_gm_admin_ok(&row), "slots admin ok");
-	row.slot = 1;
-	check(!proto_gm_admin_ok(&row), "slots slot rejected");
+	row.key_len = 1;
+	row.key[0] = 'a';
+	check(!proto_gm_admin_ok(&row), "slots key rejected");
 	memset(&row, 0, sizeof row);
 	row.op = (uint16_t)PROTO_GM_UNLOAD;
+	row.kind = 2;
 	row.worker_len = 7;
 	memcpy(row.worker, "worker1", 7);
-	row.slot = 8;
-	check(!proto_gm_admin_ok(&row), "unload slot rejected");
-	row.slot = 0;
-	check(proto_gm_admin_ok(&row), "unload admin ok");
+	check(!proto_gm_admin_ok(&row), "unload worker rejected");
+	memset(&row, 0, sizeof row);
+	row.op = (uint16_t)PROTO_GM_UNLOAD;
+	row.kind = 2;
+	row.key_len = 10;
+	memcpy(row.key, "testagent1", 10);
+	check(proto_gm_admin_ok(&row), "unload agent ok");
+	memset(&row, 0, sizeof row);
+	row.op = (uint16_t)PROTO_GM_UNLOAD;
+	row.kind = 3;
+	row.script_len = 13;
+	memcpy(row.script, "soldier-elite", 13);
+	row.ordinal = 0;
+	check(!proto_gm_admin_ok(&row), "unload family ordinal rejected");
+	row.ordinal = 12;
+	check(proto_gm_admin_ok(&row), "unload family ok");
 	memset(&row, 0, sizeof row);
 	row.op = (uint16_t)PROTO_GM_LOAD;
+	row.kind = 2;
+	row.key_len = 10;
+	memcpy(row.key, "testagent1", 10);
+	row.script_len = 7;
+	memcpy(row.script, "harvest", 7);
+	check(proto_gm_admin_ok(&row), "load agent ok");
+	row.reserved1 = 2;
+	check(!proto_gm_admin_ok(&row), "load reserved rejected");
+	row.reserved1 = 0;
 	row.worker_len = 7;
 	memcpy(row.worker, "worker1", 7);
-	row.slot = 0;
-	row.selector_len = 10;
-	memcpy(row.selector, "testagent1", 10);
-	row.caste_id = 0;
-	check(!proto_gm_admin_ok(&row), "load caste rejected");
-	row.caste_id = 1;
-	check(proto_gm_admin_ok(&row), "load admin ok");
-	row.selector[3] = ' ';
-	check(!proto_gm_admin_ok(&row), "load selector rejected");
+	check(!proto_gm_admin_ok(&row), "load worker rejected");
+	row.worker_len = 0;
+	memset(row.worker, 0, sizeof row.worker);
+	row.script[3] = ' ';
+	check(!proto_gm_admin_ok(&row), "load script rejected");
 }
 
 static void write_gm_reply(int fd, const char *text)
@@ -4642,13 +4661,24 @@ static void write_gm_reply(int fd, const char *text)
 		       sizeof body);
 }
 
-static void check_gm_admin(const uint8_t *msg, size_t n, uint16_t op, uint16_t slot,
-			   int32_t caste, const char *worker, const char *selector)
+static void check_gm_name(const uint8_t *bytes, uint8_t len, const char *expect, const char *label)
+{
+	size_t n;
+
+	if (expect == NULL || expect[0] == '\0') {
+		check(len == 0, label);
+		return;
+	}
+	n = strlen(expect);
+	check(len == n && memcmp(bytes, expect, n) == 0, label);
+}
+
+static void check_gm_admin(const uint8_t *msg, size_t n, uint16_t op, uint8_t kind,
+			   uint32_t ordinal, const char *worker, const char *key,
+			   const char *script)
 {
 	struct proto_frame frame;
 	struct proto_gm_admin body;
-	size_t worker_n;
-	size_t selector_n;
 
 	check(n == sizeof frame + sizeof body, "gm length");
 	if (n < sizeof frame + sizeof body)
@@ -4662,20 +4692,12 @@ static void check_gm_admin(const uint8_t *msg, size_t n, uint16_t op, uint16_t s
 	check(frame.reserved == 0, "gm reserved");
 	check(proto_gm_admin_ok(&body), "gm admin ok");
 	check(body.op == op, "gm op");
-	check(body.slot == slot, "gm slot");
-	check(body.caste_id == caste, "gm caste");
-	worker_n = strlen(worker);
-	check(body.worker_len == worker_n &&
-		      memcmp(body.worker, worker, worker_n) == 0,
-	      "gm worker");
-	if (selector == NULL || selector[0] == '\0')
-		check(body.selector_len == 0, "gm selector empty");
-	else {
-		selector_n = strlen(selector);
-		check(body.selector_len == selector_n &&
-			      memcmp(body.selector, selector, selector_n) == 0,
-		      "gm selector");
-	}
+	check(body.kind == kind, "gm kind");
+	check(body.reserved1 == 0, "gm reserved1");
+	check(body.ordinal == ordinal, "gm ordinal");
+	check_gm_name(body.worker, body.worker_len, worker, "gm worker");
+	check_gm_name(body.key, body.key_len, key, "gm key");
+	check_gm_name(body.script, body.script_len, script, "gm script");
 }
 
 /* kind 0 prints a slots reply and a local bad line. kind 1 sends
@@ -4852,7 +4874,7 @@ static void test_gm_session(int kind)
 		goto done;
 	}
 	if (kind == 0) {
-		write_gm_reply(game_fd, "0 testagent1 1 ready\n1 empty\n");
+		write_gm_reply(game_fd, "0 empty\n1 agent testagent1 harvest ready\n");
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 			check(0, "gm reply prompt");
 			goto done;
@@ -4879,7 +4901,7 @@ static void test_gm_session(int kind)
 			check(0, "gm show child");
 		finished = 1;
 		check(cap.status == 0, "gm show exits 0");
-		check(strstr(cap.out, "results\n0 testagent1 1 ready\n1 empty\n") != NULL,
+		check(strstr(cap.out, "results\n0 empty\n1 agent testagent1 harvest ready\n") != NULL,
 		      "gm reply lines");
 		check(strstr(cap.out, "bad gm command\n") != NULL, "gm bad command");
 		goto done;
@@ -4889,20 +4911,43 @@ static void test_gm_session(int kind)
 		check(0, "gm slots send");
 		goto done;
 	}
-	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_SLOTS, 0, 0, "worker1", "");
-	if (write_fd_all(master, ":unload worker1 0\n") != 0 ||
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_SLOTS, 0, 0, "worker1", "", "");
+	if (write_fd_all(master, ":unloadagent testagent1\n") != 0 ||
 	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
 		check(0, "gm unload send");
 		goto done;
 	}
-	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_UNLOAD, 0, 0, "worker1", "");
-	if (write_fd_all(master, ":load worker1 0 testagent1 1\n") != 0 ||
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_UNLOAD, 2, 0, "",
+		       "testagent1", "");
+	if (write_fd_all(master, ":loadagent testagent1 harvest\n") != 0 ||
 	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
 		check(0, "gm load send");
 		goto done;
 	}
-	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_LOAD, 0, 1, "worker1",
-		       "testagent1");
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_LOAD, 2, 0, "",
+		       "testagent1", "harvest");
+	if (write_fd_all(master, ":unloadfamily soldier-elite-12\n") != 0 ||
+	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
+		check(0, "gm unload family send");
+		goto done;
+	}
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_UNLOAD, 3, 12, "", "",
+		       "soldier-elite");
+	if (write_fd_all(master, ":load worker1 0 testagent1 1\n") != 0 ||
+	    !stayed_quiet(game_fd, 200)) {
+		check(0, "gm old load sent nothing");
+		goto done;
+	}
+	if (write_fd_all(master, ":loadagent testagent1 harvest multi\n") != 0 ||
+	    !stayed_quiet(game_fd, 200)) {
+		check(0, "gm old cap sent nothing");
+		goto done;
+	}
+	if (write_fd_all(master, ":loadagent testagent1 harvest extra\n") != 0 ||
+	    !stayed_quiet(game_fd, 200)) {
+		check(0, "gm extra token sent nothing");
+		goto done;
+	}
 	if (write_fd_all(master, "q\n") != 0) {
 		check(0, "gm send quit");
 		goto done;
