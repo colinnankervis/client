@@ -11,8 +11,9 @@
  * ruleset id selects the drawing and the keys. Id 5 is ruleset5:
  * the 10 by 10 grid, terrain glyphs, and a pane of the movement
  * affordances. Key characters come from the config file. The sample
- * binds w a s d h b, and q quits. k, x, c, t, g, and o are the
- * edit keys. p pauses and u unpauses when the server offers them.
+ * binds w a s d h b, and q quits. k, x, i, c, t, g, and o are the
+ * edit keys. i scans the cursor cell. p pauses and u unpauses when
+ * the server offers them.
  * F1 sets the trace mode and F2 sets the trace target.
  * Pause and unpause stay in the Affordances pane unless the snapshot
  * sets PROTO_VIEW_PAUSE_GM, which puts them on the game-master list.
@@ -69,7 +70,7 @@ struct client_binds client_binds;
 
 _Static_assert(PROTO_TOKEN_BYTES == 32, "raw key is 32 bytes");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "wire is little-endian");
-_Static_assert(PROTO_ACTION_TRACE_TARGET + 1u == CLIENT_BIND_COUNT,
+_Static_assert(PROTO_ACTION_SCAN + 1u == CLIENT_BIND_COUNT,
 	       "bind table covers every action id");
 _Static_assert(CLIENT_KEY_F1 + 11 == CLIENT_KEY_F12,
 	       "F1 through F12 are contiguous");
@@ -2004,14 +2005,16 @@ static int apply_delta(int fd, struct view_image *view, uint64_t account,
 }
 
 /* 1 applied a newer snapshot or a matching delta. 2 is REJECT
- * NOT_ALLOWED. 3 stored a RESULT or a SAY and left the map as
- * it was. 4 consumed a delta and left the map as it was. A
- * mismatch, MORE, or a failed op also asks for a full snapshot.
- * 0 is a snapshot or a matching delta that was not newer. -1
- * closes the view: a short read, a bad frame, or a rejection
- * that drops the socket.
+ * NOT_ALLOWED. 3 stored a RESULT, a SAY, a GM reply, or a scan
+ * text and left the map as it was. 4 consumed a delta and left
+ * the map as it was. A mismatch, MORE, or a failed op also asks
+ * for a full snapshot. 0 is a snapshot or a matching delta that
+ * was not newer. -1 closes the view: a short read, a bad frame,
+ * or a rejection that drops the socket. A scan with hold set
+ * copies the text there. A null hold still consumes the frame.
  */
-static int take_frame(int fd, struct view_image *view, uint64_t account)
+static int take_frame(int fd, struct view_image *view, uint64_t account,
+		      char *hold, uint32_t *hold_n)
 {
 	struct proto_frame frame;
 	struct proto_view_snapshot snap;
@@ -2038,6 +2041,23 @@ static int take_frame(int fd, struct view_image *view, uint64_t account)
 		if (view_read(fd, &said, sizeof said) != 0)
 			return -1;
 		note_say(view, &said);
+		return 3;
+	}
+	if (frame.type == (uint16_t)PROTO_VIEW_TEXT &&
+	    frame.nbytes == sizeof(struct proto_scan_text)) {
+		struct proto_scan_text text;
+
+		memset(&text, 0, sizeof text);
+		if (view_read(fd, &text, sizeof text) != 0)
+			return -1;
+		if (text.reserved != 0 || text.nbytes > PROTO_SCAN_MAX)
+			return -1;
+		if (hold != NULL && hold_n != NULL) {
+			if (text.nbytes != 0)
+				memcpy(hold, text.bytes, text.nbytes);
+			hold[text.nbytes] = '\0';
+			*hold_n = text.nbytes;
+		}
 		return 3;
 	}
 	if (frame.type == PROTO_VIEW_GM_REPLY &&
@@ -2112,7 +2132,7 @@ static int read_view(int fd, struct view_image *view, uint64_t account)
 {
 	memset(view, 0, sizeof *view);
 	for (;;) {
-		int got = take_frame(fd, view, account);
+		int got = take_frame(fd, view, account, NULL, NULL);
 
 		if (got == 3 || got == 4)
 			continue;
@@ -2765,6 +2785,8 @@ static int format_gm_affordances(const struct view_image *view, char lines[][AFF
 	if (afford_row(view, (uint16_t)PROTO_ACTION_DESTROY) != NULL)
 		n = append_word(client_binds.by_action[PROTO_ACTION_DESTROY], "destroy", lines,
 				cap, n);
+	if (afford_row(view, (uint16_t)PROTO_ACTION_SCAN) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_SCAN], "scan", lines, cap, n);
 	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_CREATE,
 				client_binds.by_action[PROTO_ACTION_CREATE], lines, cap, n);
 	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN,
@@ -3047,6 +3069,9 @@ struct play_state {
 	int gm_qt;
 	int gm_qn;
 	uint64_t selected_id;
+	int hold;
+	uint32_t hold_len;
+	char hold_text[PROTO_SCAN_MAX + 1u];
 	struct termios saved_termios;
 	int termios_ok;
 	sigset_t old_mask;
@@ -3140,6 +3165,8 @@ static const char *action_label(uint16_t id, char *tmp, size_t n)
 		return "kick";
 	if (id == PROTO_ACTION_DESTROY)
 		return "destroy";
+	if (id == PROTO_ACTION_SCAN)
+		return "scan";
 	if (id == PROTO_ACTION_CREATE)
 		return "create";
 	if (id == PROTO_ACTION_MODIFY_TERRAIN)
@@ -3504,6 +3531,58 @@ static void paint_top_bar(const char *left, int gm, int cols)
 	attroff(A_REVERSE);
 }
 
+static void draw_hold(const char *text, uint32_t n)
+{
+	int cols;
+	int lines;
+	int row = 0;
+	uint32_t i = 0;
+
+	cols = COLS;
+	lines = LINES;
+	if (cols < 1 || lines < 1)
+		return;
+	erase();
+	while (i < n && row < lines) {
+		uint32_t start = i;
+		int len;
+
+		while (i < n && text[i] != '\n')
+			i++;
+		len = (int)(i - start);
+		if (len > cols)
+			len = cols;
+		if (len > 0)
+			mvaddnstr(row, 0, text + start, len);
+		if (i < n && text[i] == '\n')
+			i++;
+		row++;
+	}
+	refresh();
+}
+
+/* Redirected stdout prints the scan once, then the map. Clear the
+ * hold only when no newer text arrived during the write, so a
+ * second scan is not dropped.
+ */
+static void print_hold_text(struct play_state *st, const char *text, uint32_t n,
+			    uint64_t seen)
+{
+	if (n > 0) {
+		fwrite(text, 1, n, stdout);
+		if (text[n - 1] != '\n')
+			fputc('\n', stdout);
+	}
+	fflush(stdout);
+	pthread_mutex_lock(&st->mu);
+	if (st->tick == seen) {
+		st->hold = 0;
+		st->hold_len = 0;
+		st->hold_text[0] = '\0';
+	}
+	pthread_mutex_unlock(&st->mu);
+}
+
 static void draw_curses(const struct play_state *st,
 			const struct view_image *view, const char *status,
 			uint64_t selected, int cursor_live, int entry,
@@ -3768,6 +3847,9 @@ static void *display_main(void *arg)
 	int curses_up = 0;
 	int text_first = 1;
 	int ready_sent = 0;
+	int hold = 0;
+	uint32_t hold_len = 0;
+	char hold_text[PROTO_SCAN_MAX + 1u];
 
 	memset(&snap, 0, sizeof snap);
 	memset(status, 0, sizeof status);
@@ -3819,6 +3901,12 @@ static void *display_main(void *arg)
 		saying = st->saying || st->gming;
 		memcpy(say_text, st->say_text, sizeof say_text);
 		memcpy(status, st->status, sizeof status);
+		hold = st->hold;
+		hold_len = st->hold_len;
+		if (hold_len > PROTO_SCAN_MAX)
+			hold_len = PROTO_SCAN_MAX;
+		memcpy(hold_text, st->hold_text, hold_len);
+		hold_text[hold_len] = '\0';
 		if (st->tick != seen) {
 			seen = st->tick;
 			do_draw = 1;
@@ -3835,12 +3923,19 @@ static void *display_main(void *arg)
 		}
 		if (resize && curses_up)
 			fit_window();
-		if (curses_up && (do_draw || resize))
-			draw_curses(st, &snap, status, selected, cursor_live,
-				    saying || arg_action != 0, cursor_x, cursor_y, prompt);
-		else if (!curses_up && do_draw)
+		if (curses_up && (do_draw || resize)) {
+			if (hold)
+				draw_hold(hold_text, hold_len);
+			else
+				draw_curses(st, &snap, status, selected, cursor_live,
+					    saying || arg_action != 0, cursor_x, cursor_y,
+					    prompt);
+		} else if (!curses_up && do_draw) {
+			if (hold)
+				print_hold_text(st, hold_text, hold_len, seen);
 			draw_text(st->rules, &snap, st->account, status, selected,
 				  &text_first);
+		}
 		if (!ready_sent) {
 			pthread_mutex_lock(&st->mu);
 			st->display_ready = 1;
@@ -3865,15 +3960,29 @@ static void *display_main(void *arg)
 		saying = st->saying || st->gming;
 		memcpy(say_text, st->say_text, sizeof say_text);
 		memcpy(status, st->status, sizeof status);
+		hold = st->hold;
+		hold_len = st->hold_len;
+		if (hold_len > PROTO_SCAN_MAX)
+			hold_len = PROTO_SCAN_MAX;
+		memcpy(hold_text, st->hold_text, hold_len);
+		hold_text[hold_len] = '\0';
+		seen = st->tick;
 		pthread_mutex_unlock(&st->mu);
 		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits,
 			      saying, say_text);
-		if (curses_up)
-			draw_curses(st, &snap, status, selected, cursor_live,
-				    saying || arg_action != 0, cursor_x, cursor_y, prompt);
-		else
+		if (curses_up) {
+			if (hold)
+				draw_hold(hold_text, hold_len);
+			else
+				draw_curses(st, &snap, status, selected, cursor_live,
+					    saying || arg_action != 0, cursor_x, cursor_y,
+					    prompt);
+		} else {
+			if (hold)
+				print_hold_text(st, hold_text, hold_len, seen);
 			draw_text(st->rules, &snap, st->account, status, selected,
 				  &text_first);
+		}
 	}
 	if (curses_up)
 		endwin();
@@ -4063,7 +4172,8 @@ static int confirm_aim(struct play_state *st)
 			return 0;
 		queued = queue_action(st, id, 0);
 	} else if (id == (uint16_t)PROTO_ACTION_KICK ||
-		   id == (uint16_t)PROTO_ACTION_DESTROY) {
+		   id == (uint16_t)PROTO_ACTION_DESTROY ||
+		   id == (uint16_t)PROTO_ACTION_SCAN) {
 		if (!command_allowed(&st->shown, id)) {
 			drop_wait(st);
 			return 0;
@@ -4163,7 +4273,8 @@ static int start_command(struct play_state *st, uint16_t id)
 		raise_cursor(st, id);
 		return 0;
 	}
-	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY) {
+	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY ||
+	    id == (uint16_t)PROTO_ACTION_SCAN) {
 		if (!command_allowed(&st->shown, id))
 			return 0;
 		raise_cursor(st, id);
@@ -4393,6 +4504,11 @@ static int take_press(struct play_state *st, unsigned char c, unsigned char *byt
  * Enter sends it when the line is not empty. The quit key is a
  * character while that line is open.
  *
+ * A scan hold sits in front of the say line, the GM line, and
+ * key dispatch. The next completed press clears it and is not
+ * dispatched. A byte that only advances an escape sequence
+ * leaves the hold up.
+ *
  * Outside say mode, Enter is '\\n' and '\\r'. While create or
  * terrain is collecting digits, those bytes finish the number.
  * While a cell is being chosen, they send that cell. Otherwise
@@ -4414,6 +4530,19 @@ static int handle_byte(struct play_state *st, unsigned char c)
 	int dy = 0;
 
 	pthread_mutex_lock(&st->mu);
+	if (st->hold) {
+		pthread_mutex_unlock(&st->mu);
+		if (!take_press(st, c, &byte, &code, &cancel))
+			return 0;
+		pthread_mutex_lock(&st->mu);
+		st->hold = 0;
+		st->hold_len = 0;
+		st->hold_text[0] = '\0';
+		st->tick++;
+		pthread_cond_broadcast(&st->cv);
+		pthread_mutex_unlock(&st->mu);
+		return 0;
+	}
 	if (st->saying || st->gming) {
 		int gm_line = st->gming;
 
@@ -4776,9 +4905,9 @@ static void close_play_fd(struct play_state *st)
 
 /* 1 when this command should be written. Movement, a single
  * harvest, and deposit keep x and y at 0. The cursor cell is
- * the kick, destroy, drop, create, and terrain cell. Trace mode
- * and trace target keep x and y at 0 and put the typed value
- * in target_id.
+ * the kick, destroy, scan, drop, create, and terrain cell.
+ * Trace mode and trace target keep x and y at 0 and put the
+ * typed value in target_id.
  */
 static int aim_command(const struct view_image *live, uint16_t id, uint64_t typed,
 		      int32_t cx, int32_t cy, uint64_t selected, int32_t *x, int32_t *y,
@@ -4855,7 +4984,8 @@ static int aim_command(const struct view_image *live, uint16_t id, uint64_t type
 		*target = typed;
 		return 1;
 	}
-	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY) {
+	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY ||
+	    id == (uint16_t)PROTO_ACTION_SCAN) {
 		if (!command_allowed(live, id))
 			return 0;
 		*x = cx;
@@ -5023,7 +5153,9 @@ static void *network_main(void *arg)
 			break;
 		}
 		if (pfd[0].revents & (POLLIN | POLLHUP)) {
-			int got = take_frame(st->fd, &live, st->account);
+			char scan_text[PROTO_SCAN_MAX + 1u];
+			uint32_t scan_n = 0;
+			int got = take_frame(st->fd, &live, st->account, scan_text, &scan_n);
 			int noted = 0;
 
 			if (got < 0) {
@@ -5032,6 +5164,7 @@ static void *network_main(void *arg)
 			}
 			/* A tick's results sit in front of its snapshot.
 			 * Read what is already buffered and draw once.
+			 * A second scan in this batch replaces the first.
 			 */
 			while (got == 3 || got == 4) {
 				struct pollfd more;
@@ -5056,7 +5189,7 @@ static void *network_main(void *arg)
 					got = -1;
 					break;
 				}
-				got = take_frame(st->fd, &live, st->account);
+				got = take_frame(st->fd, &live, st->account, scan_text, &scan_n);
 				if (got < 0) {
 					request_stop(st, STOP_FAIL);
 					break;
@@ -5064,6 +5197,16 @@ static void *network_main(void *arg)
 			}
 			if (got < 0)
 				break;
+			if (scan_n > 0) {
+				pthread_mutex_lock(&st->mu);
+				memcpy(st->hold_text, scan_text, scan_n);
+				st->hold_text[scan_n] = '\0';
+				st->hold_len = scan_n;
+				st->hold = 1;
+				st->tick++;
+				pthread_cond_broadcast(&st->cv);
+				pthread_mutex_unlock(&st->mu);
+			}
 			if (got == 0 || got == 4) {
 				if (noted)
 					publish_view(st, &live, 3);
@@ -5335,8 +5478,9 @@ static int password_text_ok(const char *text)
  * still named PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored.
  * The six movement and cargo actions and QUIT are required. Kick,
  * destroy, create, terrain, pickup, drop, pause, unpause, trace
- * mode, and trace target may be omitted. SAY, GM, and the cursor names
- * may be omitted. An omitted GM uses ':' when that byte is free. A
+ * mode, trace target, and scan may be omitted. SAY, GM, and the cursor
+ * names may be omitted. An omitted GM uses ':' when that byte is free.
+ * An omitted scan uses 'i' when that byte is free. A
  * value is one byte or one of UP, DOWN, LEFT, RIGHT, ENTER, and
  * F1 through F12. A byte or a word used twice is a bad file.
  */
@@ -5365,6 +5509,7 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_UNPAUSE", (int)PROTO_ACTION_UNPAUSE, 0 },
 	{ "PROTO_ACTION_TRACE_MODE", (int)PROTO_ACTION_TRACE_MODE, 0 },
 	{ "PROTO_ACTION_TRACE_TARGET", (int)PROTO_ACTION_TRACE_TARGET, 0 },
+	{ "PROTO_ACTION_SCAN", (int)PROTO_ACTION_SCAN, 0 },
 	{ "QUIT", -1, 1 },
 	{ "SAY", -2, 0 },
 	{ "GM", -7, 0 },
@@ -5574,6 +5719,20 @@ static void fill_cursor_defaults(struct client_binds *b)
 	}
 }
 
+/* An omitted scan name uses 'i', unless that byte is already a command. */
+static void fill_scan_default(struct client_binds *b)
+{
+	struct client_key key;
+
+	if (b->by_action[PROTO_ACTION_SCAN].byte != 0 ||
+	    b->by_action[PROTO_ACTION_SCAN].code != 0)
+		return;
+	memset(&key, 0, sizeof key);
+	key.byte = 'i';
+	if (!key_taken(b, &key))
+		b->by_action[PROTO_ACTION_SCAN] = key;
+}
+
 /* An omitted GM name uses ':', unless that byte is already a command. */
 static void fill_gm_default(struct client_binds *b)
 {
@@ -5640,6 +5799,7 @@ static int load_client_config(const char *flag_path)
 	}
 	fill_cursor_defaults(&next);
 	fill_gm_default(&next);
+	fill_scan_default(&next);
 	client_binds = next;
 	return 0;
 }
