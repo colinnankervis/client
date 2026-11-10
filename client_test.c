@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -69,7 +70,7 @@ static void set_game_bin(const char *argv0)
  * the test cannot answer a prompt. A pty slave is passed for the
  * interactive cases.
  */
-static int start_child_in(char *const av[], struct child *child, int in_fd)
+static int start_child_in(char *const av[], struct child *child, int in_fd, int out_fd)
 {
 	int outp[2];
 	int errp[2];
@@ -88,8 +89,10 @@ static int start_child_in(char *const av[], struct child *child, int in_fd)
 				_exit(127);
 			in_fd = devnull;
 		}
+		if (out_fd < 0)
+			out_fd = outp[1];
 		if (dup2(in_fd, STDIN_FILENO) < 0 ||
-		    dup2(outp[1], STDOUT_FILENO) < 0 ||
+		    dup2(out_fd, STDOUT_FILENO) < 0 ||
 		    dup2(errp[1], STDERR_FILENO) < 0)
 			_exit(127);
 		if (in_fd != STDIN_FILENO)
@@ -111,7 +114,7 @@ static int start_child_in(char *const av[], struct child *child, int in_fd)
 
 static int start_child(char *const av[], struct child *child)
 {
-	return start_child_in(av, child, -1);
+	return start_child_in(av, child, -1, -1);
 }
 
 static void read_pipe(int fd, char *dst, size_t dst_sz, size_t *n)
@@ -367,8 +370,8 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 			   const void *payload, size_t n)
 {
 	struct proto_frame frame;
-	/* GM_REPLY is the largest view body this peer writes. */
-	uint8_t msg[sizeof frame + sizeof(struct proto_gm_reply)];
+	/* Scan text is the largest view body this peer writes. */
+	uint8_t msg[sizeof frame + sizeof(struct proto_scan_text)];
 
 	if (n > sizeof msg - sizeof frame) {
 		check(0, "view payload fits");
@@ -384,6 +387,21 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 	if (n > 0)
 		memcpy(msg + sizeof frame, payload, n);
 	check(write_all(fd, msg, sizeof frame + n) == 0, "write view");
+}
+
+static void write_scan_text(int fd, const char *text)
+{
+	struct proto_scan_text body;
+	size_t n;
+
+	memset(&body, 0, sizeof body);
+	n = strlen(text);
+	if (n > PROTO_SCAN_MAX)
+		n = PROTO_SCAN_MAX;
+	memcpy(body.bytes, text, n);
+	body.nbytes = (uint32_t)n;
+	body.seq = 1;
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_TEXT, PROTO_VIEW_MAGIC, &body, sizeof body);
 }
 
 /* One row of a plains pipe grid. Ten glyphs and a newline.
@@ -522,6 +540,7 @@ static int bare_action(uint16_t id)
 	       id == (uint16_t)PROTO_ACTION_UNPAUSE ||
 	       id == (uint16_t)PROTO_ACTION_KICK ||
 	       id == (uint16_t)PROTO_ACTION_DESTROY ||
+	       id == (uint16_t)PROTO_ACTION_SCAN ||
 	       id == (uint16_t)PROTO_ACTION_TRACE_MODE ||
 	       id == (uint16_t)PROTO_ACTION_TRACE_TARGET;
 }
@@ -2187,7 +2206,7 @@ static void test_web_prompt_reject(const char *user_line, const char *pass_line,
 	av[3] = NULL;
 	setenv("GAME_HOME", home, 1);
 	memset(&cap, 0, sizeof cap);
-	if (start_child_in(av, &child, slave) != 0) {
+	if (start_child_in(av, &child, slave, -1) != 0) {
 		check(0, "prompt reject start");
 		goto done;
 	}
@@ -2284,7 +2303,7 @@ static void test_web_prompt_login(void)
 	av[7] = NULL;
 	setenv("GAME_HOME", home, 1);
 	memset(&cap, 0, sizeof cap);
-	if (start_child_in(av, &child, slave) != 0) {
+	if (start_child_in(av, &child, slave, -1) != 0) {
 		check(0, "prompt start");
 		goto done;
 	}
@@ -3130,7 +3149,7 @@ static void test_web_pick(int kind)
 	}
 	setenv("GAME_HOME", home, 1);
 	memset(&cap, 0, sizeof cap);
-	if (start_child_in(av, &child, slave) != 0) {
+	if (start_child_in(av, &child, slave, -1) != 0) {
 		snprintf(what, sizeof what, "pick %d start", kind);
 		check(0, what);
 		goto done;
@@ -3300,6 +3319,61 @@ static void drain_fd(int fd)
 		if (read(fd, buf, sizeof buf) <= 0)
 			break;
 	}
+}
+
+/* Drain the pty until it stays quiet. A redraw that already
+ * finished is still success.
+ */
+static void tty_settle(int master)
+{
+	int idle = 0;
+	int i;
+
+	for (i = 0; i < 50 && idle < 3; i++) {
+		struct pollfd pfd;
+		char buf[512];
+
+		pfd.fd = master;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		if (poll(&pfd, 1, 20) > 0) {
+			if (read(master, buf, sizeof buf) <= 0)
+				return;
+			idle = 0;
+			continue;
+		}
+		idle++;
+	}
+}
+
+/* The scan hold is painted on the pty. Wait until that paint
+ * goes quiet so the input thread is past its first drain.
+ */
+static int wait_tty(int master)
+{
+	int saw = 0;
+	int idle = 0;
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		struct pollfd pfd;
+		char buf[512];
+
+		pfd.fd = master;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		if (poll(&pfd, 1, 20) > 0) {
+			if (read(master, buf, sizeof buf) > 0)
+				saw = 1;
+			idle = 0;
+			continue;
+		}
+		if (!saw)
+			continue;
+		if (++idle >= 3)
+			return 0;
+	}
+	return -1;
 }
 
 static int wait_marks(int err_fd, int master, struct captured *cap, int want)
@@ -3532,6 +3606,12 @@ static int take_request_full(int fd, const char *what)
  * on the snapshot cell. 22 applies a matching move and a matching
  * deer removal. A missing object and a stale base each ask for
  * one full snapshot and leave the map as it was. d still moves.
+ * 23 omits the scan bind. The default fills i. i and up send
+ * nothing. Enter sends scan for the cell above the player.
+ * 24 puts stdout on the pty so the scan hold stays up. A text
+ * frame, then w, sends nothing. The next w moves. A second text
+ * frame and an up arrow send nothing. The next w moves.
+ * 25 binds w to i and omits scan. i sends w at once.
  */
 static void test_play(int kind)
 {
@@ -3599,7 +3679,8 @@ static void test_play(int kind)
 	av[8] = "alpha";
 	av[9] = NULL;
 	setenv("GAME_HOME", home, 1);
-	if (kind == 10 || kind == 19 || kind == 20) {
+	if (kind == 10 || kind == 19 || kind == 20 || kind == 23 || kind == 24 ||
+	    kind == 25) {
 		const char *conf = kind == 10
 			? "PROTO_ACTION_W=w\n"
 			  "PROTO_ACTION_A=a\n"
@@ -3621,7 +3702,8 @@ static void test_play(int kind)
 			  "PROTO_ACTION_TRACE_MODE=F1\n"
 			  "PROTO_ACTION_TRACE_TARGET=F2\n"
 			  "SAY=m\n"
-			: "PROTO_ACTION_W=w\n"
+			: kind == 20
+			? "PROTO_ACTION_W=w\n"
 			  "PROTO_ACTION_A=a\n"
 			  "PROTO_ACTION_S=s\n"
 			  "PROTO_ACTION_D=d\n"
@@ -3630,6 +3712,23 @@ static void test_play(int kind)
 			  "QUIT=q\n"
 			  "PROTO_ACTION_CREATE=c\n"
 			  "PROTO_ACTION_MODIFY_TERRAIN=t\n"
+			  "SAY=m\n"
+			: kind == 25
+			? "PROTO_ACTION_W=i\n"
+			  "PROTO_ACTION_A=a\n"
+			  "PROTO_ACTION_S=s\n"
+			  "PROTO_ACTION_D=d\n"
+			  "PROTO_ACTION_HARVEST=h\n"
+			  "PROTO_ACTION_DEPOSIT=j\n"
+			  "QUIT=q\n"
+			  "SAY=m\n"
+			: "PROTO_ACTION_W=w\n"
+			  "PROTO_ACTION_A=a\n"
+			  "PROTO_ACTION_S=s\n"
+			  "PROTO_ACTION_D=d\n"
+			  "PROTO_ACTION_HARVEST=h\n"
+			  "PROTO_ACTION_DEPOSIT=j\n"
+			  "QUIT=q\n"
 			  "SAY=m\n";
 		int cfd = mkstemp(conf_path);
 		ssize_t wrote;
@@ -3654,7 +3753,19 @@ static void test_play(int kind)
 		conf_made = 1;
 	}
 	memset(&cap, 0, sizeof cap);
-	if (start_child_in(av, &child, slave) != 0) {
+	if (kind == 24) {
+		struct winsize ws;
+
+		memset(&ws, 0, sizeof ws);
+		ws.ws_row = 24;
+		ws.ws_col = 80;
+		if (ioctl(slave, TIOCSWINSZ, &ws) != 0) {
+			check(0, "play scan window");
+			goto done;
+		}
+		setenv("TERM", "xterm", 1);
+	}
+	if (start_child_in(av, &child, slave, kind == 24 ? slave : -1) != 0) {
 		check(0, "play start");
 		goto done;
 	}
@@ -3745,6 +3856,17 @@ static void test_play(int kind)
 
 		ids[0] = (uint16_t)PROTO_ACTION_W;
 		write_plains(game_fd, 1, 1, 3, 4, -1, ids, 1);
+	} else if (kind == 23) {
+		uint16_t ids[1];
+
+		ids[0] = (uint16_t)PROTO_ACTION_SCAN;
+		write_plains(game_fd, 1, 1, 1, 0, -1, ids, 1);
+	} else if (kind == 24 || kind == 25) {
+		uint16_t ids[2];
+
+		ids[0] = (uint16_t)PROTO_ACTION_W;
+		ids[1] = (uint16_t)PROTO_ACTION_SCAN;
+		write_plains(game_fd, 1, 1, 1, 0, -1, ids, 2);
 	} else if (kind == 11) {
 		struct proto_map_object objs[3];
 		uint32_t terrain[10][10];
@@ -3769,7 +3891,12 @@ static void test_play(int kind)
 	} else {
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
-	if (wait_marks(child.err_fd, master, &cap, marks) != 0) {
+	if (kind == 24) {
+		if (wait_tty(master) != 0) {
+			check(0, "play scan screen");
+			goto done;
+		}
+	} else if (wait_marks(child.err_fd, master, &cap, marks) != 0) {
 		check(0, "play first prompt");
 		goto done;
 	}
@@ -3959,6 +4086,115 @@ static void test_play(int kind)
 		finished = 1;
 		check(cap.status == 0, "play aim exits 0");
 		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play aim stays up");
+		goto done;
+	}
+	if (kind == 23) {
+		if (write_fd_all(master, "i") != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\033[A") != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play scan aim");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_SCAN, 1, 1, 0);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play scan quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play scan client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play scan closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play scan child");
+		finished = 1;
+		check(cap.status == 0, "play scan exits 0");
+		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play scan stays up");
+		goto done;
+	}
+	if (kind == 24) {
+		write_scan_text(game_fd, "scan 1 0\nunit 3\n");
+		if (wait_tty(master) != 0 ||
+		    write_fd_all(master, "w") != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "w") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play scan dismiss");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_W, 1);
+		/* The dismiss repaints the map. Drain that before the
+		 * next text, then wait for the new hold. An early
+		 * return would let the arrow dismiss a hold that is
+		 * not up yet, and the following w would be swallowed.
+		 */
+		tty_settle(master);
+		write_scan_text(game_fd, "scan 1 1\n");
+		if (wait_tty(master) != 0) {
+			check(0, "play scan second hold");
+			goto done;
+		}
+		if (write_fd_all(master, "\033[A") != 0 || !stayed_quiet(game_fd, 200)) {
+			check(0, "play scan arrow");
+			goto done;
+		}
+		if (write_fd_all(master, "w") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play scan arrow command");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_W, 1);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play scan hold quit");
+			goto done;
+		}
+		drain_fd(master);
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play scan hold client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play scan hold closed");
+		}
+		drain_fd(master);
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play scan hold child");
+		finished = 1;
+		check(cap.status == 0, "play scan hold exits 0");
+		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play scan hold stays up");
+		goto done;
+	}
+	if (kind == 25) {
+		if (write_fd_all(master, "i") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play scan bind taken");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_W, 1);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play scan bind quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play scan bind client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play scan bind closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play scan bind child");
+		finished = 1;
+		check(cap.status == 0, "play scan bind exits 0");
+		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play scan bind stays up");
 		goto done;
 	}
 	if (kind == 19) {
@@ -4797,7 +5033,7 @@ static void test_gm_session(int kind)
 	av[9] = NULL;
 	setenv("GAME_HOME", home, 1);
 	memset(&cap, 0, sizeof cap);
-	if (start_child_in(av, &child, slave) != 0) {
+	if (start_child_in(av, &child, slave, -1) != 0) {
 		check(0, "gm start");
 		goto done;
 	}
@@ -5049,6 +5285,9 @@ int main(int argc, char **argv)
 	test_play(20);
 	test_play(21);
 	test_play(22);
+	test_play(23);
+	test_play(24);
+	test_play(25);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);
