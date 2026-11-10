@@ -4,6 +4,8 @@ Companion to protocol docs/architecture/map6.md.
 
 ## Presentation
 
+Family fields in STR, MAP, and OBJ, and the `families/` belief path in the protocol MAP6 note, stay until the MAP6 pass removes them.
+
 The client’s perception of the ruleset is called the presentation. The client holds one sparse local map (same geometry as the world) that starts empty. It is a non-authoritative cache. The server-side belief map is the source of truth and is loaded on login when present and geometry matches.
 
 ## Merge
