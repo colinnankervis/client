@@ -43,6 +43,7 @@
 #include "session/session.h"
 #include "client_config.h"
 #include "rulesets/ruleset5/ruleset5.h"
+#include "rulesets/ruleset6/ruleset6.h"
 #include "login/login.h"
 #include "view/view.h"
 #include "queue/queue.h"
@@ -1328,7 +1329,8 @@ enum {
 static const struct ruleset_client *ruleset_for_id(uint32_t id)
 {
 	const struct ruleset_client *offer[] = {
-		client_ruleset5_export()
+		client_ruleset5_export(),
+		client_ruleset6_export()
 	};
 	int n = (int)(sizeof offer / sizeof offer[0]);
 	int i;
@@ -1347,7 +1349,15 @@ static const struct ruleset_client *ruleset_for_id(uint32_t id)
 	return NULL;
 }
 
-/* ruleset5 only. count, then each name and its pad to 4 bytes.
+/* Ruleset 5 and ruleset 6 share the affordance pane, the result
+ * pane, and the cargo list.
+ */
+static int ruleset_rich(uint32_t id)
+{
+	return id == 5u || id == 6u;
+}
+
+/* Name table. count, then each name and its pad to 4 bytes.
  * The table is not a frame. 0 stored the names. -1 consumed a
  * short or oversized record.
  */
@@ -1489,11 +1499,42 @@ static int read_cargo(int fd, struct view_image *view, uint64_t account)
 	return 0;
 }
 
-/* Cells, objects, a ruleset5 name table, that ruleset's affordance
- * sets, its cargo section, then the action list. 0 stored a
- * drawable view. -1 is a bad view, including an id or coordinate
- * past one digit. The cargo section and the action ids are
- * consumed even when this generation is not applied.
+/* Ruleset 6 cells are 24-byte MAP6 records behind a viewport
+ * window. The stored cell is the 16-byte record plus a watermark.
+ */
+static int read_view6_cells(int fd, struct view_image *view, uint32_t cell_count)
+{
+	struct proto_view6_window win;
+	struct proto_map6_cell raw[PROTO_VIEW6_CELLS];
+	uint32_t i;
+
+	if (cell_count != PROTO_VIEW6_CELLS)
+		return -1;
+	if (view_read(fd, &win, sizeof win) != 0)
+		return -1;
+	if (win.reserved0 != 0 || win.reserved1 != 0)
+		return -1;
+	if (view_read(fd, raw, sizeof raw) != 0)
+		return -1;
+	for (i = 0; i < PROTO_VIEW6_CELLS; i++) {
+		view->cells[i].x = raw[i].x;
+		view->cells[i].y = raw[i].y;
+		view->cells[i].material_id = raw[i].terrain_id;
+		view->cells[i].flags = raw[i].flags;
+		view->cell_watermark[i] = raw[i].watermark;
+	}
+	view->have_window = 1;
+	view->origin_x = win.origin_x;
+	view->origin_y = win.origin_y;
+	view->publisher = win.publisher;
+	view->world_gen = win.world_gen;
+	return 0;
+}
+
+/* Cells, objects, a name table, affordance sets, a cargo section,
+ * then the action list. 0 stored a drawable view. -1 is a bad
+ * view. The cargo section and the action ids are consumed even
+ * when this generation is not applied.
  */
 static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 			      struct view_image *view, uint64_t account)
@@ -1513,10 +1554,14 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 	if (snap->cell_count > PROTO_VIEW_MAX_CELLS ||
 	    snap->object_count > PROTO_VIEW_MAX_OBJECTS)
 		return -1;
-	if (snap->cell_count != 0 &&
-	    view_read(fd, view->cells,
-		      (size_t)snap->cell_count * sizeof view->cells[0]) != 0)
+	if (snap->ruleset_id == 6u) {
+		if (read_view6_cells(fd, view, snap->cell_count) != 0)
+			return -1;
+	} else if (snap->cell_count != 0 &&
+		   view_read(fd, view->cells,
+			     (size_t)snap->cell_count * sizeof view->cells[0]) != 0) {
 		return -1;
+	}
 	if (snap->object_count != 0 &&
 	    view_read(fd, view->objects,
 		      (size_t)snap->object_count * sizeof view->objects[0]) != 0)
@@ -1528,7 +1573,7 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 	view->world_version = snap->world_version;
 	view->agent_version = snap->agent_version;
 	view->flags = snap->flags;
-	if (snap->ruleset_id == 5u &&
+	if (ruleset_rich(snap->ruleset_id) &&
 	    (read_name_table(fd, view) != 0 || read_affords(fd, view, account) != 0 ||
 	     read_cargo(fd, view, account) != 0))
 		return -1;
@@ -1859,20 +1904,39 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 {
 	if (code == PROTO_DELTA_CELL_REPLACE || code == PROTO_DELTA_CELL_ADD) {
 		struct proto_map_cell cell;
+		uint64_t wm = 0;
 		int slot;
+		int map6 = view->ruleset_id == 6u;
 
-		if (n != sizeof cell)
-			return -1;
-		memcpy(&cell, body, sizeof cell);
+		memset(&cell, 0, sizeof cell);
+		if (map6) {
+			struct proto_map6_cell raw;
+
+			if (n != sizeof raw)
+				return -1;
+			memcpy(&raw, body, sizeof raw);
+			cell.x = raw.x;
+			cell.y = raw.y;
+			cell.material_id = raw.terrain_id;
+			cell.flags = raw.flags;
+			wm = raw.watermark;
+		} else {
+			if (n != sizeof cell)
+				return -1;
+			memcpy(&cell, body, sizeof cell);
+		}
 		slot = find_cell(view, cell.x, cell.y);
 		if (code == PROTO_DELTA_CELL_REPLACE) {
 			if (slot < 0)
 				return -1;
 			view->cells[slot] = cell;
+			if (map6)
+				view->cell_watermark[slot] = wm;
 			return 0;
 		}
 		if (slot >= 0 || view->cell_count >= PROTO_VIEW_MAX_CELLS)
 			return -1;
+		view->cell_watermark[view->cell_count] = wm;
 		view->cells[view->cell_count++] = cell;
 		return 0;
 	}
@@ -1888,6 +1952,9 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 		slot = find_cell(view, x, y);
 		if (slot < 0 || view->cell_count == 0)
 			return -1;
+		if (view->ruleset_id == 6u)
+			drop_view_slot(view->cell_watermark, sizeof view->cell_watermark[0],
+				       (uint32_t)slot, view->cell_count);
 		drop_view_slot(view->cells, sizeof view->cells[0], (uint32_t)slot,
 			       view->cell_count);
 		view->cell_count--;
@@ -1901,11 +1968,14 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 		if (take_object_body(body, n, &obj, &name_len) != 0)
 			return -1;
 		slot = find_object(view, obj.object_id);
-		if (code == PROTO_DELTA_OBJECT_REPLACE) {
-			if (slot < 0)
-				return -1;
+		if (code == PROTO_DELTA_OBJECT_REPLACE && slot >= 0) {
 			view->objects[slot] = obj;
+		} else if (code == PROTO_DELTA_OBJECT_REPLACE && view->ruleset_id != 6u) {
+			return -1;
 		} else {
+			/* Ruleset 6 replace of an id this window does not
+			 * have is the body stepping back into view.
+			 */
 			if (slot >= 0 || view->object_count >= PROTO_VIEW_MAX_OBJECTS)
 				return -1;
 			view->objects[view->object_count++] = obj;
@@ -1921,7 +1991,12 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 			return -1;
 		memcpy(&object_id, body, sizeof object_id);
 		slot = find_object(view, object_id);
-		if (slot < 0 || view->object_count == 0)
+		if (slot < 0) {
+			if (view->ruleset_id == 6u)
+				return 0;
+			return -1;
+		}
+		if (view->object_count == 0)
 			return -1;
 		drop_view_slot(view->objects, sizeof view->objects[0], (uint32_t)slot,
 			       view->object_count);
@@ -2077,6 +2152,19 @@ static int apply_delta(int fd, struct view_image *view, uint64_t account,
 		return refuse_delta(fd);
 	if (delta->ruleset_id != view->ruleset_id)
 		return -1;
+	if (delta->ruleset_id == 6u) {
+		struct proto_view6_window win;
+
+		if (op_bytes < sizeof win)
+			return refuse_delta(fd);
+		memcpy(&win, ops, sizeof win);
+		ops += sizeof win;
+		op_bytes -= (uint32_t)sizeof win;
+		if (win.reserved0 != 0 || win.reserved1 != 0 || !view->have_window ||
+		    win.origin_x != view->origin_x || win.origin_y != view->origin_y ||
+		    win.world_gen != view->world_gen)
+			return refuse_delta(fd);
+	}
 	if (delta->base_world_version != view->world_version ||
 	    (delta->flags & (uint32_t)PROTO_VIEW_MORE) != 0)
 		return refuse_delta(fd);
@@ -2262,7 +2350,8 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 	if (frame.type == (uint16_t)PROTO_VIEW_BUNDLE)
 		return take_bundle(fd, view, account, frame.nbytes);
 	if (frame.type == PROTO_VIEW_DELTA) {
-		uint8_t payload[sizeof(struct proto_view_delta) + PROTO_DELTA_MAX];
+		uint8_t payload[sizeof(struct proto_view_delta) +
+				sizeof(struct proto_view6_window) + PROTO_DELTA_MAX];
 		struct proto_view_delta delta;
 		uint32_t off;
 		uint32_t i;
@@ -2276,6 +2365,16 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 		if (delta.reserved != 0)
 			return -1;
 		off = (uint32_t)sizeof delta;
+		if (delta.ruleset_id == 6u) {
+			struct proto_view6_window win;
+
+			if (frame.nbytes - off < sizeof win)
+				return -1;
+			memcpy(&win, payload + off, sizeof win);
+			if (win.reserved0 != 0 || win.reserved1 != 0)
+				return -1;
+			off += (uint32_t)sizeof win;
+		}
 		for (i = 0; i < delta.op_count; i++) {
 			struct proto_delta_op op;
 
@@ -3167,7 +3266,7 @@ static int command_allowed(const struct view_image *view, uint16_t id)
 		row = afford_row(view, id);
 		return row != NULL && row->target_count >= 1;
 	}
-	if (view->ruleset_id == 5u && is_move(id))
+	if (ruleset_rich(view->ruleset_id) && is_move(id))
 		return move_in_set(view, id);
 	return 1;
 }
@@ -3804,7 +3903,7 @@ static void draw_curses(const struct play_state *st,
 		if (self != NULL && self->agent_mark == 1)
 			snprintf(vitals, sizeof vitals, "H%u T%u U%u", self->health,
 				 self->thirst, self->hunger);
-		if (view->ruleset_id == 5u) {
+		if (ruleset_rich(view->ruleset_id)) {
 			n = snprintf(top, sizeof top, " %s", name);
 			if (n > 0 && (size_t)n < sizeof top && vitals[0] != '\0')
 				n += snprintf(top + n, sizeof top - (size_t)n, "  %s",
@@ -3825,7 +3924,7 @@ static void draw_curses(const struct play_state *st,
 	}
 	paint_top_bar(top, st->gm, cols);
 	row_end = lines - 1;
-	if (view->ruleset_id == 5u && lines >= 2) {
+	if (ruleset_rich(view->ruleset_id) && lines >= 2) {
 		int body = lines - 2;
 		int result_h;
 		int map_end;
@@ -3841,17 +3940,32 @@ static void draw_curses(const struct play_state *st,
 		map_end = 1 + (body - result_h);
 		paint_lines(image, 1, map_end, cols);
 		paint_affordance_pane(view, 1, map_end, cols);
-		if (cursor_live && cursor_x >= 0 && cursor_x < 10 && cursor_y >= 0 &&
-		    cursor_y < 10) {
-			int grow = 9 - (int)cursor_y;
-			int off = grow * 11 + (int)cursor_x;
-			int row = 1 + grow;
+		if (cursor_live) {
+			int lx = (int)cursor_x;
+			int ly = (int)cursor_y;
+			int side = 10;
+			int stride = 11;
 
-			if (row >= 1 && row < map_end && off >= 0 &&
-			    image[off] != '\0' && image[off] != '\n') {
-				attron(A_REVERSE);
-				mvaddch(row, (int)cursor_x, (chtype)(unsigned char)image[off]);
-				attroff(A_REVERSE);
+			if (view->ruleset_id == 6u) {
+				lx = -1;
+				if (view->have_window) {
+					lx = (int)(cursor_x - view->origin_x);
+					ly = (int)(cursor_y - view->origin_y);
+					side = 9;
+					stride = 10;
+				}
+			}
+			if (lx >= 0 && ly >= 0 && lx < side && ly < side) {
+				int grow = (side - 1) - ly;
+				int off = grow * stride + lx;
+				int row = 1 + grow;
+
+				if (row >= 1 && row < map_end && off >= 0 &&
+				    image[off] != '\0' && image[off] != '\n') {
+					attron(A_REVERSE);
+					mvaddch(row, lx, (chtype)(unsigned char)image[off]);
+					attroff(A_REVERSE);
+				}
 			}
 		}
 		result_top = map_end;
@@ -3876,7 +3990,7 @@ static void draw_curses(const struct play_state *st,
 		paint_gm_table(view, 1, lines - 1, cols);
 	} else {
 		paint_lines(image, 1, row_end, cols);
-		if (view->ruleset_id == 5u)
+		if (ruleset_rich(view->ruleset_id))
 			paint_affordance_pane(view, 1, row_end, cols);
 	}
 	if (lines > 1) {
@@ -3948,7 +4062,7 @@ static void draw_text(const struct ruleset_client *rules,
 		      const char *status, uint64_t selected, int *text_first,
 		      int cursor_live, int32_t cursor_x, int32_t cursor_y)
 {
-	if (view->ruleset_id == 5u) {
+	if (ruleset_rich(view->ruleset_id)) {
 		if (!*text_first)
 			printf("\n");
 		write_ruleset5_text(rules, view, account, status, selected,
@@ -5812,7 +5926,7 @@ static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_un
 	if (rules == NULL || rules->draw == NULL || rules->map_key == NULL)
 		return -1;
 	if (!isatty(STDIN_FILENO)) {
-		if (view->ruleset_id == 5u) {
+		if (ruleset_rich(view->ruleset_id)) {
 			uint64_t selected = 0;
 
 			if (view->cargo_count > 0)
