@@ -121,11 +121,11 @@ static char terrain_glyph(uint32_t terrain)
 	if (terrain == PROTO_TERRAIN_WATER)
 		return '~';
 	if (terrain == PROTO_TERRAIN_COAST)
-		return ' ';
+		return '.';
 	if (terrain == PROTO_TERRAIN_PLAINS)
-		return ' ';
+		return ',';
 	if (terrain == PROTO_TERRAIN_FOREST)
-		return ' ';
+		return ';';
 	if (terrain == PROTO_TERRAIN_MOUNTAIN)
 		return '^';
 	return '?';

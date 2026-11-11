@@ -13,12 +13,16 @@ build:
 build/session_test: session/session.c session/session_test.c session/session.h | build
 	$(CC) $(CFLAGS) -o $@ session/session.c session/session_test.c $(LDFLAGS)
 
-build/libruleset5.a: rulesets/ruleset5/ruleset5.c rulesets/ruleset5/ruleset5.h rulesets/ruleset5/ruleset_contract.h client_config.h | build
+build/libruleset5.a: rulesets/ruleset5/ruleset5.c rulesets/ruleset5/ruleset5.h rulesets/ruleset5/ruleset_contract.h rulesets/ruleset6/ruleset_contract.h client_config.h | build
 	$(CC) $(CFLAGS) -c -o build/ruleset5.o rulesets/ruleset5/ruleset5.c
 	ar rcs $@ build/ruleset5.o
 
-build/client: client.c session/session.c session/session.h client_config.h build/libruleset5.a | build
-	$(CC) $(CFLAGS) -o $@ client.c session/session.c build/libruleset5.a $(LDFLAGS) -lncurses
+build/libruleset6.a: rulesets/ruleset6/ruleset6.c rulesets/ruleset6/ruleset6.h rulesets/ruleset6/ruleset_contract.h client_config.h | build
+	$(CC) $(CFLAGS) -c -o build/ruleset6.o rulesets/ruleset6/ruleset6.c
+	ar rcs $@ build/ruleset6.o
+
+build/client: client.c session/session.c session/session.h client_config.h build/libruleset5.a build/libruleset6.a | build
+	$(CC) $(CFLAGS) -o $@ client.c session/session.c build/libruleset5.a build/libruleset6.a $(LDFLAGS) -lncurses
 
 build/client_test: client_test.c | build
 	$(CC) $(CFLAGS) -o $@ client_test.c
