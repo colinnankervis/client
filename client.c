@@ -76,7 +76,7 @@ _Static_assert(CLIENT_KEY_F1 + 11 == CLIENT_KEY_F12,
 	       "F1 through F12 are contiguous");
 
 static const char usage_text[] =
-	"usage: cclient\n"
+	"usage: client\n"
 	"   or: game --web ORIGIN\n"
 	"   or: game --web ORIGIN --username NAME\n"
 	"   or: game --web ORIGIN --username NAME --password PASS\n"
@@ -133,24 +133,24 @@ static int resolve_home(char *dst, size_t dst_sz)
 	int n;
 
 	if (home == NULL || home[0] == '\0') {
-		fprintf(stderr, "cclient: HOME is required\n");
+		fprintf(stderr, "client: HOME is required\n");
 		return -1;
 	}
 	if (game_home != NULL) {
 		if (game_home[0] != '/') {
-			fprintf(stderr, "cclient: GAME_HOME is not absolute\n");
+			fprintf(stderr, "client: GAME_HOME is not absolute\n");
 			return -1;
 		}
 		n = snprintf(dst, dst_sz, "%s", game_home);
 		if (n < 0 || (size_t)n >= dst_sz) {
-			fprintf(stderr, "cclient: GAME_HOME is too long\n");
+			fprintf(stderr, "client: GAME_HOME is too long\n");
 			return -1;
 		}
 		return 0;
 	}
 	n = snprintf(dst, dst_sz, "%s/.game.d", home);
 	if (n < 0 || (size_t)n >= dst_sz || dst[0] != '/') {
-		fprintf(stderr, "cclient: home is not absolute\n");
+		fprintf(stderr, "client: home is not absolute\n");
 		return -1;
 	}
 	return 0;
@@ -690,11 +690,11 @@ static int report_status(int status, const char *body, size_t body_n)
 		if (body_is_denied(body, body_n))
 			fprintf(stderr, "join denied\n");
 		else
-			fprintf(stderr, "cclient: join failed\n");
+			fprintf(stderr, "client: join failed\n");
 		return -1;
 	}
 	if (status != 200) {
-		fprintf(stderr, "cclient: join failed\n");
+		fprintf(stderr, "client: join failed\n");
 		return -1;
 	}
 	return 0;
@@ -862,21 +862,21 @@ static int fetch_list(const struct web_origin *origin, const char *username,
 	*count = 0;
 	if (form_auth(form, sizeof form, &form_n, username, password, password_len,
 		      0, 0) != 0) {
-		fprintf(stderr, "cclient: join failed\n");
+		fprintf(stderr, "client: join failed\n");
 		goto out;
 	}
 	if (http_exchange(origin, "/games.php", form, form_n, resp, sizeof resp,
 			  &status, &body, &body_n) != 0) {
-		fprintf(stderr, "cclient: join failed\n");
+		fprintf(stderr, "client: join failed\n");
 		goto out;
 	}
 	if (report_status(status, body, body_n) != 0)
 		goto out;
 	parsed = parse_list(body, body_n, rows, cap, count);
 	if (parsed == -2)
-		fprintf(stderr, "cclient: game list is too long\n");
+		fprintf(stderr, "client: game list is too long\n");
 	else if (parsed != 0)
-		fprintf(stderr, "cclient: bad game list\n");
+		fprintf(stderr, "client: bad game list\n");
 	else
 		ok = 1;
 out:
@@ -900,11 +900,11 @@ static int choose_named(const struct listed_game *rows, size_t count,
 		}
 	}
 	if (matches == 0) {
-		fprintf(stderr, "cclient: no such game\n");
+		fprintf(stderr, "client: no such game\n");
 		return -1;
 	}
 	if (matches > 1) {
-		fprintf(stderr, "cclient: game name is not unique\n");
+		fprintf(stderr, "client: game name is not unique\n");
 		return -1;
 	}
 	*id_out = found;
@@ -933,18 +933,18 @@ static int fetch_join(const struct web_origin *origin, const char *username,
 	memset(key, 0, PROTO_TOKEN_BYTES);
 	if (form_auth(form, sizeof form, &form_n, username, password, password_len,
 		      1, catalog_id) != 0) {
-		fprintf(stderr, "cclient: join failed\n");
+		fprintf(stderr, "client: join failed\n");
 		goto out;
 	}
 	if (http_exchange(origin, "/join.php", form, form_n, resp, sizeof resp,
 			  &status, &body, &body_n) != 0) {
-		fprintf(stderr, "cclient: join failed\n");
+		fprintf(stderr, "client: join failed\n");
 		goto out;
 	}
 	if (report_status(status, body, body_n) != 0)
 		goto out;
 	if (parse_join_body(body, body_n, key, host, host_sz, game_port) != 0) {
-		fprintf(stderr, "cclient: bad join response\n");
+		fprintf(stderr, "client: bad join response\n");
 		goto out;
 	}
 	ok = 1;
@@ -1170,11 +1170,11 @@ static int prompt_origin(struct web_origin *origin)
 		return 0;
 	}
 	if (line == LINE_IO)
-		fprintf(stderr, "cclient: could not read origin\n");
+		fprintf(stderr, "client: could not read origin\n");
 	else if (line == LINE_EOF)
-		fprintf(stderr, "cclient: origin is required\n");
+		fprintf(stderr, "client: origin is required\n");
 	else
-		fprintf(stderr, "cclient: origin must be a scheme and host\n");
+		fprintf(stderr, "client: origin must be a scheme and host\n");
 	explicit_bzero(buf, sizeof buf);
 	return -1;
 }
@@ -1189,11 +1189,11 @@ static int prompt_user(char *dst)
 	if (line == LINE_OK && valid_username(dst))
 		return 0;
 	if (line == LINE_IO)
-		fprintf(stderr, "cclient: could not read username\n");
+		fprintf(stderr, "client: could not read username\n");
 	else if (line == LINE_EOF)
-		fprintf(stderr, "cclient: username is required\n");
+		fprintf(stderr, "client: username is required\n");
 	else
-		fprintf(stderr, "cclient: username must be 1 to 20 letters or digits\n");
+		fprintf(stderr, "client: username must be 1 to 20 letters or digits\n");
 	return -1;
 }
 
@@ -1208,11 +1208,11 @@ static int prompt_secret(char *dst, size_t *len_out)
 	if (line == LINE_OK)
 		return 0;
 	if (line == LINE_BAD)
-		fprintf(stderr, "cclient: password must be one line of 1 to 20 bytes\n");
+		fprintf(stderr, "client: password must be one line of 1 to 20 bytes\n");
 	else if (line == LINE_IO)
-		fprintf(stderr, "cclient: could not read password\n");
+		fprintf(stderr, "client: could not read password\n");
 	else
-		fprintf(stderr, "cclient: password is required\n");
+		fprintf(stderr, "client: password is required\n");
 	return -1;
 }
 
@@ -1226,38 +1226,55 @@ static int prompt_pick(const struct listed_game *rows, size_t count, uint64_t *i
 	uint64_t pick = 0;
 
 	if (count == 0) {
-		fprintf(stderr, "cclient: no games\n");
+		fprintf(stderr, "client: no games\n");
 		return -1;
 	}
 	for (i = 0; i < count; i++) {
 		if (fprintf(stderr, "%zu id %llu name %s\n", i + 1,
 			    (unsigned long long)rows[i].id, rows[i].name) < 0) {
-			fprintf(stderr, "cclient: could not read a game\n");
+			fprintf(stderr, "client: could not read a game\n");
 			return -1;
 		}
 	}
 	memset(buf, 0, sizeof buf);
 	line = prompt_line("pick: ", buf, 20, &len);
 	if (line == LINE_IO) {
-		fprintf(stderr, "cclient: could not read a game\n");
+		fprintf(stderr, "client: could not read a game\n");
 		return -1;
 	}
 	if (line == LINE_EOF) {
-		fprintf(stderr, "cclient: a game is required\n");
+		fprintf(stderr, "client: a game is required\n");
 		return -1;
 	}
 	if (line != LINE_OK || parse_catalog(buf, &pick) != 0 || pick > count) {
-		fprintf(stderr, "cclient: pick a game from the list\n");
+		fprintf(stderr, "client: pick a game from the list\n");
 		return -1;
 	}
 	*id_out = rows[pick - 1].id;
 	return 0;
 }
 
+/* A bundle entry is parsed with the same readers. While this is set,
+ * view_read takes bytes from the entry instead of the socket. Inline
+ * actions are the record and its ids, not a PROTO_VIEW_ACTIONS frame.
+ */
+static const uint8_t *view_mem;
+static const uint8_t *view_mem_end;
+static int view_actions_inline;
+
 /* 0 filled buf. -1 is a short read or a socket error. */
 static int view_read(int fd, void *buf, size_t n)
 {
 	uint8_t *p = buf;
+
+	if (view_mem != NULL) {
+		if ((size_t)(view_mem_end - view_mem) < n)
+			return -1;
+		if (n != 0 && buf != NULL)
+			memcpy(buf, view_mem, n);
+		view_mem += n;
+		return 0;
+	}
 
 	while (n > 0) {
 		ssize_t got = recv(fd, p, n, 0);
@@ -1283,6 +1300,9 @@ static int view_message(int fd, uint16_t type, void *dst, size_t payload_n)
 {
 	struct proto_frame frame;
 
+	if (view_mem != NULL && view_actions_inline &&
+	    type == (uint16_t)PROTO_VIEW_ACTIONS)
+		return view_read(fd, dst, payload_n);
 	memset(&frame, 0, sizeof frame);
 	if (view_read(fd, &frame, sizeof frame) != 0)
 		return -1;
@@ -1732,7 +1752,8 @@ static int find_cargo(const struct view_image *view, uint64_t object_id)
 	return -1;
 }
 
-static int take_object_body(const uint8_t *body, uint32_t n, struct proto_map_object *obj)
+static int take_object_body(const uint8_t *body, uint32_t n, struct proto_map_object *obj,
+			    uint16_t *name_len_out)
 {
 	uint16_t name_len;
 	uint16_t reserved;
@@ -1746,7 +1767,88 @@ static int take_object_body(const uint8_t *body, uint32_t n, struct proto_map_ob
 		return -1;
 	if (n != (uint32_t)sizeof *obj + 4u + name_len + delta_name_pad(name_len))
 		return -1;
+	if (name_len_out != NULL)
+		*name_len_out = name_len;
 	return 0;
+}
+
+/* The name trailer rides on an object add or replace. An empty
+ * name clears the label so the id is shown. A full table fails
+ * the op.
+ */
+static int note_name(struct view_image *view, uint64_t object_id,
+		     const uint8_t *text, uint16_t len)
+{
+	uint32_t i;
+	int slot = -1;
+
+	for (i = 0; i < view->name_count && i < PROTO_VIEW_MAX_OBJECTS; i++) {
+		if (view->names[i].object_id == object_id) {
+			slot = (int)i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		if (view->name_count >= PROTO_VIEW_MAX_OBJECTS)
+			return -1;
+		slot = (int)view->name_count;
+		view->name_count++;
+	}
+	memset(&view->names[slot], 0, sizeof view->names[slot]);
+	view->names[slot].object_id = object_id;
+	if (len != 0 && text != NULL)
+		memcpy(view->names[slot].text, text, len);
+	view->names[slot].text[len] = '\0';
+	return 0;
+}
+
+static void drop_name(struct view_image *view, uint64_t object_id)
+{
+	uint32_t i;
+
+	for (i = 0; i < view->name_count; i++) {
+		if (view->names[i].object_id != object_id)
+			continue;
+		drop_view_slot(view->names, sizeof view->names[0], i, view->name_count);
+		view->name_count--;
+		return;
+	}
+}
+
+/* The actions frame arrives only with a snapshot. A delta leaves
+ * that list stale unless it is rebuilt from afford rows that have
+ * a target. ruleset5_legal uses the same rule.
+ */
+static void refresh_actions(struct view_image *view)
+{
+	uint16_t ids[PROTO_VIEW_MAX_ACTIONS];
+	uint32_t n = 0;
+	uint32_t i;
+	uint32_t afford_n = view->afford_count;
+
+	if (afford_n > PROTO_MAP5_AFFORD_ACTIONS)
+		afford_n = PROTO_MAP5_AFFORD_ACTIONS;
+	for (i = 0; i < afford_n; i++) {
+		uint32_t j;
+		uint16_t id = view->affords[i].action_id;
+		int seen = 0;
+
+		if (view->affords[i].target_count == 0)
+			continue;
+		for (j = 0; j < n; j++) {
+			if (ids[j] == id) {
+				seen = 1;
+				break;
+			}
+		}
+		if (seen || n >= PROTO_VIEW_MAX_ACTIONS)
+			continue;
+		ids[n++] = id;
+	}
+	memset(view->actions, 0, sizeof view->actions);
+	if (n != 0)
+		memcpy(view->actions, ids, (size_t)n * sizeof ids[0]);
+	view->action_count = n;
 }
 
 /* 0 applied this op to the scratch. -1 rejects the whole delta.
@@ -1793,21 +1895,23 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 	}
 	if (code == PROTO_DELTA_OBJECT_REPLACE || code == PROTO_DELTA_OBJECT_ADD) {
 		struct proto_map_object obj;
+		uint16_t name_len = 0;
 		int slot;
 
-		if (take_object_body(body, n, &obj) != 0)
+		if (take_object_body(body, n, &obj, &name_len) != 0)
 			return -1;
 		slot = find_object(view, obj.object_id);
 		if (code == PROTO_DELTA_OBJECT_REPLACE) {
 			if (slot < 0)
 				return -1;
 			view->objects[slot] = obj;
-			return 0;
+		} else {
+			if (slot >= 0 || view->object_count >= PROTO_VIEW_MAX_OBJECTS)
+				return -1;
+			view->objects[view->object_count++] = obj;
 		}
-		if (slot >= 0 || view->object_count >= PROTO_VIEW_MAX_OBJECTS)
-			return -1;
-		view->objects[view->object_count++] = obj;
-		return 0;
+		return note_name(view, obj.object_id,
+				 name_len != 0 ? body + sizeof obj + 4u : NULL, name_len);
 	}
 	if (code == PROTO_DELTA_OBJECT_REMOVE) {
 		uint64_t object_id;
@@ -1822,6 +1926,7 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 		drop_view_slot(view->objects, sizeof view->objects[0], (uint32_t)slot,
 			       view->object_count);
 		view->object_count--;
+		drop_name(view, object_id);
 		return 0;
 	}
 	if (code == PROTO_DELTA_AFFORD_REPLACE || code == PROTO_DELTA_AFFORD_ADD ||
@@ -1969,7 +2074,7 @@ static int apply_delta(int fd, struct view_image *view, uint64_t account,
 	uint32_t i;
 
 	if (!view->have_generation)
-		return 4;
+		return refuse_delta(fd);
 	if (delta->ruleset_id != view->ruleset_id)
 		return -1;
 	if (delta->base_world_version != view->world_version ||
@@ -2000,18 +2105,88 @@ static int apply_delta(int fd, struct view_image *view, uint64_t account,
 	scratch.world_version = delta->world_version;
 	scratch.agent_version = delta->agent_version;
 	scratch.have_generation = 1;
+	refresh_actions(&scratch);
 	*view = scratch;
 	return 1;
+}
+
+/* One actor. The payload is a snapshot or a delta. Count is 1.
+ * The actor id is this account. Actions sit inside a snapshot
+ * entry.  The same codes as take_snapshot and apply_delta.
+ */
+static int take_bundle(int fd, struct view_image *view, uint64_t account, uint32_t nbytes)
+{
+	uint8_t *buf;
+	struct proto_view_bundle bundle;
+	struct proto_view_bundle_entry ent;
+	uint32_t off;
+	int rc = -1;
+
+	if (nbytes < sizeof bundle || nbytes > 1024u * 1024u)
+		return -1;
+	buf = malloc(nbytes);
+	if (buf == NULL)
+		return -1;
+	if (view_read(fd, buf, nbytes) != 0)
+		goto out;
+	memcpy(&bundle, buf, sizeof bundle);
+	if (bundle.reserved != 0 || bundle.count != 1)
+		goto out;
+	off = (uint32_t)sizeof bundle;
+	if (nbytes - off < sizeof ent)
+		goto out;
+	memcpy(&ent, buf + off, sizeof ent);
+	off += (uint32_t)sizeof ent;
+	if (ent.reserved != 0 || ent.actor_id == 0 || ent.actor_id != account ||
+	    ent.nbytes != nbytes - off)
+		goto out;
+	if (ent.kind == (uint16_t)PROTO_VIEW_SNAPSHOT) {
+		struct proto_view_snapshot snap;
+
+		if (ent.nbytes < sizeof snap)
+			goto out;
+		memcpy(&snap, buf + off, sizeof snap);
+		if (snap.generation != bundle.generation ||
+		    (snap.flags & (uint32_t)PROTO_VIEW_MORE) != 0)
+			goto out;
+		view_mem = buf + off + sizeof snap;
+		view_mem_end = buf + off + ent.nbytes;
+		view_actions_inline = 1;
+		rc = take_snapshot(fd, &snap, view, account);
+		if (rc >= 0 && view_mem != view_mem_end)
+			rc = -1;
+		view_mem = NULL;
+		view_mem_end = NULL;
+		view_actions_inline = 0;
+	} else if (ent.kind == (uint16_t)PROTO_VIEW_DELTA) {
+		struct proto_view_delta delta;
+
+		if (ent.nbytes < sizeof delta)
+			goto out;
+		memcpy(&delta, buf + off, sizeof delta);
+		if (delta.reserved != 0 || delta.generation != bundle.generation)
+			goto out;
+		rc = apply_delta(fd, view, account, &delta, buf + off + sizeof delta,
+				 ent.nbytes - (uint32_t)sizeof delta);
+	}
+out:
+	view_mem = NULL;
+	view_mem_end = NULL;
+	view_actions_inline = 0;
+	free(buf);
+	return rc;
 }
 
 /* 1 applied a newer snapshot or a matching delta. 2 is REJECT
  * NOT_ALLOWED. 3 stored a RESULT, a SAY, a GM reply, or a scan
  * text and left the map as it was. 4 consumed a delta and left
- * the map as it was. A mismatch, MORE, or a failed op also asks
- * for a full snapshot. 0 is a snapshot or a matching delta that
- * was not newer. -1 closes the view: a short read, a bad frame,
- * or a rejection that drops the socket. A scan with hold set
- * copies the text there. A null hold still consumes the frame.
+ * the map as it was. No base, a mismatch, MORE, or a failed op
+ * also asks for a full snapshot. 0 is a snapshot or a matching delta that
+ * was not newer, or REJECT BUSY. BUSY leaves the socket up.
+ * -1 closes the view: a short read, a bad frame, a bundle whose
+ * count is not 1, or a rejection that drops the socket. A scan
+ * with hold set copies the text there. A null hold still consumes
+ * the frame.
  */
 static int take_frame(int fd, struct view_image *view, uint64_t account,
 		      char *hold, uint32_t *hold_n)
@@ -2078,8 +2253,12 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 			return -1;
 		if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED)
 			return 2;
+		if (rej.reason == PROTO_VIEW_REJECT_BUSY)
+			return 0;
 		return -1;
 	}
+	if (frame.type == (uint16_t)PROTO_VIEW_BUNDLE)
+		return take_bundle(fd, view, account, frame.nbytes);
 	if (frame.type == PROTO_VIEW_DELTA) {
 		uint8_t payload[sizeof(struct proto_view_delta) + PROTO_DELTA_MAX];
 		struct proto_view_delta delta;
@@ -5772,7 +5951,7 @@ static int load_client_config(const char *flag_path)
 	}
 	fp = fopen(path, "r");
 	if (fp == NULL) {
-		fprintf(stderr, "cclient: cannot read config %s\n", path);
+		fprintf(stderr, "client: cannot read config %s\n", path);
 		return -1;
 	}
 	memset(&next, 0, sizeof next);
@@ -5783,18 +5962,18 @@ static int load_client_config(const char *flag_path)
 		if ((n + 1 == sizeof buf && buf[n - 1] != '\n') ||
 		    parse_bind_line(buf, &next, seen, &quit_seen, &say_seen) != 0) {
 			fclose(fp);
-			fprintf(stderr, "cclient: bad config %s\n", path);
+			fprintf(stderr, "client: bad config %s\n", path);
 			return -1;
 		}
 	}
 	if (ferror(fp)) {
 		fclose(fp);
-		fprintf(stderr, "cclient: cannot read config %s\n", path);
+		fprintf(stderr, "client: cannot read config %s\n", path);
 		return -1;
 	}
 	fclose(fp);
 	if (binds_complete(&next, seen, quit_seen) != 0) {
-		fprintf(stderr, "cclient: bad config %s\n", path);
+		fprintf(stderr, "client: bad config %s\n", path);
 		return -1;
 	}
 	fill_cursor_defaults(&next);
@@ -5839,7 +6018,7 @@ int main(int argc, char **argv)
 	memset(&origin, 0, sizeof origin);
 	keep_stdio();
 	if (geteuid() == 0) {
-		fprintf(stderr, "cclient: refusing to run as root\n");
+		fprintf(stderr, "client: refusing to run as root\n");
 		explicit_bzero(password, sizeof password);
 		explicit_bzero(key, sizeof key);
 		return 1;
@@ -5967,7 +6146,7 @@ int main(int argc, char **argv)
 	}
 	rows = calloc(LIST_MAX, sizeof *rows);
 	if (rows == NULL)
-		fprintf(stderr, "cclient: join failed\n");
+		fprintf(stderr, "client: join failed\n");
 	if (rows == NULL ||
 	    fetch_list(&origin, username, password, password_len, rows, LIST_MAX,
 		       &list_n) != 0 ||
@@ -6007,7 +6186,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (status != CLIENT_SESSION_OK) {
-		fprintf(stderr, "cclient: login failed\n");
+		fprintf(stderr, "client: login failed\n");
 		return 1;
 	}
 	printf("account %llu game %llu\n",
@@ -6020,7 +6199,7 @@ int main(int argc, char **argv)
 	if (read_view(session.fd, &view, session.account_id) != 0 ||
 	    play(&session.fd, session.account_id, session.kind, session.expires_unix,
 		 &view, shown_user, session.display_name, shown_game) != 0) {
-		fprintf(stderr, "cclient: view failed\n");
+		fprintf(stderr, "client: view failed\n");
 		client_session_close(&session);
 		return 1;
 	}
