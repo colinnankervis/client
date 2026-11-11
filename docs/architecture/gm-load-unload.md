@@ -12,6 +12,7 @@ load <key> <script> new
 unload <key> <caste_type>-<ordinal>
 drop <key> <caste_type>-<ordinal>
 spawnunit <caste_id> <x> <y>
+spawnunit <display_name>
 ```
 
 `loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily` are not commands.
@@ -23,9 +24,10 @@ slots worker1
 load testagent1 harvest
 load testagent1 harvest 1
 spawnunit 4 3 4
+spawnunit harvest-1
 ```
 
-A second bare load reattaches the only unplaced row of that script. `load ... new` inserts the next ordinal. Two unplaced rows are status 4 `ambiguous`. `spawnunit` is action 20. The id is `caste.id` from the load reply, not the ordinal and not the grid slot.
+A second bare load reattaches the only unplaced row of that script. `load ... new` inserts the next ordinal. Two unplaced rows are status 4 `ambiguous`. `spawnunit` is action 20. The id on the wire is `caste.id` from a load or slots reply, not the ordinal and not the grid slot. `spawnunit <display_name>` opens the cursor on the player when that stored name matches one cached reply. Enter sends action 20 for that `caste.id` at the cursor cell. No match notes `spawnunit <display_name> unknown` and sends nothing. Two matches note `spawnunit <display_name> ambiguous` and send nothing. `spawnunit 4` and `spawnunit foo` stay bad commands.
 
 ## Behavior
 
@@ -38,4 +40,4 @@ A second bare load reattaches the only unplaced row of that script. `load ... ne
 
 ## Running parser
 
-`parse_gm_line` accepts `slots <worker>`, `load <key> <script>`, `load <key> <script> <ordinal>`, `load <key> <script> new`, `unload <key> <caste_type>-<ordinal>`, `drop <key> <caste_type>-<ordinal>`, and `spawnunit <caste_id> <x> <y>`. The display split is the last hyphen whose suffix is a decimal integer >= 1 with no leading zero. A fourth load token other than `new` or a decimal ordinal sends nothing. The old five-token `load <worker> <slot> <selector> <caste_id>` sends nothing.
+`parse_gm_line` accepts `slots <worker>`, `load <key> <script>`, `load <key> <script> <ordinal>`, `load <key> <script> new`, `unload <key> <caste_type>-<ordinal>`, and `drop <key> <caste_type>-<ordinal>`. `spawnunit <caste_id> <x> <y>` sends at once. `spawnunit <display_name>` uses the same display split, the last hyphen whose suffix is a decimal integer >= 1 with no leading zero, and resolves it from status-0 load lines and occupied slots lines. A fourth load token other than `new` or a decimal ordinal sends nothing. The old five-token `load <worker> <slot> <selector> <caste_id>` sends nothing.
