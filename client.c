@@ -2189,7 +2189,7 @@ out:
  * the frame.
  */
 static int take_frame(int fd, struct view_image *view, uint64_t account,
-		      char *hold, uint32_t *hold_n)
+		      char *hold, uint32_t *hold_n, struct proto_gm_reply *gm_out)
 {
 	struct proto_frame frame;
 	struct proto_view_snapshot snap;
@@ -2245,6 +2245,8 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 		if (reply.reserved != 0 || reply.text_len > PROTO_GM_TEXT_MAX)
 			return -1;
 		note_gm_text(view, reply.text, reply.text_len);
+		if (gm_out != NULL)
+			*gm_out = reply;
 		return 3;
 	}
 	if (frame.type == PROTO_VIEW_REJECT && frame.nbytes == sizeof rej) {
@@ -2311,7 +2313,7 @@ static int read_view(int fd, struct view_image *view, uint64_t account)
 {
 	memset(view, 0, sizeof *view);
 	for (;;) {
-		int got = take_frame(fd, view, account, NULL, NULL);
+		int got = take_frame(fd, view, account, NULL, NULL, NULL);
 
 		if (got == 3 || got == 4)
 			continue;
@@ -3181,7 +3183,13 @@ enum {
 	STOP_FAIL = 4
 };
 
-enum { PLAY_QCAP = 8, SAY_QCAP = 4, GM_QCAP = 4 };
+enum { PLAY_QCAP = 8, SAY_QCAP = 4, GM_QCAP = 4, KNOWN_CASTE_CAP = 128 };
+
+struct known_caste {
+	char key[32];
+	char display[64];
+	uint32_t id;
+};
 
 struct play_cmd {
 	uint16_t id;
@@ -3255,6 +3263,10 @@ struct play_state {
 	int termios_ok;
 	sigset_t old_mask;
 	int mask_set;
+	struct known_caste known[KNOWN_CASTE_CAP];
+	int known_n;
+	int spawn_wait;
+	uint32_t spawn_caste;
 };
 
 /* Non-canonical, one byte at a time, with ISIG left on so Ctrl-C
@@ -3907,13 +3919,16 @@ static void write_cargo_text(const struct view_image *view, uint64_t selected)
  */
 static int write_ruleset5_text(const struct ruleset_client *rules,
 			       const struct view_image *view, uint64_t account,
-			       const char *status, uint64_t selected)
+			       const char *status, uint64_t selected,
+			       int cursor_live, int32_t cursor_x, int32_t cursor_y)
 {
 	uint32_t i;
 
 	printf("tick %llu\n", (unsigned long long)view->sim_tick);
 	if (status != NULL && status[0] != '\0')
 		printf("%s\n", status);
+	if (cursor_live)
+		printf("(%d,%d)\n", (int)cursor_x, (int)cursor_y);
 	if (print_map(rules, view, account) != 0)
 		return -1;
 	write_affordance_text(view);
@@ -3930,12 +3945,14 @@ static int write_ruleset5_text(const struct ruleset_client *rules,
 
 static void draw_text(const struct ruleset_client *rules,
 		      const struct view_image *view, uint64_t account,
-		      const char *status, uint64_t selected, int *text_first)
+		      const char *status, uint64_t selected, int *text_first,
+		      int cursor_live, int32_t cursor_x, int32_t cursor_y)
 {
 	if (view->ruleset_id == 5u) {
 		if (!*text_first)
 			printf("\n");
-		write_ruleset5_text(rules, view, account, status, selected);
+		write_ruleset5_text(rules, view, account, status, selected,
+				    cursor_live, cursor_x, cursor_y);
 	} else if (status != NULL && status[0] != '\0') {
 		printf("%s\n\n", status);
 		print_map(rules, view, account);
@@ -4113,7 +4130,7 @@ static void *display_main(void *arg)
 			if (hold)
 				print_hold_text(st, hold_text, hold_len, seen);
 			draw_text(st->rules, &snap, st->account, status, selected,
-				  &text_first);
+				  &text_first, cursor_live, cursor_x, cursor_y);
 		}
 		if (!ready_sent) {
 			pthread_mutex_lock(&st->mu);
@@ -4160,7 +4177,7 @@ static void *display_main(void *arg)
 			if (hold)
 				print_hold_text(st, hold_text, hold_len, seen);
 			draw_text(st->rules, &snap, st->account, status, selected,
-				  &text_first);
+				  &text_first, cursor_live, cursor_x, cursor_y);
 		}
 	}
 	if (curses_up)
@@ -4255,12 +4272,235 @@ static int parse_spawn_line(const char *line, uint64_t *caste, int32_t *x, int32
 	return 0;
 }
 
+static void drop_wait(struct play_state *st);
+
+/* A decimal integer >= 1 with no leading zero, at most INT32_MAX. */
+static int parse_caste_id(const char *text, uint32_t *id_out)
+{
+	char *end = NULL;
+	unsigned long n;
+
+	if (text == NULL || text[0] < '1' || text[0] > '9')
+		return -1;
+	errno = 0;
+	n = strtoul(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0' || n < 1ul ||
+	    n > (unsigned long)INT32_MAX)
+		return -1;
+	*id_out = (uint32_t)n;
+	return 0;
+}
+
+static void known_put(struct play_state *st, const char *key, const char *display,
+		      uint32_t id)
+{
+	int i;
+
+	if (key == NULL || display == NULL || key[0] == '\0' || display[0] == '\0' ||
+	    id == 0)
+		return;
+	if (strlen(key) >= sizeof st->known[0].key ||
+	    strlen(display) >= sizeof st->known[0].display)
+		return;
+	for (i = 0; i < st->known_n; i++) {
+		if (st->known[i].id != id)
+			continue;
+		snprintf(st->known[i].key, sizeof st->known[i].key, "%s", key);
+		snprintf(st->known[i].display, sizeof st->known[i].display, "%s", display);
+		return;
+	}
+	if (st->known_n >= KNOWN_CASTE_CAP)
+		return;
+	i = st->known_n++;
+	memset(&st->known[i], 0, sizeof st->known[i]);
+	snprintf(st->known[i].key, sizeof st->known[i].key, "%s", key);
+	snprintf(st->known[i].display, sizeof st->known[i].display, "%s", display);
+	st->known[i].id = id;
+}
+
+static void known_drop_id(struct play_state *st, uint32_t id)
+{
+	int i;
+
+	for (i = 0; i < st->known_n; i++) {
+		if (st->known[i].id != id)
+			continue;
+		st->known[i] = st->known[st->known_n - 1];
+		memset(&st->known[st->known_n - 1], 0, sizeof st->known[0]);
+		st->known_n--;
+		return;
+	}
+}
+
+/* 0 none, 1 one id, 2 two or more. */
+static int known_find(const struct play_state *st, const char *display, uint32_t *id_out)
+{
+	int i;
+	int n = 0;
+	uint32_t id = 0;
+
+	for (i = 0; i < st->known_n; i++) {
+		if (strcmp(st->known[i].display, display) != 0)
+			continue;
+		id = st->known[i].id;
+		n++;
+		if (n > 1)
+			return 2;
+	}
+	if (n == 1 && id_out != NULL)
+		*id_out = id;
+	return n;
+}
+
+/* Status 0 load and slots lines insert. Status 0 unload and drop remove.
+ * Other lines, including an empty slot, leave the table alone.
+ */
+static void remember_line(struct play_state *st, char *line)
+{
+	char *tok[16];
+	char *p;
+	int nt = 0;
+	int i;
+	uint32_t id = 0;
+
+	p = line;
+	while (*p == ' ')
+		p++;
+	while (*p != '\0' && nt < 16) {
+		tok[nt++] = p;
+		while (*p != '\0' && *p != ' ')
+			p++;
+		if (*p == ' ') {
+			*p++ = '\0';
+			while (*p == ' ')
+				p++;
+		}
+	}
+	if (*p != '\0' || nt < 2)
+		return;
+	if (strcmp(tok[nt - 2], "status") == 0 && strcmp(tok[nt - 1], "0") == 0) {
+		if (nt == 11 && strcmp(tok[0], "load") == 0 && strcmp(tok[4], "slot") == 0 &&
+		    strcmp(tok[7], "id") == 0 && parse_caste_id(tok[8], &id) == 0) {
+			known_put(st, tok[1], tok[6], id);
+			return;
+		}
+		if (strcmp(tok[0], "unload") == 0 || strcmp(tok[0], "drop") == 0) {
+			for (i = 1; i + 1 < nt; i++) {
+				if (strcmp(tok[i], "id") == 0 &&
+				    parse_caste_id(tok[i + 1], &id) == 0) {
+					known_drop_id(st, id);
+					return;
+				}
+			}
+		}
+		return;
+	}
+	if (nt == 7 && strcmp(tok[4], "id") == 0 && strcmp(tok[0], "load") != 0 &&
+	    strcmp(tok[0], "unload") != 0 && strcmp(tok[0], "drop") != 0 &&
+	    parse_caste_id(tok[5], &id) == 0)
+		known_put(st, tok[1], tok[2], id);
+}
+
+static void remember_castes(struct play_state *st, const uint8_t *text, uint16_t len)
+{
+	char buf[PROTO_GM_TEXT_MAX + 1];
+	uint16_t i = 0;
+
+	if (text == NULL)
+		return;
+	if (len > PROTO_GM_TEXT_MAX)
+		len = PROTO_GM_TEXT_MAX;
+	if (len > 0)
+		memcpy(buf, text, len);
+	buf[len] = '\0';
+	while (i < len) {
+		uint16_t start = i;
+		char line[PROTO_GM_TEXT_MAX + 1];
+		uint16_t n;
+
+		while (i < len && buf[i] != '\n')
+			i++;
+		n = (uint16_t)(i - start);
+		if (n > 0) {
+			memcpy(line, buf + start, n);
+			line[n] = '\0';
+			remember_line(st, line);
+		}
+		if (i < len && buf[i] == '\n')
+			i++;
+	}
+}
+
+/* spawnunit <display>. The token is the whole display name. */
+static int parse_spawn_name(const char *line, char *display, size_t cap)
+{
+	char buf[PROTO_SAY_MAX + 1];
+	char *tok[3];
+	char *p;
+	int nt = 0;
+	uint8_t script[32];
+	uint8_t script_len = 0;
+	uint32_t ordinal = 0;
+	size_t n;
+
+	if (line == NULL || display == NULL || cap < 2)
+		return -1;
+	snprintf(buf, sizeof buf, "%s", line);
+	p = buf;
+	while (*p == ' ')
+		p++;
+	while (*p != '\0' && nt < 3) {
+		tok[nt++] = p;
+		while (*p != '\0' && *p != ' ')
+			p++;
+		if (*p == ' ') {
+			*p++ = '\0';
+			while (*p == ' ')
+				p++;
+		}
+	}
+	if (*p != '\0' || nt != 2 || strcmp(tok[0], "spawnunit") != 0)
+		return -1;
+	if (gm_display_token(tok[1], script, &script_len, &ordinal) != 0)
+		return -1;
+	n = strlen(tok[1]);
+	if (n == 0 || n >= cap)
+		return -1;
+	memcpy(display, tok[1], n);
+	display[n] = '\0';
+	return 0;
+}
+
+/* The caller holds st->mu. The highlight starts on the player.
+ * Action 20 is not stored as an aim.
+ */
+static void open_spawn(struct play_state *st, uint32_t caste)
+{
+	int32_t x;
+	int32_t y;
+
+	drop_wait(st);
+	st->spawn_caste = caste;
+	st->spawn_wait = 1;
+	st->cursor_live = 1;
+	if (player_cell(&st->shown, st->account, &x, &y)) {
+		st->cursor_x = x;
+		st->cursor_y = y;
+	}
+	st->tick++;
+	pthread_cond_broadcast(&st->cv);
+}
+
 static int queue_gm(struct play_state *st)
 {
 	struct proto_gm_admin body;
 	uint64_t caste = 0;
 	int32_t sx = 0;
 	int32_t sy = 0;
+	char display[64];
+	char note[96];
+	uint32_t found = 0;
+	int matches;
 
 	if (st->say_len > 0 && parse_spawn_line(st->say_text, &caste, &sx, &sy) == 0) {
 		if (st->qn >= PLAY_QCAP)
@@ -4273,6 +4513,21 @@ static int queue_gm(struct play_state *st)
 		st->qt = (st->qt + 1) % PLAY_QCAP;
 		st->qn++;
 		return 1;
+	}
+	if (st->say_len > 0 && parse_spawn_name(st->say_text, display, sizeof display) == 0) {
+		matches = known_find(st, display, &found);
+		if (matches == 1) {
+			open_spawn(st, found);
+			return 0;
+		}
+		if (matches == 0)
+			snprintf(note, sizeof note, "spawnunit %s unknown", display);
+		else
+			snprintf(note, sizeof note, "spawnunit %s ambiguous", display);
+		note_gm_line(&st->shown, note);
+		st->tick++;
+		pthread_cond_broadcast(&st->cv);
+		return 0;
 	}
 	if (st->say_len <= 0 || parse_gm_line(st->say_text, &body) != 0) {
 		note_gm_line(&st->shown, "bad gm command");
@@ -4303,13 +4558,15 @@ static void touch_prompt(struct play_state *st)
 static void drop_wait(struct play_state *st)
 {
 	int live = st->cursor_live || st->aim_action != 0 || st->arg_action != 0 ||
-		   st->arg_digits != 0;
+		   st->arg_digits != 0 || st->spawn_wait;
 
 	st->aim_action = 0;
 	st->cursor_live = 0;
 	st->arg_action = 0;
 	st->arg_value = 0;
 	st->arg_digits = 0;
+	st->spawn_wait = 0;
+	st->spawn_caste = 0;
 	if (!live)
 		return;
 	st->tick++;
@@ -4819,6 +5076,25 @@ static int handle_byte(struct play_state *st, unsigned char c)
 			wake_net(st);
 		return 0;
 	}
+	if (st->spawn_wait && code == CLIENT_KEY_ENTER) {
+		queued = 0;
+		if (st->qn < PLAY_QCAP) {
+			st->q[st->qt].id = (uint16_t)PROTO_ACTION_SPAWNUNIT;
+			st->q[st->qt].typed = st->spawn_caste;
+			st->q[st->qt].x = st->cursor_x;
+			st->q[st->qt].y = st->cursor_y;
+			st->q[st->qt].have_cell = 1;
+			st->qt = (st->qt + 1) % PLAY_QCAP;
+			st->qn++;
+			queued = 1;
+		}
+		if (queued)
+			drop_wait(st);
+		pthread_mutex_unlock(&st->mu);
+		if (queued)
+			wake_net(st);
+		return 0;
+	}
 	if (st->aim_action != 0 && code == CLIENT_KEY_ENTER) {
 		queued = confirm_aim(st);
 		pthread_mutex_unlock(&st->mu);
@@ -5059,7 +5335,7 @@ static void publish_view(struct play_state *st, const struct view_image *live,
 			st->arg_value = 0;
 			st->arg_digits = 0;
 		}
-		if (st->aim_action == 0 && st->arg_action == 0)
+		if (st->aim_action == 0 && st->arg_action == 0 && !st->spawn_wait)
 			st->cursor_live = 0;
 	} else if (got == 2) {
 		copy_notes(&st->shown, live);
@@ -5179,7 +5455,25 @@ static int aim_command(const struct view_image *live, uint16_t id, uint64_t type
 
 /* The socket, COMMAND frames, and HEARTBEAT frames belong to this
  * thread. A snapshot is published only when take_snapshot kept it.
+ * A GM reply updates the caste table before the next read. The
+ * mutex is not held across the socket.
  */
+static int take_play_frame(struct play_state *st, struct view_image *live,
+			   char *scan_text, uint32_t *scan_n)
+{
+	struct proto_gm_reply reply;
+	int got;
+
+	memset(&reply, 0, sizeof reply);
+	got = take_frame(st->fd, live, st->account, scan_text, scan_n, &reply);
+	if (got >= 0 && reply.op != 0) {
+		pthread_mutex_lock(&st->mu);
+		remember_castes(st, reply.text, reply.text_len);
+		pthread_mutex_unlock(&st->mu);
+	}
+	return got;
+}
+
 static void *network_main(void *arg)
 {
 	struct play_state *st = arg;
@@ -5334,7 +5628,7 @@ static void *network_main(void *arg)
 		if (pfd[0].revents & (POLLIN | POLLHUP)) {
 			char scan_text[PROTO_SCAN_MAX + 1u];
 			uint32_t scan_n = 0;
-			int got = take_frame(st->fd, &live, st->account, scan_text, &scan_n);
+			int got = take_play_frame(st, &live, scan_text, &scan_n);
 			int noted = 0;
 
 			if (got < 0) {
@@ -5368,7 +5662,7 @@ static void *network_main(void *arg)
 					got = -1;
 					break;
 				}
-				got = take_frame(st->fd, &live, st->account, scan_text, &scan_n);
+				got = take_play_frame(st, &live, scan_text, &scan_n);
 				if (got < 0) {
 					request_stop(st, STOP_FAIL);
 					break;
@@ -5523,7 +5817,8 @@ static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_un
 
 			if (view->cargo_count > 0)
 				selected = view->cargo[0].object_id;
-			if (write_ruleset5_text(rules, view, account, NULL, selected) != 0)
+			if (write_ruleset5_text(rules, view, account, NULL, selected, 0, 0,
+						0) != 0)
 				return -1;
 		} else if (print_map(rules, view, account) != 0) {
 			return -1;

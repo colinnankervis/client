@@ -3522,6 +3522,33 @@ static int wait_marks(int err_fd, int master, struct captured *cap, int want)
 	return -1;
 }
 
+/* Stdout is the text map. Read what the child has already flushed. */
+static void drain_out(int fd, char *dst, size_t cap, size_t *n)
+{
+	for (;;) {
+		struct pollfd pfd;
+		ssize_t got;
+
+		if (*n + 1 >= cap)
+			return;
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		if (poll(&pfd, 1, 40) <= 0)
+			return;
+		got = read(fd, dst + *n, cap - 1 - *n);
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return;
+		}
+		if (got == 0)
+			return;
+		*n += (size_t)got;
+		dst[*n] = '\0';
+	}
+}
+
 static int socket_quiet(int fd)
 {
 	uint8_t sink;
@@ -5360,7 +5387,9 @@ static void check_gm_admin(const uint8_t *msg, size_t n, uint16_t op, uint8_t ki
 
 /* kind 0 prints a slots reply and a local bad line. kind 1 sends
  * slots, unload, and load. kind 2 is a player: ':' does not open
- * the line, and q still quits.
+ * the line, and q still quits. kind 3 spawns by display name.
+ * kind 4 is an ambiguous name. kind 5 sends the four-token form.
+ * kind 6 learns the name from a load reply.
  */
 static void test_gm_session(int kind)
 {
@@ -5564,6 +5593,133 @@ static void test_gm_session(int kind)
 		check(strstr(cap.out, "bad gm command\n") != NULL, "gm bad command");
 		goto done;
 	}
+	if (kind == 3 || kind == 4 || kind == 5 || kind == 6) {
+		char screen[8192];
+		size_t screen_n = 0;
+		size_t held = 0;
+		size_t cmd_len = sizeof(struct proto_frame) + sizeof(struct proto_view_command);
+
+		screen[0] = '\0';
+		if (kind == 3 || kind == 4) {
+			const char *grid = kind == 3
+				? "1 testagent1 harvest-1 harvest id 4 ready\n"
+				: "1 testagent1 harvest-1 harvest id 4 ready\n"
+				  "2 testagent2 harvest-1 harvest id 9 ready\n";
+
+			write_gm_reply(game_fd, grid);
+			if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+				check(0, "spawn grid prompt");
+				goto done;
+			}
+		}
+		if (kind == 6) {
+			write_gm_reply(game_fd,
+				       "load testagent1 haul worker1 slot 0 haul-2 id 9 status 0\n");
+			if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+				check(0, "spawn load prompt");
+				goto done;
+			}
+		}
+		if (kind == 5) {
+			if (write_fd_all(master, ":spawnunit 4 3 4\n") != 0 ||
+			    read_some(game_fd, frame, cmd_len, &frame_n) != 0) {
+				check(0, "spawn immediate");
+				goto done;
+			}
+			check_aimed(frame, frame_n, account, (uint16_t)PROTO_ACTION_SPAWNUNIT,
+				    3, 4, 4);
+			if (write_fd_all(master, ":spawnunit 4\n") != 0 ||
+			    !stayed_quiet(game_fd, 200) ||
+			    wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+			    write_fd_all(master, ":spawnunit foo\n") != 0 ||
+			    !stayed_quiet(game_fd, 200) ||
+			    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+				check(0, "spawn bare name");
+				goto done;
+			}
+			drain_out(child.out_fd, screen, sizeof screen, &screen_n);
+			check(count_of(screen, "bad gm command\n") >= 2, "spawn bare stays bad");
+		} else if (kind == 4) {
+			if (write_fd_all(master, ":spawnunit harvest-1\n") != 0 ||
+			    !stayed_quiet(game_fd, 200) ||
+			    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+				check(0, "spawn ambiguous line");
+				goto done;
+			}
+			drain_out(child.out_fd, screen, sizeof screen, &screen_n);
+			check(strstr(screen, "spawnunit harvest-1 ambiguous\n") != NULL,
+			      "spawn ambiguous");
+			check(strstr(screen, "(1,0)\n") == NULL, "spawn ambiguous has no cursor");
+		} else {
+			const char *typed = kind == 6 ? ":spawnunit haul-2\n"
+						      : ":spawnunit harvest-1\n";
+			uint64_t target = kind == 6 ? 9 : 4;
+
+			if (write_fd_all(master, typed) != 0 || !stayed_quiet(game_fd, 200) ||
+			    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+				check(0, "spawn name quiet");
+				goto done;
+			}
+			drain_out(child.out_fd, screen, sizeof screen, &screen_n);
+			check(strstr(screen, "(1,0)\n") != NULL, "spawn cursor");
+			if (kind == 3) {
+				held = screen_n;
+				write_plains(game_fd, 2, 2, 1, 0, -1, east_only, 1);
+				if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+				    !stayed_quiet(game_fd, 200)) {
+					check(0, "spawn snapshot quiet");
+					goto done;
+				}
+				drain_out(child.out_fd, screen, sizeof screen, &screen_n);
+				check(held < screen_n && strstr(screen + held, "(1,0)\n") != NULL,
+				      "spawn cursor held");
+			}
+			if (write_fd_all(master, "\n") != 0 ||
+			    read_some(game_fd, frame, cmd_len, &frame_n) != 0) {
+				check(0, "spawn place");
+				goto done;
+			}
+			check_aimed(frame, frame_n, account, (uint16_t)PROTO_ACTION_SPAWNUNIT,
+				    1, 0, target);
+			if (kind == 3) {
+				if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+					check(0, "spawn placed prompt");
+					goto done;
+				}
+				write_gm_reply(game_fd,
+					       "unload testagent1 harvest-1 id 4 status 0\n");
+				if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+				    write_fd_all(master, ":spawnunit harvest-1\n") != 0 ||
+				    !stayed_quiet(game_fd, 200) ||
+				    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+					check(0, "spawn after unload");
+					goto done;
+				}
+				drain_out(child.out_fd, screen, sizeof screen, &screen_n);
+				check(strstr(screen, "spawnunit harvest-1 unknown\n") != NULL,
+				      "spawn unknown");
+			}
+		}
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "spawn quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0) {
+			check(0, "spawn did not close");
+			goto done;
+		}
+		{
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "spawn closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "spawn child");
+		finished = 1;
+		check(cap.status == 0, "spawn exits 0");
+		goto done;
+	}
 	if (write_fd_all(master, ":slots worker1\n") != 0 ||
 	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
 		check(0, "gm slots send");
@@ -5663,6 +5819,10 @@ static void test_gm(void)
 	test_gm_session(0);
 	test_gm_session(1);
 	test_gm_session(2);
+	test_gm_session(3);
+	test_gm_session(4);
+	test_gm_session(5);
+	test_gm_session(6);
 }
 
 int main(int argc, char **argv)
