@@ -10,9 +10,13 @@ apply a delta whose base matches, instead of always requesting full.
   snapshot's world_version, apply the ops (cell / object / afford /
   cargo replace, add, remove) onto the client's local arrays, then
   advance the stored world_version and agent_version and render.
+  Object add and replace upsert the name trailer. Object remove drops
+  that name. The action id list is rebuilt from afford rows that have
+  a target.
 - On a mismatch, do not patch. Send PROTO_VIEW_REQUEST_FULL and keep
   rendering the last consistent snapshot.
-- A delta before the first full snapshot is ignored.
+- A delta before the first full snapshot sends PROTO_VIEW_REQUEST_FULL
+  and leaves the image empty.
 - A failed op discards the scratch copy. Never render a half-updated view.
 
 ## Unchanged

@@ -1029,6 +1029,138 @@ static void write_plains(int fd, uint64_t generation, uint64_t sim_tick,
 		       NULL, NULL, 0, NULL, 0, 0);
 }
 
+static int read_closed(int fd, uint8_t *dst, size_t cap, size_t *n)
+{
+	*n = 0;
+	while (*n < cap) {
+		ssize_t got = recv(fd, dst + *n, cap - *n, 0);
+
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (got == 0)
+			return 0;
+		*n += (size_t)got;
+	}
+	return -1;
+}
+
+/* write_ruleset5 emits a snapshot frame and an actions frame.
+ * A bundle entry keeps the bytes between them and the action
+ * record, and drops both frame headers.
+ */
+static int snapshot_payload(uint8_t *buf, size_t n, size_t *out)
+{
+	size_t i;
+
+	if (n < sizeof(struct proto_frame) + sizeof(struct proto_view_snapshot))
+		return -1;
+	for (i = sizeof(struct proto_frame); i + sizeof(struct proto_frame) <= n; i++) {
+		struct proto_frame fr;
+
+		memcpy(&fr, buf + i, sizeof fr);
+		if (fr.magic != PROTO_VIEW_MAGIC ||
+		    fr.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+		    fr.type != (uint16_t)PROTO_VIEW_ACTIONS || fr.reserved != 0 ||
+		    fr.nbytes != sizeof(struct proto_view_actions))
+			continue;
+		memmove(buf + i, buf + i + sizeof fr, n - (i + sizeof fr));
+		n -= sizeof fr;
+		memmove(buf, buf + sizeof(struct proto_frame), n - sizeof(struct proto_frame));
+		*out = n - sizeof(struct proto_frame);
+		return 0;
+	}
+	return -1;
+}
+
+static void write_bundle_frame(int fd, uint32_t count, uint64_t actor, uint16_t kind,
+			       uint64_t generation, const void *payload, uint32_t nbytes)
+{
+	struct proto_frame frame;
+	struct proto_view_bundle bundle;
+	struct proto_view_bundle_entry ent;
+	uint8_t *msg;
+	size_t n;
+
+	memset(&frame, 0, sizeof frame);
+	memset(&bundle, 0, sizeof bundle);
+	memset(&ent, 0, sizeof ent);
+	bundle.generation = generation;
+	bundle.count = count;
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = (uint16_t)PROTO_VIEW_BUNDLE;
+	frame.reserved = 0;
+	if (count == 1) {
+		ent.actor_id = actor;
+		ent.kind = kind;
+		ent.nbytes = nbytes;
+		frame.nbytes = (uint32_t)(sizeof bundle + sizeof ent + nbytes);
+	} else {
+		frame.nbytes = (uint32_t)sizeof bundle;
+		nbytes = 0;
+	}
+	n = sizeof frame + frame.nbytes;
+	msg = malloc(n);
+	check(msg != NULL, "bundle buffer");
+	if (msg == NULL)
+		return;
+	memcpy(msg, &frame, sizeof frame);
+	memcpy(msg + sizeof frame, &bundle, sizeof bundle);
+	if (count == 1) {
+		memcpy(msg + sizeof frame + sizeof bundle, &ent, sizeof ent);
+		if (nbytes != 0 && payload != NULL)
+			memcpy(msg + sizeof frame + sizeof bundle + sizeof ent, payload, nbytes);
+	}
+	check(write_all(fd, msg, n) == 0, "write bundle");
+	free(msg);
+}
+
+static void write_plains_bundle(int fd, uint64_t account, uint64_t generation, int player_x,
+				int player_y, const uint16_t *ids, uint32_t nids)
+{
+	int sv[2];
+	uint8_t raw[65536];
+	size_t n = 0;
+	size_t payload_n = 0;
+	struct proto_view_snapshot snap;
+
+	check(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "bundle pair");
+	if (sv[0] < 0)
+		return;
+	write_plains(sv[0], generation, generation, player_x, player_y, -1, ids, nids);
+	shutdown(sv[0], SHUT_WR);
+	check(read_closed(sv[1], raw, sizeof raw, &n) == 0, "bundle capture");
+	close(sv[0]);
+	close(sv[1]);
+	if (snapshot_payload(raw, n, &payload_n) != 0 || payload_n < sizeof snap) {
+		check(0, "bundle payload");
+		return;
+	}
+	memcpy(&snap, raw, sizeof snap);
+	write_bundle_frame(fd, 1, account, (uint16_t)PROTO_VIEW_SNAPSHOT, snap.generation, raw,
+			   (uint32_t)payload_n);
+}
+
+static void write_empty_delta_bundle(int fd, uint64_t account, uint64_t generation)
+{
+	struct proto_view_delta delta;
+
+	memset(&delta, 0, sizeof delta);
+	delta.generation = generation;
+	delta.ruleset_id = 5;
+	delta.sim_tick = generation;
+	write_bundle_frame(fd, 1, account, (uint16_t)PROTO_VIEW_DELTA, generation, &delta,
+			   (uint32_t)sizeof delta);
+}
+
+static void write_bad_bundle(int fd, uint64_t generation)
+{
+	write_bundle_frame(fd, 2, 0, 0, generation, NULL, 0);
+}
+
 static void write_plains_cells(int fd, struct proto_map_cell cells[100], int spoil)
 {
 	struct proto_view_snapshot snap;
@@ -1243,7 +1375,7 @@ static void test_flags(void)
 	run_args(help, &cap);
 	check(cap.status == 0, "--help exits 0");
 	check(strcmp(cap.out,
-		     "usage: cclient\n"
+		     "usage: client\n"
 		     "   or: game --web ORIGIN\n"
 		     "   or: game --web ORIGIN --username NAME\n"
 		     "   or: game --web ORIGIN --username NAME --password PASS\n"
@@ -1333,7 +1465,7 @@ static void test_config(void)
 
 	run_args(missing, &cap);
 	check(cap.status == 1, "missing --config file exits 1");
-	check(strcmp(cap.err, "cclient: cannot read config /no/such/client.conf\n") == 0,
+	check(strcmp(cap.err, "client: cannot read config /no/such/client.conf\n") == 0,
 	      "missing --config file message");
 	check(cap.out_n == 0, "missing --config file stdout empty");
 
@@ -1341,7 +1473,7 @@ static void test_config(void)
 	run_args(env_missing, &cap);
 	unsetenv("CLIENT_CONFIG");
 	check(cap.status == 1, "missing CLIENT_CONFIG file exits 1");
-	check(strcmp(cap.err, "cclient: cannot read config /no/such/client.conf\n") == 0,
+	check(strcmp(cap.err, "client: cannot read config /no/such/client.conf\n") == 0,
 	      "missing CLIENT_CONFIG file message");
 	check(cap.out_n == 0, "missing CLIENT_CONFIG stdout empty");
 
@@ -1378,7 +1510,7 @@ static void test_config(void)
 	run_args(bad_av, &cap);
 	unsetenv("CLIENT_CONFIG");
 	unlink(path);
-	snprintf(bad_err, sizeof bad_err, "cclient: bad config %s\n", path);
+	snprintf(bad_err, sizeof bad_err, "client: bad config %s\n", path);
 	check(cap.status == 1, "incomplete key file exits 1");
 	check(strcmp(cap.err, bad_err) == 0, "incomplete key file message");
 	check(cap.out_n == 0, "incomplete key file stdout empty");
@@ -1546,7 +1678,7 @@ static void test_config(void)
 			av[11] = NULL;
 			run_args(av, &cap);
 			unlink(bad_path);
-			snprintf(err, sizeof err, "cclient: bad config %s\n", bad_path);
+			snprintf(err, sizeof err, "client: bad config %s\n", bad_path);
 			check(cap.status == 1, bad_what[s]);
 			check(strcmp(cap.err, err) == 0, bad_what[s]);
 		}
@@ -1878,7 +2010,7 @@ static void test_web_down(void)
 	unsetenv("GAME_HOME");
 	check(cap.status == 1, "website down exits 1");
 	check(cap.out_n == 0, "website down stdout");
-	check(strcmp(cap.err, "cclient: join failed\n") == 0, "website down reason");
+	check(strcmp(cap.err, "client: join failed\n") == 0, "website down reason");
 	check_hidden(&cap, "a&b");
 	rmdir(home);
 }
@@ -2058,7 +2190,7 @@ static void test_web_bad_body(int kind)
 	finished = 1;
 	check(cap.status == 1, "bad body exits 1");
 	check(cap.out_n == 0, "bad body stdout empty");
-	check(strcmp(cap.err, "cclient: bad join response\n") == 0, "bad body reason");
+	check(strcmp(cap.err, "client: bad join response\n") == 0, "bad body reason");
 	check_hidden(&cap, hex);
 	check_hidden(&cap, "a&b");
 	check_no_connect(game_l);
@@ -2769,7 +2901,7 @@ static void test_web_session(int kind)
 	} else {
 		check(cap.status == 1, "view failure exits 1");
 		check(strcmp(cap.out, "account 8 game 16\n") == 0, "view failure account");
-		check(strcmp(cap.err, "account 8\ncclient: view failed\n") == 0,
+		check(strcmp(cap.err, "account 8\nclient: view failed\n") == 0,
 		      "view failure reason");
 	}
 	check_hidden(&cap, "a&b");
@@ -2899,15 +3031,15 @@ static const char *list_err(int kind)
 	case 1:
 	case 2:
 	case 4:
-		return "cclient: no such game\n";
+		return "client: no such game\n";
 	case 3:
-		return "cclient: game name is not unique\n";
+		return "client: game name is not unique\n";
 	case 5:
 		return "join denied\n";
 	case 6:
 		return "bad request\n";
 	default:
-		return "cclient: bad game list\n";
+		return "client: bad game list\n";
 	}
 }
 
@@ -3181,7 +3313,7 @@ static void test_web_pick(int kind)
 		finished = 1;
 		check(cap.status == 1, "empty list exits 1");
 		check(cap.out_n == 0, "empty list stdout");
-		check(strcmp(cap.err, "cclient: no games\n") == 0, "empty list reason");
+		check(strcmp(cap.err, "client: no games\n") == 0, "empty list reason");
 		check_hidden(&cap, "a&b");
 		check_no_connect(http_l);
 		check_no_connect(game_l);
@@ -3203,7 +3335,7 @@ static void test_web_pick(int kind)
 			     "1 id 4 name beta\n"
 			     "2 id 16 name alpha\n"
 			     "3 id 20 name gamma\n"
-			     "pick: cclient: pick a game from the list\n") == 0,
+			     "pick: client: pick a game from the list\n") == 0,
 		      "bad pick reason");
 		check_hidden(&cap, "a&b");
 		check_no_connect(http_l);
@@ -3535,6 +3667,93 @@ static void write_object_remove(int fd, uint64_t generation, uint64_t sim_tick,
 	write_view_msg(fd, (uint16_t)PROTO_VIEW_DELTA, PROTO_VIEW_MAGIC, payload, n);
 }
 
+static void write_empty_delta(int fd, uint64_t generation)
+{
+	struct proto_view_delta delta;
+
+	fill_delta_head(&delta, generation, generation, 0, 0, 0);
+	delta.op_count = 0;
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_DELTA, PROTO_VIEW_MAGIC, &delta, sizeof delta);
+}
+
+static void write_afford_add(int fd, uint64_t generation, uint64_t sim_tick,
+			     uint64_t base, uint64_t world, uint64_t agent_version,
+			     uint64_t actor, uint16_t action,
+			     const struct proto_afford_target *target)
+{
+	uint8_t payload[sizeof(struct proto_view_delta) + sizeof(struct proto_delta_op) + 16u +
+			sizeof(struct proto_afford_target)];
+	struct proto_view_delta delta;
+	struct proto_delta_op op;
+	uint16_t target_count = 1;
+	uint32_t reserved = 0;
+	size_t n = 0;
+
+	memset(payload, 0, sizeof payload);
+	fill_delta_head(&delta, generation, sim_tick, base, world, agent_version);
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_AFFORD_ADD;
+	op.nbytes = 16u + (uint32_t)sizeof *target;
+	memcpy(payload + n, &delta, sizeof delta);
+	n += sizeof delta;
+	memcpy(payload + n, &op, sizeof op);
+	n += sizeof op;
+	memcpy(payload + n, &actor, sizeof actor);
+	n += sizeof actor;
+	memcpy(payload + n, &action, sizeof action);
+	n += sizeof action;
+	memcpy(payload + n, &target_count, sizeof target_count);
+	n += sizeof target_count;
+	memcpy(payload + n, &reserved, sizeof reserved);
+	n += sizeof reserved;
+	memcpy(payload + n, target, sizeof *target);
+	n += sizeof *target;
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_DELTA, PROTO_VIEW_MAGIC, payload, n);
+}
+
+static void write_object_replace_name(int fd, uint64_t generation, uint64_t sim_tick,
+				      uint64_t base, uint64_t world, uint64_t agent_version,
+				      const struct proto_map_object *obj, const char *name)
+{
+	uint8_t payload[sizeof(struct proto_view_delta) + sizeof(struct proto_delta_op) +
+			sizeof(struct proto_map_object) + 4u + PROTO_MAP5_NAME_MAX + 4u];
+	struct proto_view_delta delta;
+	struct proto_delta_op op;
+	uint16_t name_len = 0;
+	uint16_t name_reserved = 0;
+	uint32_t pad = 0;
+	size_t pad_n;
+	size_t n = 0;
+
+	if (name != NULL)
+		name_len = (uint16_t)strlen(name);
+	pad_n = (4u - ((size_t)name_len % 4u)) % 4u;
+	memset(payload, 0, sizeof payload);
+	fill_delta_head(&delta, generation, sim_tick, base, world, agent_version);
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+	op.nbytes = (uint32_t)(sizeof *obj + 4u + name_len + pad_n);
+	memcpy(payload + n, &delta, sizeof delta);
+	n += sizeof delta;
+	memcpy(payload + n, &op, sizeof op);
+	n += sizeof op;
+	memcpy(payload + n, obj, sizeof *obj);
+	n += sizeof *obj;
+	memcpy(payload + n, &name_len, sizeof name_len);
+	n += sizeof name_len;
+	memcpy(payload + n, &name_reserved, sizeof name_reserved);
+	n += sizeof name_reserved;
+	if (name_len != 0) {
+		memcpy(payload + n, name, name_len);
+		n += name_len;
+	}
+	if (pad_n != 0) {
+		memcpy(payload + n, &pad, pad_n);
+		n += pad_n;
+	}
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_DELTA, PROTO_VIEW_MAGIC, payload, n);
+}
+
 /* Bottom row of a plains grid. Account 8 is h. A deer is &.
  * A negative column omits that glyph. h is drawn over the deer.
  */
@@ -3612,6 +3831,13 @@ static int take_request_full(int fd, const char *what)
  * frame, then w, sends nothing. The next w moves. A second text
  * frame and an up arrow send nothing. The next w moves.
  * 25 binds w to i and omits scan. i sends w at once.
+ * 26 sends a delta before any snapshot. The client asks for one
+ * full snapshot and draws only the snapshot that follows.
+ * 27 affords only east, then a harvest add for another actor,
+ * which does not arm h. A harvest add for this account does,
+ * and h sends harvest for the deer.
+ * 28 replaces the deer with the name deer, then removes it.
+ * The harvest label follows the name and drops it with the object.
  */
 static void test_play(int kind)
 {
@@ -3888,7 +4114,51 @@ static void test_play(int kind)
 		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
 		write_ruleset5(game_fd, 1, 1, terrain, objs, 2, east_only, 1, NULL, NULL, 0,
 			       NULL, 0, 0);
+	} else if (kind == 26) {
+		write_empty_delta(game_fd, 1);
+	} else if (kind == 27) {
+		struct proto_map_object objs[2];
+		uint32_t terrain[10][10];
+
+		fill_plains(terrain);
+		put_entity(&objs[0], 1, 4, 0, 10);
+		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		write_ruleset5(game_fd, 1, 1, terrain, objs, 2, east_only, 1, NULL, NULL, 0,
+			       NULL, 0, 0);
+	} else if (kind == 28) {
+		struct proto_map_object objs[2];
+		uint32_t terrain[10][10];
+		uint16_t ids[2];
+
+		fill_plains(terrain);
+		put_entity(&objs[0], 1, 4, 0, 10);
+		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		ids[0] = (uint16_t)PROTO_ACTION_D;
+		ids[1] = (uint16_t)PROTO_ACTION_HARVEST;
+		write_ruleset5(game_fd, 1, 1, terrain, objs, 2, ids, 2, NULL, NULL, 0,
+			       NULL, 0, 0);
+	} else if (kind == 29) {
+		write_plains_bundle(game_fd, account, 1, 1, 0, east_only, 1);
+	} else if (kind == 30) {
+		write_bad_bundle(game_fd, 1);
 	} else {
+		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
+	}
+	if (kind == 30) {
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "bundle count child");
+		finished = 1;
+		check(cap.status != 0, "bundle count exits");
+		check(strstr(cap.err, "client: view failed\n") != NULL, "bundle count refused");
+		goto done;
+	}
+	if (kind == 26) {
+		if (take_request_full(game_fd,
+				      "play delta before snapshot asks for a full snapshot") != 0 ||
+		    !socket_quiet(game_fd)) {
+			check(0, "play delta before snapshot");
+			goto done;
+		}
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
 	if (kind == 24) {
@@ -3898,6 +4168,47 @@ static void test_play(int kind)
 		}
 	} else if (wait_marks(child.err_fd, master, &cap, marks) != 0) {
 		check(0, "play first prompt");
+		goto done;
+	}
+	if (kind == 29 || kind == 31 || kind == 32) {
+		uint8_t sink;
+		ssize_t closed;
+		char row[16];
+
+		if (kind == 32) {
+			write_empty_delta_bundle(game_fd, account, 2);
+			if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+				check(0, "bundle delta redraw");
+				goto done;
+			}
+		}
+		if (kind == 31)
+			write_reject(game_fd, (uint16_t)PROTO_VIEW_REJECT_BUSY,
+				     (uint16_t)PROTO_ACTION_D);
+		if ((kind == 31 && !socket_quiet(game_fd)) || write_fd_all(master, "q\n") != 0) {
+			check(0, "bundle quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "bundle client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "bundle closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "bundle child");
+		finished = 1;
+		check(cap.status == 0, "bundle exits 0");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "bundle stays up");
+		if (kind == 29) {
+			check(strstr(cap.out, "E -> (2,0)\n") != NULL, "bundle snapshot actions");
+			y0_row(row, 1, -1);
+			check(strstr(cap.out, row) != NULL, "bundle snapshot draws the player");
+		}
+		if (kind == 31)
+			check(strstr(cap.out, "command refused\n") == NULL, "busy is not a refusal");
+		if (kind == 32)
+			check(count_of(cap.out, "E -> (2,0)\n") == 2, "bundle delta redraws");
 		goto done;
 	}
 	if (kind == 21) {
@@ -3966,7 +4277,7 @@ static void test_play(int kind)
 			check(0, "play delta child");
 		finished = 1;
 		check(cap.status == 0, "play delta exits 0");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play delta stays up");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play delta stays up");
 		check(strstr(cap.out, "   h      \n") == NULL, "play delta leaves the player");
 		goto done;
 	}
@@ -4033,7 +4344,7 @@ static void test_play(int kind)
 			check(0, "play apply child");
 		finished = 1;
 		check(cap.status == 0, "play apply exits 0");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play apply stays up");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play apply stays up");
 		y0_row(row, 1, 4);
 		check(count_of(cap.out, row) == 1, "play apply keeps the opening row");
 		y0_row(row, 3, 4);
@@ -4044,6 +4355,119 @@ static void test_play(int kind)
 		check(count_of(cap.out, row) == 0, "play apply ignores the stale cell");
 		check(strstr(cap.out, "tick 3\n") == NULL, "play apply does not draw a failed op");
 		check(strstr(cap.out, "tick 5\n") == NULL, "play apply does not draw a stale delta");
+		goto done;
+	}
+	if (kind == 26) {
+		char row[12];
+		uint8_t sink;
+		ssize_t closed;
+
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play early delta quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play early delta client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "play early delta closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play early delta child");
+		finished = 1;
+		check(cap.status == 0, "play early delta exits 0");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play early delta stays up");
+		check(strstr(cap.out, "????") == NULL, "play early delta draws no empty map");
+		y0_row(row, 1, -1);
+		check(count_of(cap.out, row) == 1, "play early delta draws the snapshot");
+		goto done;
+	}
+	if (kind == 27) {
+		struct proto_afford_target target;
+		uint8_t sink;
+		ssize_t closed;
+
+		memset(&target, 0, sizeof target);
+		target.entity_id = 1;
+		target.x = 4;
+		target.y = 0;
+		if (write_fd_all(master, "h") != 0 || !stayed_quiet(game_fd, 120)) {
+			check(0, "play afford harvest starts unafforded");
+			goto done;
+		}
+		write_afford_add(game_fd, 2, 2, 0, 1, 1, 99,
+				 (uint16_t)PROTO_ACTION_HARVEST, &target);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd) ||
+		    write_fd_all(master, "h") != 0 || !stayed_quiet(game_fd, 120)) {
+			check(0, "play afford other actor");
+			goto done;
+		}
+		write_afford_add(game_fd, 3, 3, 1, 2, 2, account,
+				 (uint16_t)PROTO_ACTION_HARVEST, &target);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    write_fd_all(master, "h") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play afford own harvest");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_HARVEST, 1);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play afford quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play afford client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "play afford closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play afford child");
+		finished = 1;
+		check(cap.status == 0, "play afford exits 0");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play afford stays up");
+		check(strstr(cap.out, "h 1 (4,0)\n") != NULL, "play afford own harvest label");
+		check(count_of(cap.out, "h 1 (4,0)\n") == 1,
+		      "play afford other actor shows no harvest");
+		goto done;
+	}
+	if (kind == 28) {
+		struct proto_map_object named;
+		uint8_t sink;
+		ssize_t closed;
+
+		put_entity(&named, 1, 4, 0, 10);
+		write_object_replace_name(game_fd, 2, 2, 0, 1, 1, &named, "deer");
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd)) {
+			check(0, "play name replace");
+			goto done;
+		}
+		write_object_remove(game_fd, 3, 3, 1, 2, 2, 1);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !socket_quiet(game_fd)) {
+			check(0, "play name remove");
+			goto done;
+		}
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play name quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play name client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "play name closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play name child");
+		finished = 1;
+		check(cap.status == 0, "play name exits 0");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play name stays up");
+		check(strstr(cap.out, "h deer (4,0)\n") != NULL, "play name labels the deer");
+		check(count_of(cap.out, "h deer (4,0)\n") == 1, "play name drops with the object");
+		check(count_of(cap.out, "h 1 (4,0)\n") == 2, "play name falls back to the id");
 		goto done;
 	}
 	if (kind == 0) {
@@ -4085,7 +4509,7 @@ static void test_play(int kind)
 			check(0, "play aim child");
 		finished = 1;
 		check(cap.status == 0, "play aim exits 0");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play aim stays up");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play aim stays up");
 		goto done;
 	}
 	if (kind == 23) {
@@ -4115,7 +4539,7 @@ static void test_play(int kind)
 			check(0, "play scan child");
 		finished = 1;
 		check(cap.status == 0, "play scan exits 0");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play scan stays up");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play scan stays up");
 		goto done;
 	}
 	if (kind == 24) {
@@ -4168,7 +4592,7 @@ static void test_play(int kind)
 			check(0, "play scan hold child");
 		finished = 1;
 		check(cap.status == 0, "play scan hold exits 0");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play scan hold stays up");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play scan hold stays up");
 		goto done;
 	}
 	if (kind == 25) {
@@ -4194,7 +4618,7 @@ static void test_play(int kind)
 			check(0, "play scan bind child");
 		finished = 1;
 		check(cap.status == 0, "play scan bind exits 0");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play scan bind stays up");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play scan bind stays up");
 		goto done;
 	}
 	if (kind == 19) {
@@ -4261,7 +4685,7 @@ static void test_play(int kind)
 			check(0, "play trace child");
 		finished = 1;
 		check(cap.status == 0, "play trace exits 0");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play trace stays up");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play trace stays up");
 		goto done;
 	}
 	if (kind == 20) {
@@ -4338,7 +4762,7 @@ static void test_play(int kind)
 			check(0, "play edit child");
 		finished = 1;
 		check(cap.status == 0, "play edit exits 0");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL, "play edit stays up");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play edit stays up");
 		goto done;
 	}
 	if (kind == 9) {
@@ -4543,7 +4967,7 @@ static void test_play(int kind)
 		check_transcript(&cap, transcript, "play ruleset5 transcript");
 		check(strstr(cap.out, "~h^") != NULL, "play ruleset5 glyph stayed");
 		check(strstr(cap.out, "~h#") != NULL, "play ruleset5 hall glyph");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL,
+		check(strstr(cap.err, "client: view failed\n") == NULL,
 		      "play ruleset5 stays up");
 		goto done;
 	}
@@ -4592,7 +5016,7 @@ static void test_play(int kind)
 		}
 		check(cap.status == 0, "play push exits 0");
 		check_transcript(&cap, transcript, "play push transcript");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL,
+		check(strstr(cap.err, "client: view failed\n") == NULL,
 		      "play push stays up");
 		goto done;
 	}
@@ -4629,7 +5053,7 @@ static void test_play(int kind)
 			check(0, "play silence end");
 		check(cap.status == 0, "play silence exits 0");
 		check_transcript(&cap, transcript, "play silence transcript");
-		check(strstr(cap.err, "cclient: view failed\n") == NULL,
+		check(strstr(cap.err, "client: view failed\n") == NULL,
 		      "play silence is not a failure");
 		goto done;
 	}
@@ -4648,7 +5072,7 @@ static void test_play(int kind)
 		check_transcript(&cap, transcript, "play full transcript");
 		check(strstr(cap.out, "command refused\n") == NULL,
 		      "play full is not a refusal");
-		check(strstr(cap.err, "cclient: view failed\n") != NULL,
+		check(strstr(cap.err, "client: view failed\n") != NULL,
 		      "play full reason");
 		goto done;
 	}
@@ -4693,7 +5117,7 @@ static void test_play(int kind)
 		}
 		check(cap.status == 0, "play reject exits 0");
 		check_transcript(&cap, transcript, "play reject transcript");
-		check(strstr(cap.err, "cclient: command refused\n") == NULL,
+		check(strstr(cap.err, "client: command refused\n") == NULL,
 		      "play reject stays on stdout");
 		goto done;
 	}
@@ -5288,6 +5712,13 @@ int main(int argc, char **argv)
 	test_play(23);
 	test_play(24);
 	test_play(25);
+	test_play(26);
+	test_play(27);
+	test_play(28);
+	test_play(29);
+	test_play(30);
+	test_play(31);
+	test_play(32);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);
@@ -5303,8 +5734,8 @@ int main(int argc, char **argv)
 	test_web_pick(2);
 	test_web_prompt_login();
 	test_web_prompt_reject("alice!\n", NULL,
-			       "cclient: username must be 1 to 20 letters or digits\n");
-	test_web_prompt_reject("alice\n", "\n", "cclient: password is required\n");
+			       "client: username must be 1 to 20 letters or digits\n");
+	test_web_prompt_reject("alice\n", "\n", "client: password is required\n");
 	{
 		char long_pass[24];
 
@@ -5312,7 +5743,7 @@ int main(int argc, char **argv)
 		long_pass[21] = '\n';
 		long_pass[22] = '\0';
 		test_web_prompt_reject("alice\n", long_pass,
-				       "cclient: password must be one line of 1 to 20 bytes\n");
+				       "client: password must be one line of 1 to 20 bytes\n");
 	}
 	if (failures != 0) {
 		fprintf(stderr, "%d check%s failed\n", failures,

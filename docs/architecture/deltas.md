@@ -4,9 +4,10 @@ Companion to protocol `docs/architecture/deltas.md`.
 
 ## Rule
 
-The client may ignore delta frames and always request a full snapshot.
-The frame must still parse so an unexpected delta does not break the
-session.
+The client applies a delta whose base matches the held world version.
+A delta with no held snapshot, a mismatched base, or a failed op asks
+for a full snapshot and leaves the image unchanged. A generation that
+is not newer is ignored.
 
 ## Done
 
