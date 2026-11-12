@@ -233,10 +233,10 @@ snapshot published it. The name table is `proto_view_names` and
 then each `proto_view_name`, its bytes, and pad to 4. The cargo
 section follows the last affordance target: `proto_view_cargo`,
 then each `proto_view_cargo_item`, its name bytes, and pad to 4.
-It is present on every ruleset5 snapshot. Count 0 is the 16-byte
-header and no items. Only ruleset 5 carries the name table, the
-affordance sets, and the cargo section. The view fails when an
-id has no linked presentation.
+It is present on a ruleset 6 snapshot and on a ruleset 5 snapshot.
+Count 0 is the 16-byte header and no items. Both of those ids
+carry the name table, the affordance sets, and the cargo section.
+The view fails when an id has no linked presentation.
 
 
 Out of scope
