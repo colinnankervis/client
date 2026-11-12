@@ -4,20 +4,18 @@ Companion to protocol docs/architecture/map6.md.
 
 ## Presentation
 
-Family fields in STR, MAP, and OBJ, and the `families/` belief path in the protocol MAP6 note, stay until the MAP6 pass removes them.
-
-The client’s perception of the ruleset is called the presentation. The client holds one sparse local map (same geometry as the world) that starts empty. It is a non-authoritative cache. The server-side belief map is the source of truth and is loaded on login when present and geometry matches.
+The client’s perception of the ruleset is called the presentation. For Ruleset 6 the program draws the centered 9×9 it was sent. The player body stays at the center. A Ruleset 6 `OBJECT_REPLACE` of an id this window does not have is an appearance. No belief-map file is loaded, and this client does not flush one. The next server-side file is `communication/docs/architecture/map6.md`. It is not the source of truth for this program.
 
 ## Merge
 
-One merge routine accepts a sequence of ordinary snapshots. Each carries origin/offset, publisher tag, geometry id, and per-cell generation watermark. A lone player is the degenerate case of a single publisher (tag 0, own 9×9). The same path will later accept teammate snapshots without change.
+Not built. The current view is one window. That window carries origin, publisher, and `world_gen`. There is no geometry-id field. A later merge would accept more than one publisher on the same snapshot shape. A lone player would be publisher 0.
 
-Cells and objects are placed at world coordinates. The live window is the 9×9 centered on the player (derived on the fly). Cells outside it are remembered. The presentation (curses viewport) keeps the player body fixed at center and slides the map underneath; live cells are full intensity, remembered cells are dimmer.
+Cells and objects in the sent window stay in world coordinates. The curses view keeps the player body fixed at the center and slides the map underneath. Live cells are full intensity. Remembered cells outside that window, drawn dimmer, are the later belief-map phase. They are not in the current view.
 
 ## Persistence
 
-When the server indicates flush=on the client may run a background thread that writes its local cache (e.g. under ~/.game/map_cache). The file is never read back as authority. When flush=off the local map is RAM-only for the session.
+Not built. The client does not write a map cache, and `flush` does not start a thread here. The view lasts for the session.
 
 ## Chunking and deltas
 
-Base-map or large replies keep PROTO_VIEW_MORE set until the final frame. The client does not treat the map as complete until the flag clears. Deltas apply only on matching base_world_version and geometry; otherwise request full.
+A multi-frame reply keeps `PROTO_VIEW_MORE` set until the final frame. The client does not treat the map as complete until the flag clears. A Ruleset 6 delta applies when `base_world_version` matches and the origin and `world_gen` match the held window. A mismatch requests a full snapshot. A matching generation that is not newer is ignored.
