@@ -1,9 +1,7 @@
 # Ruleset 6 (client presentation)
 
-Presentation contract lives in client/rulesets/ruleset6/.
+Presentation contract lives in `client/rulesets/ruleset6/`.
 Consumes the centered 9×9 viewport stream.
-Maintains an in-memory belief-map copy (non-authoritative).
-On connect issues system-channel belief-map request; reports progress to stdout and errors to stderr before curses starts.
-Applies subsequent viewports and belief-map deltas to the in-memory copy.
-Viewport keeps the player body fixed at center; live cells full intensity, remembered cells dimmer.
-Never flushes to disk.
+The viewport keeps the player body fixed at the center. Live cells are full intensity.
+
+A belief-map copy is not built. When it exists it stays in memory, non-authoritative, and this client does not flush it. Remembered cells would draw dimmer. The system-channel belief-map request is that later phase.
