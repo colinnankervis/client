@@ -1,7 +1,19 @@
 # Ruleset 6 (client presentation)
 
-Presentation contract lives in `client/rulesets/ruleset6/`.
-Consumes the centered 9×9 viewport stream.
-The viewport keeps the player body fixed at the center. Live cells are full intensity.
+## Viewport (Phase 1)
+Live play shows the centered 9×9. Player body fixed at center, full intensity.
 
-A belief-map copy is not built. When it exists it stays in memory, non-authoritative, and this client does not flush it. Remembered cells would draw dimmer. The system-channel belief-map request is that later phase.
+## Belief map (Phase 2)
+Optional. Controlled by the per-account belief_map flag.
+On connect, if the flag is set, issue system-channel load; report progress to stdout and errors to stderr before curses.
+Cache only; never flushed.
+
+Command PROTO_VIEW_MAP (key m, always available, not an affordance):
+- blank screen,
+- draw as much of the cache as the terminal allows,
+- movement keys scroll,
+- player body at true location,
+- live 9×9 full intensity, all other cells dimmer,
+- any non-scroll key exits.
+
+Map is never rendered during normal play. Viewport-only (flag clear) remains fully supported.
