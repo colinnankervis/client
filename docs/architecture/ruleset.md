@@ -67,9 +67,9 @@ ruleset6
 
 `client_ruleset6_export` returns the presentation for snapshot id 6.
 The picture is the centered 9×9. The player body stays at the center
-and the map slides under it. Live cells are full intensity. A
-remembered cell, once belief maps exist, is dimmer. That memory is
-not built. Key names below are the same command ids. Glyphs for
+and the map slides under it. Live cells are full intensity. On the belief-map view, a remembered
+cell outside the live 9×9 is dim. That view is `ruleset6.md` in
+this directory. Key names below are the same command ids. Glyphs for
 terrain and for deer, meat, and hall are the same designations.
 
 ruleset5
