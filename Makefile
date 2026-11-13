@@ -21,15 +21,19 @@ build/libruleset6.a: rulesets/ruleset6/ruleset6.c rulesets/ruleset6/ruleset6.h r
 	$(CC) $(CFLAGS) -c -o build/ruleset6.o rulesets/ruleset6/ruleset6.c
 	ar rcs $@ build/ruleset6.o
 
-build/client: client.c session/session.c session/session.h client_config.h build/libruleset5.a build/libruleset6.a | build
-	$(CC) $(CFLAGS) -o $@ client.c session/session.c build/libruleset5.a build/libruleset6.a $(LDFLAGS) -lncurses
+build/client: client.c belief.c belief.h session/session.c session/session.h client_config.h build/libruleset5.a build/libruleset6.a | build
+	$(CC) $(CFLAGS) -o $@ client.c belief.c session/session.c build/libruleset5.a build/libruleset6.a $(LDFLAGS) -lncurses
+
+build/belief_test: belief_test.c belief.c belief.h | build
+	$(CC) $(CFLAGS) -o $@ belief_test.c belief.c $(LDFLAGS)
 
 build/client_test: client_test.c | build
 	$(CC) $(CFLAGS) -o $@ client_test.c
 
-test: build/session_test build/client_test build/client
+test: build/session_test build/client_test build/belief_test build/client
 	./build/session_test
 	./build/client_test
+	./build/belief_test
 
 clean:
 	rm -rf build
