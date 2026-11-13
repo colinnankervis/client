@@ -2825,13 +2825,13 @@ static void test_web_session(int kind)
 			     "E -> (8,1)\n"
 			     "S -> (7,0)\n"
 			     "W -> (6,1)\n"
-			     "c 10 deer\n"
-			     "c 20 hall\n"
-			     "t 1 water\n"
-			     "t 2 coast\n"
-			     "t 3 plains\n"
-			     "t 4 forest\n"
-			     "t 5 mountain\n"
+			     "10 deer\n"
+			     "20 hall\n"
+			     "1 water\n"
+			     "2 coast\n"
+			     "3 plains\n"
+			     "4 forest\n"
+			     "5 mountain\n"
 			     "F1 trace\n"
 			     "F2 target\n"
 			     "results\ncargo:\nempty\n");
@@ -3847,6 +3847,10 @@ static int take_request_full(int fd, const char *what)
  * y 0, and that value. F1 and 3, F1 and Enter, and F2 and 0
  * send nothing. F2 and 1001 send trace target. A later snapshot
  * that omits both, then F1 and 1 and Enter, sends nothing.
+ * 20 is a game master. The config still binds create to c and
+ * terrain to t. Those keys send nothing. :create 10 opens the
+ * cursor and sends nothing. Enter sends create for the player
+ * cell, designation 10. :terrain 3 does the same for terrain.
  * 21 sends a delta whose base is not the snapshot world_version.
  * The client asks for one full snapshot and leaves the player
  * on the snapshot cell. 22 applies a matching move and a matching
@@ -4063,6 +4067,9 @@ static void test_play(int kind)
 	check_login_frame(msg, n, key);
 	if (kind == 9)
 		write_hello_named(game_fd, account, game, "bob");
+	else if (kind == 20)
+		write_hello_kind(game_fd, account, game, 0,
+				 (uint16_t)PROTO_ACCOUNT_GAME_MASTER);
 	else
 		write_hello(game_fd, account, game, 0);
 	if (kind == 6) {
@@ -4731,14 +4738,6 @@ static void test_play(int kind)
 		    write_fd_all(master, "t") != 0 ||
 		    settle_err(child.err_fd, &cap) != 0 ||
 		    count_of(cap.err, "> ") != prompts ||
-		    !stayed_quiet(game_fd, 120) ||
-		    write_fd_all(master, "c10\n") != 0 ||
-		    settle_err(child.err_fd, &cap) != 0 ||
-		    count_of(cap.err, "> ") != prompts ||
-		    !stayed_quiet(game_fd, 120) ||
-		    write_fd_all(master, "t3\n") != 0 ||
-		    settle_err(child.err_fd, &cap) != 0 ||
-		    count_of(cap.err, "> ") != prompts ||
 		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play edit absent");
 			goto done;
@@ -4752,8 +4751,20 @@ static void test_play(int kind)
 		}
 		prompts = count_of(cap.err, "> ");
 		if (write_fd_all(master, "c") != 0 ||
+		    settle_err(child.err_fd, &cap) != 0 ||
+		    count_of(cap.err, "> ") != prompts ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "t") != 0 ||
+		    settle_err(child.err_fd, &cap) != 0 ||
+		    count_of(cap.err, "> ") != prompts ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play edit key inert");
+			goto done;
+		}
+		if (write_fd_all(master, ":create 10\n") != 0 ||
 		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
-		    write_fd_all(master, "10\n") != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\n") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 			check(0, "play create");
 			goto done;
@@ -4764,9 +4775,10 @@ static void test_play(int kind)
 			goto done;
 		}
 		prompts = count_of(cap.err, "> ");
-		if (write_fd_all(master, "t") != 0 ||
+		if (write_fd_all(master, ":terrain 3\n") != 0 ||
 		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
-		    write_fd_all(master, "3\n") != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\n") != 0 ||
 		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 			check(0, "play terrain");
 			goto done;

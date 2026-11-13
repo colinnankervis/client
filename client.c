@@ -11,9 +11,12 @@
  * ruleset id selects the drawing and the keys. Id 5 is ruleset5:
  * the 10 by 10 grid, terrain glyphs, and a pane of the movement
  * affordances. Key characters come from the config file. The sample
- * binds w a s d h b, and q quits. k, x, i, c, t, g, and o are the
- * edit keys. i scans the cursor cell. p pauses and u unpauses when
- * the server offers them.
+ * binds w a s d h b, and q quits. k, x, and i are edit keys.
+ * i scans the cursor cell. g picks up and o drops. p pauses and
+ * u unpauses when the server offers them. Create and terrain are
+ * not keys. A game master types create or terrain and a number
+ * on the : line. Enter opens the cursor on the player. Enter
+ * again sends that cell.
  * F1 sets the trace mode and F2 sets the trace target.
  * Pause and unpause stay in the Affordances pane unless the snapshot
  * sets PROTO_VIEW_PAUSE_GM, which puts them on the game-master list.
@@ -26,8 +29,9 @@
  * this account's object when agent_mark is 1.
  * A bind is one byte or a word: UP, DOWN, LEFT, RIGHT, ENTER, or
  * F1 through F12. The highlight comes up after a command that
- * needs a cell, and it starts on the player. Trace mode and
- * trace target collect digits and leave the highlight down.
+ * needs a cell, and it starts on the player. Create and terrain
+ * do that after the GM line. Trace mode and trace target collect
+ * digits and leave the highlight down.
  * An id with no linked
  * presentation
  * fails the view. A belief-map account frame before that snapshot
@@ -3060,10 +3064,9 @@ static int append_labeled_lines(const struct view_image *view, uint16_t id,
 	return n;
 }
 
-/* The number is what the player types after c or t. The word is
- * fixed. The object name table is not used: these ids are
- * designations and terrain ids, and a scenery object can share
- * the number.
+/* The number is the argument on the GM line. The word is fixed.
+ * The object name table is not used: these ids are designations
+ * and terrain ids, and a scenery object can share the number.
  */
 static const char *choice_word(uint16_t action, uint64_t id)
 {
@@ -3185,16 +3188,19 @@ static int append_field_lines(const struct view_image *view, char lines[][AFFORD
 	return n;
 }
 
-/* Kick, destroy, create, terrain, trace, and target. A game
- * master is the only account that receives these rows. Pause
- * and unpause join this list when the snapshot says the pause
- * switch is gm. Trace and target are one word each. The marker
- * target is not printed.
+/* Kick, destroy, scan, create, terrain, trace, and target. A
+ * game master is the only account that receives these rows.
+ * Pause and unpause join this list when the snapshot says the
+ * pause switch is gm. Trace and target are one word each.
+ * Create and terrain lines are the number and the word, with
+ * no key. The marker target is not printed.
  */
 static int format_gm_affordances(const struct view_image *view, char lines[][AFFORD_TEXT], int cap)
 {
+	struct client_key bare;
 	int n = 0;
 
+	memset(&bare, 0, sizeof bare);
 	if (cap < 1)
 		return 0;
 	if (afford_row(view, (uint16_t)PROTO_ACTION_KICK) != NULL)
@@ -3204,10 +3210,8 @@ static int format_gm_affordances(const struct view_image *view, char lines[][AFF
 				cap, n);
 	if (afford_row(view, (uint16_t)PROTO_ACTION_SCAN) != NULL)
 		n = append_word(client_binds.by_action[PROTO_ACTION_SCAN], "scan", lines, cap, n);
-	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_CREATE,
-				client_binds.by_action[PROTO_ACTION_CREATE], lines, cap, n);
-	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN,
-				client_binds.by_action[PROTO_ACTION_MODIFY_TERRAIN], lines, cap, n);
+	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_CREATE, bare, lines, cap, n);
+	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, bare, lines, cap, n);
 	if (afford_row(view, (uint16_t)PROTO_ACTION_TRACE_MODE) != NULL)
 		n = append_word(client_binds.by_action[PROTO_ACTION_TRACE_MODE], "trace", lines,
 				cap, n);
@@ -3295,10 +3299,10 @@ static int player_cell(const struct view_image *view, uint64_t account, int32_t 
 }
 
 /* Harvest and pickup stay live only while several targets are
- * published. Kick, destroy, drop, create, terrain, trace, and
- * target stay live while the action id is still offered.
- * command_allowed is the wrong test for harvest: it is true
- * only for one target.
+ * published. Kick, destroy, drop, trace, and target stay live
+ * while the action id is still offered. command_allowed is the
+ * wrong test for harvest: it is true only for one target.
+ * Create and terrain keep their cursor on place_wait.
  */
 static int aim_still(const struct view_image *view, uint16_t id)
 {
@@ -3503,6 +3507,9 @@ struct play_state {
 	int known_n;
 	int spawn_wait;
 	uint32_t spawn_caste;
+	int place_wait;
+	uint16_t place_action;
+	uint64_t place_value;
 	struct belief_cache *belief;
 	int map_open;
 	int belief_wait;
@@ -4344,17 +4351,7 @@ static void format_prompt(char *dst, size_t cap, uint16_t action, uint64_t value
 			snprintf(dst, cap, "%s", say_text);
 		return;
 	}
-	if (action == (uint16_t)PROTO_ACTION_CREATE) {
-		if (digits != 0)
-			snprintf(dst, cap, "create %llu", (unsigned long long)value);
-		else
-			snprintf(dst, cap, "create");
-	} else if (action == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
-		if (digits != 0)
-			snprintf(dst, cap, "terrain %llu", (unsigned long long)value);
-		else
-			snprintf(dst, cap, "terrain");
-	} else if (action == (uint16_t)PROTO_ACTION_TRACE_MODE) {
+	if (action == (uint16_t)PROTO_ACTION_TRACE_MODE) {
 		if (digits != 0)
 			snprintf(dst, cap, "trace %llu", (unsigned long long)value);
 		else
@@ -4831,6 +4828,48 @@ static int parse_spawn_name(const char *line, char *display, size_t cap)
 	return 0;
 }
 
+/* 0 is create <number> or terrain <number>. 1 is that verb with a
+ * bad shape: no number, an extra token, or a leading zero. -1 is
+ * some other line. The number is a decimal >= 1 with no leading zero.
+ */
+static int parse_place_line(const char *line, uint16_t *action, uint64_t *value)
+{
+	char buf[PROTO_SAY_MAX + 1];
+	char *tok[3];
+	char *p;
+	int nt = 0;
+	uint32_t n = 0;
+
+	if (line == NULL || action == NULL || value == NULL)
+		return -1;
+	snprintf(buf, sizeof buf, "%s", line);
+	p = buf;
+	while (*p == ' ')
+		p++;
+	while (*p != '\0' && nt < 3) {
+		tok[nt++] = p;
+		while (*p != '\0' && *p != ' ')
+			p++;
+		if (*p == ' ') {
+			*p++ = '\0';
+			while (*p == ' ')
+				p++;
+		}
+	}
+	if (nt == 0)
+		return -1;
+	if (strcmp(tok[0], "create") == 0)
+		*action = (uint16_t)PROTO_ACTION_CREATE;
+	else if (strcmp(tok[0], "terrain") == 0)
+		*action = (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
+	else
+		return -1;
+	if (*p != '\0' || nt != 2 || gm_ordinal_token(tok[1], &n) != 0)
+		return 1;
+	*value = n;
+	return 0;
+}
+
 /* The caller holds st->mu. The highlight starts on the player.
  * Action 20 is not stored as an aim.
  */
@@ -4851,16 +4890,40 @@ static void open_spawn(struct play_state *st, uint32_t caste)
 	pthread_cond_broadcast(&st->cv);
 }
 
+/* The caller holds st->mu. The highlight starts on the player.
+ * The action and the typed number wait for Enter.
+ */
+static void open_place(struct play_state *st, uint16_t action, uint64_t value)
+{
+	int32_t x;
+	int32_t y;
+
+	drop_wait(st);
+	st->place_action = action;
+	st->place_value = value;
+	st->place_wait = 1;
+	st->cursor_live = 1;
+	if (player_cell(&st->shown, st->account, &x, &y)) {
+		st->cursor_x = x;
+		st->cursor_y = y;
+	}
+	st->tick++;
+	pthread_cond_broadcast(&st->cv);
+}
+
 static int queue_gm(struct play_state *st)
 {
 	struct proto_gm_admin body;
 	uint64_t caste = 0;
+	uint64_t place_value = 0;
 	int32_t sx = 0;
 	int32_t sy = 0;
 	char display[64];
 	char note[96];
 	uint32_t found = 0;
+	uint16_t place_action = 0;
 	int matches;
+	int place;
 
 	if (st->say_len > 0 && parse_spawn_line(st->say_text, &caste, &sx, &sy) == 0) {
 		if (st->qn >= PLAY_QCAP)
@@ -4888,6 +4951,31 @@ static int queue_gm(struct play_state *st)
 		st->tick++;
 		pthread_cond_broadcast(&st->cv);
 		return 0;
+	}
+	if (st->say_len > 0) {
+		place = parse_place_line(st->say_text, &place_action, &place_value);
+		if (place == 0) {
+			const char *word;
+
+			if (!afford_entity(&st->shown, place_action, place_value, NULL, NULL)) {
+				word = place_action == (uint16_t)PROTO_ACTION_CREATE ? "create"
+										     : "terrain";
+				snprintf(note, sizeof note, "%s %llu unknown", word,
+					 (unsigned long long)place_value);
+				note_gm_line(&st->shown, note);
+				st->tick++;
+				pthread_cond_broadcast(&st->cv);
+				return 0;
+			}
+			open_place(st, place_action, place_value);
+			return 0;
+		}
+		if (place == 1) {
+			note_gm_line(&st->shown, "bad gm command");
+			st->tick++;
+			pthread_cond_broadcast(&st->cv);
+			return 0;
+		}
 	}
 	if (st->say_len <= 0 || parse_gm_line(st->say_text, &body) != 0) {
 		note_gm_line(&st->shown, "bad gm command");
@@ -4918,7 +5006,7 @@ static void touch_prompt(struct play_state *st)
 static void drop_wait(struct play_state *st)
 {
 	int live = st->cursor_live || st->aim_action != 0 || st->arg_action != 0 ||
-		   st->arg_digits != 0 || st->spawn_wait;
+		   st->arg_digits != 0 || st->spawn_wait || st->place_wait;
 
 	st->aim_action = 0;
 	st->cursor_live = 0;
@@ -4927,6 +5015,9 @@ static void drop_wait(struct play_state *st)
 	st->arg_digits = 0;
 	st->spawn_wait = 0;
 	st->spawn_caste = 0;
+	st->place_wait = 0;
+	st->place_action = 0;
+	st->place_value = 0;
 	if (!live)
 		return;
 	st->tick++;
@@ -4997,14 +5088,17 @@ static int trace_value_ok(uint16_t id, uint64_t value)
  * The previous wait ends first. A command that needs a cell
  * raises the highlight on the player and sends nothing yet.
  * Trace mode and trace target collect digits and leave the
- * highlight down. Create and terrain collect digits and raise
- * the highlight only when this account's set lists the action.
+ * highlight down. Create and terrain are colon lines. A
+ * leftover bind loads and does nothing.
  */
 static int start_command(struct play_state *st, uint16_t id)
 {
 	const struct view_afford *row;
 	uint64_t ignore = 0;
 
+	if (id == (uint16_t)PROTO_ACTION_CREATE ||
+	    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN)
+		return 0;
 	drop_wait(st);
 	if (id == (uint16_t)PROTO_ACTION_TRACE_MODE ||
 	    id == (uint16_t)PROTO_ACTION_TRACE_TARGET) {
@@ -5015,28 +5109,6 @@ static int start_command(struct play_state *st, uint16_t id)
 		st->arg_digits = 0;
 		st->aim_action = 0;
 		st->cursor_live = 0;
-		st->tick++;
-		pthread_cond_broadcast(&st->cv);
-		return 0;
-	}
-	if (id == (uint16_t)PROTO_ACTION_CREATE ||
-	    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
-		if (!command_allowed(&st->shown, id))
-			return 0;
-		st->arg_action = id;
-		st->arg_value = 0;
-		st->arg_digits = 0;
-		st->aim_action = 0;
-		st->cursor_live = 1;
-		{
-			int32_t x;
-			int32_t y;
-
-			if (player_cell(&st->shown, st->account, &x, &y)) {
-				st->cursor_x = x;
-				st->cursor_y = y;
-			}
-		}
 		st->tick++;
 		pthread_cond_broadcast(&st->cv);
 		return 0;
@@ -5329,10 +5401,11 @@ static int take_press(struct play_state *st, unsigned char c, unsigned char *byt
  * dispatched. A byte that only advances an escape sequence
  * leaves the hold up.
  *
- * Outside say mode, Enter is '\\n' and '\\r'. While create or
- * terrain is collecting digits, those bytes finish the number.
- * While a cell is being chosen, they send that cell. Otherwise
- * they fire the command bound to ENTER.
+ * Outside say mode, Enter is '\\n' and '\\r'. While trace or
+ * target is collecting digits, those bytes finish the number.
+ * While a cell is being chosen, including create and terrain
+ * after the GM line, they send that cell. Otherwise they fire
+ * the command bound to ENTER.
  *
  * Cursor keys do nothing until that wait is up. The highlight
  * starts on the player. Esc ends the wait when the next byte
@@ -5477,10 +5550,6 @@ static int handle_byte(struct play_state *st, unsigned char c)
 			    trace_value_ok(st->arg_action, st->arg_value) &&
 			    afford_row(&st->shown, st->arg_action) != NULL)
 				queued = queue_action(st, st->arg_action, st->arg_value);
-		} else if (st->arg_digits > 0 &&
-			   afford_entity(&st->shown, st->arg_action, st->arg_value, NULL,
-					 NULL)) {
-			queued = queue_action(st, st->arg_action, st->arg_value);
 		}
 		drop_wait(st);
 		pthread_mutex_unlock(&st->mu);
@@ -5493,6 +5562,25 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		if (st->qn < PLAY_QCAP) {
 			st->q[st->qt].id = (uint16_t)PROTO_ACTION_SPAWNUNIT;
 			st->q[st->qt].typed = st->spawn_caste;
+			st->q[st->qt].x = st->cursor_x;
+			st->q[st->qt].y = st->cursor_y;
+			st->q[st->qt].have_cell = 1;
+			st->qt = (st->qt + 1) % PLAY_QCAP;
+			st->qn++;
+			queued = 1;
+		}
+		if (queued)
+			drop_wait(st);
+		pthread_mutex_unlock(&st->mu);
+		if (queued)
+			wake_net(st);
+		return 0;
+	}
+	if (st->place_wait && code == CLIENT_KEY_ENTER) {
+		queued = 0;
+		if (st->qn < PLAY_QCAP) {
+			st->q[st->qt].id = st->place_action;
+			st->q[st->qt].typed = st->place_value;
 			st->q[st->qt].x = st->cursor_x;
 			st->q[st->qt].y = st->cursor_y;
 			st->q[st->qt].have_cell = 1;
@@ -5769,7 +5857,11 @@ static void publish_view(struct play_state *st, const struct view_image *live,
 			st->arg_value = 0;
 			st->arg_digits = 0;
 		}
-		if (st->aim_action == 0 && st->arg_action == 0 && !st->spawn_wait)
+		/* The spawn cursor and the create or terrain cursor
+		 * stay up across a newer snapshot.
+		 */
+		if (st->aim_action == 0 && st->arg_action == 0 && !st->spawn_wait &&
+		    !st->place_wait)
 			st->cursor_live = 0;
 	} else if (got == 2) {
 		copy_notes(&st->shown, live);
@@ -5794,7 +5886,8 @@ static void close_play_fd(struct play_state *st)
 
 /* 1 when this command should be written. Movement, a single
  * harvest, and deposit keep x and y at 0. The cursor cell is
- * the kick, destroy, scan, drop, create, and terrain cell.
+ * the kick, destroy, scan, and drop cell. Create and terrain
+ * with a frozen cell are sent before this function runs.
  * Trace mode and trace target keep x and y at 0 and put the
  * typed value in target_id.
  */
@@ -6040,7 +6133,10 @@ static void *network_main(void *arg)
 			cy = st->cursor_y;
 			sel = st->selected_id;
 			pthread_mutex_unlock(&st->mu);
-			if (cmd.id == (uint16_t)PROTO_ACTION_SPAWNUNIT && cmd.have_cell) {
+			/* Spawnunit, create, and terrain freeze the cell
+			 * on the command. The live cursor is not read.
+			 */
+			if (cmd.have_cell) {
 				if (send_command(st->fd, st->account, cmd.id, cmd.x, cmd.y,
 						 cmd.typed) != 0) {
 					request_stop(st, STOP_FAIL);
