@@ -102,16 +102,17 @@ protocol symbols. `QUIT` is the client's own key. The sample
 `PROTO_ACTION_D` to `d` (east), `PROTO_ACTION_HARVEST` to `h`,
 and `PROTO_ACTION_DEPOSIT` to `b`. `QUIT` is `q`. The same
 file also binds `PROTO_ACTION_KICK` to `k`, `PROTO_ACTION_DESTROY`
-to `x`, `PROTO_ACTION_CREATE` to `c`, `PROTO_ACTION_MODIFY_TERRAIN`
-to `t`, `PROTO_ACTION_PICKUP` to `g`, and `PROTO_ACTION_DROP` to
+to `x`, `PROTO_ACTION_PICKUP` to `g`, and `PROTO_ACTION_DROP` to
 `o`. `PROTO_ACTION_PAUSE` is `p` and `PROTO_ACTION_UNPAUSE` is
 `u`. `PROTO_ACTION_TRACE_MODE` is `F1` and
-`PROTO_ACTION_TRACE_TARGET` is `F2`. Those ten lines may be
-omitted. `SAY` is `ENTER`. It is the
+`PROTO_ACTION_TRACE_TARGET` is `F2`. Those eight lines may be
+omitted. `PROTO_ACTION_SCAN` is `i` in the sample and may be
+omitted; an omitted scan name uses `i`. Create and terrain are
+not keys. `SAY` is `ENTER`. It is the
 client's own key, like `QUIT`, and it may be omitted. That key
 edits a line on the bottom row. The `>` is drawn when that line
-opens, and when create, terrain, trace, or target is collecting
-digits. Enter on that open line sends `PROTO_VIEW_SAY`.
+opens, and when trace or target is collecting digits. Enter on
+that open line sends `PROTO_VIEW_SAY`.
 The result pane shows `name: text`. The name is the one on
 that frame. A line this client speaks uses the HELLO display
 name when it is 1 to 20 letters or digits, and otherwise the
@@ -146,12 +147,16 @@ command key. The first press does not send. Enter or the same
 key sends the cursor cell. Kick and destroy use `target_id` 0.
 Drop sends the selected cargo id with that cell. Pause and
 unpause send `x` 0, `y` 0, and `target_id` 0, and do not raise
-the highlight. Create and terrain wait for digits, and the
-highlight is up while the digits are collected. `c` and `t`
-open that wait only when the action is in this account's latest
-set. Enter sends the
-digits and the cell. The digits are the designation, 10 or 20,
-or the terrain id, 1 through 5. Trace and target wait for digits
+the highlight. Create and terrain are not keys. A game master
+types `create <number>` or `terrain <number>` on the GM line.
+Enter on that line does not send. It opens the cursor on the
+player when the number is in that action's row. Enter then
+sends the cursor cell. The number is the designation, 10 or
+20, or the terrain id, 1 through 5. A number that is not in
+the row notes `create <number> unknown` or
+`terrain <number> unknown` and does not open the cursor. A
+missing number, an extra token, or a leading zero is a bad
+command. Trace and target wait for digits
 and leave the highlight down. Enter sends `x` 0, `y` 0, and the
 typed value. Trace accepts 0, 1, or 2. Target accepts a nonzero
 id. A paused snapshot that still lists the action still sends.
@@ -190,11 +195,11 @@ deposit line. Kick and destroy are one word each. Trace and target are one
 word each. With the sample file those lines are `F1 trace` and
 `F2 target`. A result for those ids reads `trace` or `target`
 and the result word. A create
-line is the key, the designation, and a fixed name: `c 10 deer`
-or `c 20 hall`. A terrain line is the key, the terrain id, and
-a fixed name: `t 1 water`, `t 2 coast`, `t 3 plains`,
-`t 4 forest`, `t 5 mountain`. An id with no fixed name is the
-number alone. These lines do not use the object name table.
+line is the designation and a fixed name: `10 deer` or
+`20 hall`. A terrain line is the terrain id and a fixed name:
+`1 water`, `2 coast`, `3 plains`, `4 forest`, `5 mountain`.
+An id with no fixed name is the number alone. These lines have
+no key prefix. They do not use the object name table.
 Pickup keeps the cell. Drop names the carried item. An empty set reads `none`. A movement key with no
 target in that set is not sent. A result of
 `PROTO_RESULT_NOT_AFFORDED` reads `not afforded`. A pipe prints

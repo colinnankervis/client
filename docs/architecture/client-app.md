@@ -476,9 +476,11 @@ has exactly one target. More than one harvest or pickup target
 waits for a cell after the key. Enter, or the same key, sends
 when the cell is one of the targets. Drop, kick, and destroy
 wait the same way. The first press does not send. Create and
-terrain already wait for digits, and the highlight is up during
-that wait. `c` and `t` open that wait only when the action is
-in this account's latest set. The deposit key sends when the set lists
+terrain are not keys. A game master types `create <number>` or
+`terrain <number>` on the GM line. Enter on that line opens
+the cursor on the player and sends nothing. Enter on the
+cursor sends that cell. The number has to be in the action's
+row. The deposit key sends when the set lists
 deposit with at least one target and the selected id is one of
 them. The sample binds those keys to `h` and `j`. A bind may be
 a byte or one of `UP`, `DOWN`, `LEFT`, `RIGHT`, `ENTER`, and
@@ -497,7 +499,8 @@ rejected for water or mountain reads `rejected water` or
 next snapshot is what moves it. Admission `REJECT` is still the
 `command refused` note on the bottom row, with no chevron. It is
 not a line in this block. The `>` on that row is drawn only while
-say is open or create or terrain is collecting digits. The row
+say is open, while the GM line is open, or while trace or target
+is collecting digits. The row
 stays reserved when the chevron is off.
 
 Kick, destroy, create, and terrain leave that pane. On the curses
