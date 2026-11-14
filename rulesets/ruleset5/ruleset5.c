@@ -1,7 +1,7 @@
 /* ruleset5. A 10 by 10 grid. A cell shows terrain unless an
  * entity stands on it. The five terrain types stay distinct.
- * Water draws ~ and mountain draws ^. Coast, plains, and forest
- * draw a space for now. A player's letter is fixed
+ * Water draws ~, coast draws ., plains draws ,, forest draws ;,
+ * and mountain draws ^. A player's letter is fixed
  * by account id: account 1 is a and account 26 is z. Any other
  * account is @. An agent body, agent_mark 1 with actor_id at
  * or above PROTO_AGENT_ACTOR_BASE, is A through Z from the raw

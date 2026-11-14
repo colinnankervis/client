@@ -81,8 +81,8 @@ The picture is the 10 by 10 grid, with y 9 on the top row. The
 row numbers and the column axis are not drawn. The
 cell's `material_id` is `terrain_id`. The five types stay
 distinct: 1 water, 2 coast, 3 plains, 4 forest, and 5 mountain.
-Water draws `~` and mountain draws `^`. Coast, plains, and
-forest draw a space for now. An entity covers the
+Water draws `~`, coast draws `.`, plains draws `,`, forest
+draws `;`, and mountain draws `^`. An entity covers the
 terrain. An agent body is tested first. Its object id is
 `PROTO_PLAYER_OBJECT_BASE` plus its actor id, and `agent_mark` is 1
 with `actor_id` at or above `PROTO_AGENT_ACTOR_BASE`. The raw id is
@@ -111,13 +111,15 @@ omitted; an omitted scan name uses `i`. Create and terrain are
 not keys. `SAY` is `ENTER`. It is the
 client's own key, like `QUIT`, and it may be omitted. That key
 edits a line on the bottom row. The `>` is drawn when that line
-opens, and when trace or target is collecting digits. Enter on
-that open line sends `PROTO_VIEW_SAY`.
-The result pane shows `name: text`. The name is the one on
-that frame. A line this client speaks uses the HELLO display
-name when it is 1 to 20 letters or digits, and otherwise the
-typed username. The top bar uses the HELLO display name when
-the daemon sent one.
+opens, and when trace or target is collecting digits. The `/`
+key opens the same line with `/` already entered. Enter on
+that open line sends `PROTO_VIEW_CHAT` for the current scope, or
+only changes the scope when the line is a bare slash command.
+A line that starts with `/` and is not `team`, `world`, or
+`whisper` notes `unknown slash command` and sends nothing.
+The GM key draws `:` on that row instead of `>`.
+The result pane shows an incoming line as `name: text`. The top
+bar uses the HELLO display name when the daemon sent one.
 An example is `test2: haha`.
 A value is one byte, or one of `UP`, `DOWN`, `LEFT`, `RIGHT`,
 `ENTER`, and `F1` through `F12`. The match is exact. A byte and
@@ -224,12 +226,10 @@ bar. The heading is reverse video. It reads
 slot is used, and `cargo:` when at least one slot is free. The
 item lines under it are regular video.
 
-`PROTO_VIEW_RESULT` feeds the block. `PROTO_VIEW_SAY` is painted
+`PROTO_VIEW_RESULT` feeds the block. `PROTO_VIEW_CHAT` is painted
 in that same block, in the order the frames arrive. The line is
-`name: text` from the name and the text on that frame. A line
-this client speaks carries the HELLO display name when that
-name is 1 to 20 letters or digits, and otherwise the typed
-username. An
+`name: text` using the display name on the chat frame. An empty
+name shows the account id. An
 example is `test2: haha`. A move into water or mountain
 is `rejected water` or `rejected mountain`, and the glyph stays
 where the snapshot left it. The next snapshot replaces the pack.

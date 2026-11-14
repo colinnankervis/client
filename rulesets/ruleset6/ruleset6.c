@@ -1,9 +1,10 @@
 /* ruleset6. A 9 by 9 viewport. The actor is at local (4,4).
  * A cell shows terrain unless an entity stands on it. Water
- * draws ~ and mountain draws ^. Coast, plains, forest, and
- * terrain 0 draw a space. A player's letter is fixed by
- * account id: account 1 is a and account 26 is z. Any other
- * account is @. An agent body, agent_mark 1 with actor_id at
+ * draws ~, coast draws ., plains draws ,, forest draws ;,
+ * and mountain draws ^. Terrain 0 draws a space. A player's
+ * letter is fixed by account id: account 1 is a and account
+ * 26 is z. Any other account is @. An agent body, agent_mark 1
+ * with actor_id at
  * or above PROTO_AGENT_ACTOR_BASE, is A through Z from the raw
  * id, and @ when that raw id is 0 or above 26. Designation 10
  * is &, designation 20 is #, and designation 11 is {. Anything

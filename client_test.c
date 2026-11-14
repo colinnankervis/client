@@ -405,16 +405,16 @@ static void write_scan_text(int fd, const char *text)
 }
 
 /* One row of a plains pipe grid. Ten glyphs and a newline.
- * Account 8 at (px, py) is h. Scenery at (sx, 0) is ?. The
- * player covers the scenery. A negative coordinate omits
- * that object.
+ * A plains cell is ','. Account 8 at (px, py) is h. Scenery
+ * at (sx, 0) is ?. The player covers the scenery. A negative
+ * coordinate omits that object.
  */
 static void plains_row(char *row, int y, int px, int py, int sx)
 {
 	int x;
 
 	for (x = 0; x < 10; x++) {
-		char glyph = ' ';
+		char glyph = ',';
 
 		if (sx == x && y == 0)
 			glyph = '?';
@@ -964,25 +964,34 @@ static void write_result_frame(int fd, uint16_t action_id, uint16_t code,
 	write_view_msg(fd, PROTO_VIEW_RESULT, PROTO_VIEW_MAGIC, &body, sizeof body);
 }
 
-static void write_say_frame(int fd, uint64_t account, const char *name, const char *text)
+static void write_chat_frame(int fd, uint64_t account, uint8_t scope, uint64_t target,
+			    const char *name, const char *text)
 {
-	struct proto_view_say body;
+	struct proto_chat body;
+	uint8_t raw[sizeof body + PROTO_CHAT_MAX];
 	size_t n;
-	size_t name_n;
+	size_t name_n = 0;
 
 	memset(&body, 0, sizeof body);
+	memset(raw, 0, sizeof raw);
 	n = strlen(text);
-	if (n > PROTO_SAY_MAX)
-		n = PROTO_SAY_MAX;
-	name_n = strlen(name);
-	if (name_n > PROTO_SAY_NAME_MAX)
-		name_n = PROTO_SAY_NAME_MAX;
-	body.account_id = account;
+	if (n > PROTO_CHAT_MAX)
+		n = PROTO_CHAT_MAX;
+	if (name != NULL)
+		name_n = strlen(name);
+	if (name_n > PROTO_USERNAME_MAX)
+		name_n = PROTO_USERNAME_MAX;
+	body.from_account = account;
+	body.scope = scope;
+	body.target = target;
+	body.name_len = (uint8_t)name_n;
+	if (name_n > 0)
+		memcpy(body.name, name, name_n);
 	body.text_len = (uint16_t)n;
-	body.name_len = (uint16_t)name_n;
-	memcpy(body.text, text, n);
-	memcpy(body.name, name, name_n);
-	write_view_msg(fd, PROTO_VIEW_SAY, PROTO_VIEW_MAGIC, &body, sizeof body);
+	memcpy(raw, &body, sizeof body);
+	memcpy(raw + sizeof body, text, n);
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_CHAT, PROTO_VIEW_MAGIC, raw,
+		       (uint32_t)(sizeof body + n));
 }
 
 static void fill_plains(uint32_t terrain[10][10])
@@ -1256,37 +1265,47 @@ static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
 	check_aimed(msg, n, actor, action_id, 0, 0, target);
 }
 
-static void check_say(const uint8_t *msg, size_t n, const char *name, const char *text)
+static void check_name_field(const char *field, uint8_t n, const char *expect, const char *what)
+{
+	char pad[PROTO_USERNAME_MAX];
+	size_t elen = expect == NULL ? 0 : strlen(expect);
+
+	memset(pad, 0, sizeof pad);
+	if (elen > 0 && elen <= sizeof pad)
+		memcpy(pad, expect, elen);
+	check(n == elen && memcmp(field, pad, sizeof pad) == 0, what);
+}
+
+static void check_chat(const uint8_t *msg, size_t n, uint64_t from, uint8_t scope,
+		      uint64_t target, const char *text, const char *name,
+		      const char *target_name)
 {
 	struct proto_frame frame;
-	struct proto_view_say body;
-	uint8_t zeros[PROTO_SAY_MAX];
-	uint8_t name_zeros[PROTO_SAY_NAME_MAX];
+	struct proto_chat body;
 	size_t len;
-	size_t name_n;
+	uint8_t i;
 
 	len = strlen(text);
-	name_n = strlen(name);
-	check(n == sizeof frame + sizeof body, "say length");
+	check(n == sizeof frame + sizeof body + len, "chat length");
 	if (n < sizeof frame + sizeof body)
 		return;
 	memcpy(&frame, msg, sizeof frame);
 	memcpy(&body, msg + sizeof frame, sizeof body);
-	check(frame.magic == PROTO_VIEW_MAGIC, "say magic");
-	check(frame.version == PROTO_LAYOUT_VERSION, "say version");
-	check(frame.type == PROTO_VIEW_SAY, "say type");
-	check(frame.nbytes == sizeof body, "say nbytes");
-	check(frame.reserved == 0, "say frame reserved");
-	check(body.account_id == 0, "say account");
-	check(body.text_len == len, "say text_len");
-	check(body.name_len == name_n, "say name_len");
-	check(memcmp(body.text, text, len) == 0, "say text");
-	check(memcmp(body.name, name, name_n) == 0, "say name");
-	memset(zeros, 0, sizeof zeros);
-	check(memcmp(body.text + len, zeros, PROTO_SAY_MAX - len) == 0, "say tail");
-	memset(name_zeros, 0, sizeof name_zeros);
-	check(memcmp(body.name + name_n, name_zeros, PROTO_SAY_NAME_MAX - name_n) == 0,
-	      "say name tail");
+	check(frame.magic == PROTO_VIEW_MAGIC, "chat magic");
+	check(frame.version == PROTO_LAYOUT_VERSION, "chat version");
+	check(frame.type == (uint16_t)PROTO_VIEW_CHAT, "chat type");
+	check(frame.nbytes == sizeof body + len, "chat nbytes");
+	check(frame.reserved == 0, "chat frame reserved");
+	check(body.from_account == from, "chat account");
+	check(body.scope == scope, "chat scope");
+	check(body.target == target, "chat target");
+	check(body.text_len == len, "chat text_len");
+	check(body.reserved1 == 0 && body.reserved2 == 0, "chat reserved");
+	for (i = 0; i < sizeof body.reserved0; i++)
+		check(body.reserved0[i] == 0, "chat pad");
+	check_name_field(body.name, body.name_len, name, "chat name");
+	check_name_field(body.target_name, body.target_len, target_name, "chat target name");
+	check(memcmp(msg + sizeof frame + sizeof body, text, len) == 0, "chat text");
 }
 
 static void write_reject(int fd, uint16_t reason, uint32_t action_id)
@@ -2793,7 +2812,7 @@ static void test_web_session(int kind)
 		check(k > 0, "ruleset5 expect head");
 		n = (size_t)k;
 		for (y = 9; y >= 0; y--) {
-			memset(glyphs, ' ', sizeof glyphs);
+			memset(glyphs, ',', sizeof glyphs);
 			if (y == 1)
 				memcpy(glyphs, "abcdefghij", 10);
 			if (y == 2) {
@@ -2807,6 +2826,8 @@ static void test_web_session(int kind)
 			}
 			if (y == 0) {
 				glyphs[0] = '~';
+				glyphs[1] = '.';
+				glyphs[3] = ';';
 				glyphs[4] = '^';
 				glyphs[5] = '?';
 				glyphs[6] = '#';
@@ -2871,7 +2892,7 @@ static void test_web_session(int kind)
 		check(k > 0, "pause place expect head");
 		n = (size_t)k;
 		for (y = 9; y >= 0; y--) {
-			memset(row, ' ', 10);
+			memset(row, ',', 10);
 			if (y == 0)
 				row[0] = 'h';
 			row[10] = '\n';
@@ -3789,7 +3810,7 @@ static void y0_row(char *row, int hx, int deer)
 	int x;
 
 	for (x = 0; x < 10; x++)
-		row[x] = ' ';
+		row[x] = ',';
 	if (deer >= 0 && deer < 10)
 		row[deer] = '&';
 	if (hx >= 0 && hx < 10)
@@ -3834,10 +3855,14 @@ static int take_request_full(int fd, const char *what)
  * two carried items. w, h, and a digit past the pack send nothing.
  * Digit 2 selects the second item and redraws. j deposits that
  * item id. The following snapshot keeps both items. Full and not
- * afforded stay in the result block. A SAY frame named test2 is
- * printed as "test2: hello". Enter, hi, and Enter send a SAY
- * frame whose text is hi and whose name is the HELLO display
- * name bob.
+ * afforded stay in the result block. A chat frame from account 42
+ * named Ada is printed as "Ada: hello". Enter, hello, Enter sends
+ * that text to world, the starting scope, with display name bob.
+ * /team go sends "go" as team and leaves that scope. A later line
+ * is team again. /whisper bob hi carries the display name bob and
+ * leaves the account for communication to fill. /world hi sends
+ * "hi" to world without a leading Enter. /nope sends nothing and
+ * notes "unknown slash command".
  * 10 binds kick to F5. The function key sends nothing. Up and
  * Enter then send kick for the cell above the player. 11 has two
  * deer. h sends nothing. Up and Enter send harvest for that cell.
@@ -4312,7 +4337,7 @@ static void test_play(int kind)
 		finished = 1;
 		check(cap.status == 0, "play delta exits 0");
 		check(strstr(cap.err, "client: view failed\n") == NULL, "play delta stays up");
-		check(strstr(cap.out, "   h      \n") == NULL, "play delta leaves the player");
+		check(strstr(cap.out, ",,,h,,,,,,\n") == NULL, "play delta leaves the player");
 		goto done;
 	}
 	if (kind == 22) {
@@ -4814,7 +4839,7 @@ static void test_play(int kind)
 		char grid[256];
 		char hall_grid[256];
 		char *hall_row;
-		uint8_t said[sizeof(struct proto_frame) + sizeof(struct proto_view_say)];
+		uint8_t said[sizeof(struct proto_frame) + sizeof(struct proto_chat) + PROTO_CHAT_MAX];
 		size_t said_n = 0;
 		size_t gn;
 		int y;
@@ -4841,7 +4866,7 @@ static void test_play(int kind)
 			char glyphs[10];
 			int i;
 
-			memset(glyphs, ' ', sizeof glyphs);
+			memset(glyphs, ',', sizeof glyphs);
 			if (y == 0) {
 				glyphs[0] = '~';
 				glyphs[1] = 'h';
@@ -4921,17 +4946,57 @@ static void test_play(int kind)
 			check(0, "play ruleset5 deposit redraw");
 			goto done;
 		}
-		write_say_frame(game_fd, 42, "test2", "hello");
+		write_chat_frame(game_fd, 42, PROTO_CHAT_WORLD, 0, "Ada", "hello");
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
-			check(0, "play ruleset5 say");
+			check(0, "play ruleset5 chat");
 			goto done;
 		}
-		if (write_fd_all(master, "\nhi\n") != 0 ||
-		    read_some(game_fd, said, sizeof said, &said_n) != 0) {
-			check(0, "play ruleset5 say send");
+		if (write_fd_all(master, "\nhello\n") != 0 ||
+		    read_some(game_fd, said,
+			      sizeof(struct proto_frame) + sizeof(struct proto_chat) + 5,
+			      &said_n) != 0) {
+			check(0, "play ruleset5 world send");
 			goto done;
 		}
-		check_say(said, said_n, "bob", "hi");
+		check_chat(said, said_n, account, PROTO_CHAT_WORLD, 0, "hello", "bob", NULL);
+		if (write_fd_all(master, "\n/team go\n") != 0 ||
+		    read_some(game_fd, said,
+			      sizeof(struct proto_frame) + sizeof(struct proto_chat) + 2,
+			      &said_n) != 0) {
+			check(0, "play ruleset5 team send");
+			goto done;
+		}
+		check_chat(said, said_n, account, PROTO_CHAT_TEAM, 0, "go", "bob", NULL);
+		if (write_fd_all(master, "\nagain\n") != 0 ||
+		    read_some(game_fd, said,
+			      sizeof(struct proto_frame) + sizeof(struct proto_chat) + 5,
+			      &said_n) != 0) {
+			check(0, "play ruleset5 team again");
+			goto done;
+		}
+		check_chat(said, said_n, account, PROTO_CHAT_TEAM, 0, "again", "bob", NULL);
+		if (write_fd_all(master, "\n/whisper bob hi\n") != 0 ||
+		    read_some(game_fd, said,
+			      sizeof(struct proto_frame) + sizeof(struct proto_chat) + 2,
+			      &said_n) != 0) {
+			check(0, "play ruleset5 whisper");
+			goto done;
+		}
+		check_chat(said, said_n, account, PROTO_CHAT_WHISPER, 0, "hi", "bob", "bob");
+		if (write_fd_all(master, "/world hi\n") != 0 ||
+		    read_some(game_fd, said,
+			      sizeof(struct proto_frame) + sizeof(struct proto_chat) + 2,
+			      &said_n) != 0) {
+			check(0, "play ruleset5 slash world");
+			goto done;
+		}
+		check_chat(said, said_n, account, PROTO_CHAT_WORLD, 0, "hi", "bob", NULL);
+		if (write_fd_all(master, "/nope\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play ruleset5 unknown slash");
+			goto done;
+		}
 		if (write_fd_all(master, "q\n") != 0) {
 			check(0, "play ruleset5 quit");
 			goto done;
@@ -4995,12 +5060,23 @@ static void test_play(int kind)
 			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
 			     "deposit ok\nharvest full\ndeposit not afforded\n"
-			     "test2: hello\n"
+			     "Ada: hello\n"
+			     "cargo:\n"
+			     "  meat kind 11 qty 1 id 1000\n"
+			     "> hide kind 12 qty 1 id 1001\n"
+			     "\ntick 10\n%s"
+			     "affordances\n"
+			     "b meat (2,0)\n"
+			     "b hide (2,0)\n"
+			     "results\nA rejected water\nharvest ok\n"
+			     "deposit ok\nharvest full\ndeposit not afforded\n"
+			     "Ada: hello\n"
+			     "unknown slash command\n"
 			     "cargo:\n"
 			     "  meat kind 11 qty 1 id 1000\n"
 			     "> hide kind 12 qty 1 id 1001\n"
 			     "end program\n",
-			     grid, grid, hall_grid, hall_grid, hall_grid, hall_grid) >= (int)sizeof transcript)
+			     grid, grid, hall_grid, hall_grid, hall_grid, hall_grid, hall_grid) >= (int)sizeof transcript)
 			check(0, "play ruleset5 transcript fits");
 		check(cap.status == 0, "play ruleset5 exits 0");
 		check_transcript(&cap, transcript, "play ruleset5 transcript");
