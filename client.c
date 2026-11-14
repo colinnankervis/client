@@ -20,10 +20,14 @@
  * F1 sets the trace mode and F2 sets the trace target.
  * Pause and unpause stay in the Affordances pane unless the snapshot
  * sets PROTO_VIEW_PAUSE_GM, which puts them on the game-master list.
- * Enter, from SAY in client.conf, edits a line on the > prompt. The
- * result pane shows the name on the say frame. This client sends
- * the HELLO display name when that name is 1 to 20 letters or
- * digits, and otherwise the typed username. The top bar shows
+ * Enter, from SAY in client.conf, edits a line on the > prompt.
+ * The / key opens that same line with / already entered.
+ * A slash command sets the chat scope. The scope starts as world.
+ * Any other slash line notes "unknown slash command" and is not sent.
+ * A bare line sends to that scope as PROTO_VIEW_CHAT. The result
+ * pane shows an incoming line as the sender's display name.
+ * The GM key edits a line on the : prompt.
+ * The top bar shows
  * the HELLO display name when the daemon sent one, and otherwise
  * that username. Health, thirst, and hunger come from
  * this account's object when agent_mark is 1.
@@ -1632,25 +1636,41 @@ static void note_result(struct view_image *view, const struct proto_view_result 
 	push_result(view, &kept);
 }
 
-static void note_say(struct view_image *view, const struct proto_view_say *row)
+static int chat_name_ok(const char *text, uint8_t n)
+{
+	uint8_t i;
+
+	if (text == NULL || n == 0 || n > PROTO_USERNAME_MAX)
+		return 0;
+	if (!((text[0] >= 'A' && text[0] <= 'Z') || (text[0] >= 'a' && text[0] <= 'z')))
+		return 0;
+	for (i = 1; i < n; i++) {
+		char c = text[i];
+
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '_')
+			continue;
+		return 0;
+	}
+	return 1;
+}
+
+static void note_chat(struct view_image *view, const struct proto_chat *row, const uint8_t *text)
 {
 	struct view_result kept;
 	uint16_t n;
 
-	if (row->account_id == 0)
+	if (row->from_account == 0 || row->text_len == 0 || text == NULL)
 		return;
 	memset(&kept, 0, sizeof kept);
-	kept.say_account = row->account_id;
+	kept.say_account = row->from_account;
 	n = row->text_len;
-	if (n > PROTO_SAY_MAX)
-		n = PROTO_SAY_MAX;
-	memcpy(kept.say_text, row->text, n);
+	if (n > PROTO_CHAT_MAX)
+		n = PROTO_CHAT_MAX;
+	memcpy(kept.say_text, text, n);
 	kept.say_text[n] = '\0';
-	n = row->name_len;
-	if (n > PROTO_SAY_NAME_MAX)
-		n = PROTO_SAY_NAME_MAX;
-	memcpy(kept.say_name, row->name, n);
-	kept.say_name[n] = '\0';
+	if (chat_name_ok(row->name, row->name_len))
+		memcpy(kept.say_name, row->name, row->name_len);
 	push_result(view, &kept);
 }
 
@@ -2354,7 +2374,6 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 	struct proto_view_snapshot snap;
 	struct proto_view_rejection rej;
 	struct proto_view_result result;
-	struct proto_view_say said;
 
 	memset(&frame, 0, sizeof frame);
 	if (view_read(fd, &frame, sizeof frame) != 0)
@@ -2403,11 +2422,33 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 		note_result(view, &result);
 		return 3;
 	}
-	if (frame.type == PROTO_VIEW_SAY && frame.nbytes == sizeof said) {
-		memset(&said, 0, sizeof said);
-		if (view_read(fd, &said, sizeof said) != 0)
+	if (frame.type == (uint16_t)PROTO_VIEW_CHAT) {
+		uint8_t raw[sizeof(struct proto_chat) + PROTO_CHAT_MAX];
+		struct proto_chat chat;
+		uint16_t i;
+
+		if (frame.nbytes < sizeof chat || frame.nbytes > sizeof raw ||
+		    view_read(fd, raw, frame.nbytes) != 0)
 			return -1;
-		note_say(view, &said);
+		memcpy(&chat, raw, sizeof chat);
+		if (chat.reserved1 != 0 || chat.reserved2 != 0 ||
+		    chat.name_len > PROTO_USERNAME_MAX ||
+		    chat.target_len > PROTO_USERNAME_MAX ||
+		    (uint32_t)sizeof chat + (uint32_t)chat.text_len != frame.nbytes)
+			return -1;
+		for (i = 0; i < sizeof chat.reserved0; i++) {
+			if (chat.reserved0[i] != 0)
+				return -1;
+		}
+		for (i = chat.name_len; i < sizeof chat.name; i++) {
+			if (chat.name[i] != '\0')
+				return -1;
+		}
+		for (i = chat.target_len; i < sizeof chat.target_name; i++) {
+			if (chat.target_name[i] != '\0')
+				return -1;
+		}
+		note_chat(view, &chat, raw + sizeof chat);
 		return 3;
 	}
 	if (frame.type == (uint16_t)PROTO_VIEW_TEXT &&
@@ -2654,61 +2695,58 @@ static int send_heartbeat(int fd)
 	return send_all(fd, &frame, sizeof frame);
 }
 
-/* The say field is 1 to 20 letters or digits. A profile name can
- * be longer and can contain an underscore, and those stay off
- * this frame.
+/* The bytes after proto_chat are the text. They are not padded.
+ * target stays 0. Communication fills a whisper account from target_name.
  */
-static int say_name_ok(const char *name)
-{
-	size_t i;
-	size_t n;
-
-	if (name == NULL)
-		return 0;
-	n = strlen(name);
-	if (n == 0 || n > PROTO_SAY_NAME_MAX)
-		return 0;
-	for (i = 0; i < n; i++) {
-		unsigned char c = (unsigned char)name[i];
-
-		if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-		      (c >= '0' && c <= '9')))
-			return 0;
-	}
-	return 1;
-}
-
-/* account_id stays 0. The daemon writes the authenticated account.
- * name is the in-game name. Tails past the lengths stay 0.
- */
-static int send_say(int fd, const char *name, const char *text, uint16_t text_len)
+static int send_chat(int fd, uint64_t from, uint8_t scope, const char *name,
+		     const char *target_name, const char *text, uint16_t text_len)
 {
 	struct proto_frame frame;
-	struct proto_view_say body;
-	uint8_t msg[sizeof frame + sizeof body];
-	size_t name_n;
+	struct proto_chat body;
+	uint8_t msg[sizeof frame + sizeof body + PROTO_CHAT_MAX];
+	size_t name_n = 0;
+	size_t target_n = 0;
 
-	if (text == NULL || name == NULL || text_len == 0 || text_len > PROTO_SAY_MAX)
+	if (text == NULL || text_len == 0 || text_len > PROTO_CHAT_MAX)
 		return -1;
-	name_n = strlen(name);
-	if (name_n == 0 || name_n > PROTO_SAY_NAME_MAX)
+	if (scope != PROTO_CHAT_TEAM && scope != PROTO_CHAT_WORLD &&
+	    scope != PROTO_CHAT_WHISPER)
 		return -1;
+	if (name != NULL)
+		name_n = strlen(name);
+	if (name_n > PROTO_USERNAME_MAX ||
+	    (name_n > 0 && !chat_name_ok(name, (uint8_t)name_n)))
+		return -1;
+	if (scope == PROTO_CHAT_WHISPER) {
+		if (target_name == NULL)
+			return -1;
+		target_n = strlen(target_name);
+		if (target_n > PROTO_USERNAME_MAX ||
+		    !chat_name_ok(target_name, (uint8_t)target_n))
+			return -1;
+	}
 	memset(&frame, 0, sizeof frame);
 	memset(&body, 0, sizeof body);
 	memset(msg, 0, sizeof msg);
 	frame.magic = PROTO_VIEW_MAGIC;
 	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
-	frame.type = PROTO_VIEW_SAY;
-	frame.nbytes = (uint32_t)sizeof body;
+	frame.type = (uint16_t)PROTO_VIEW_CHAT;
+	frame.nbytes = (uint32_t)sizeof body + text_len;
 	frame.reserved = 0;
-	body.account_id = 0;
+	body.from_account = from;
+	body.scope = scope;
+	body.target = 0;
 	body.text_len = text_len;
-	body.name_len = (uint16_t)name_n;
-	memcpy(body.text, text, text_len);
-	memcpy(body.name, name, name_n);
+	body.name_len = (uint8_t)name_n;
+	if (name_n > 0)
+		memcpy(body.name, name, name_n);
+	body.target_len = (uint8_t)target_n;
+	if (target_n > 0)
+		memcpy(body.target_name, target_name, target_n);
 	memcpy(msg, &frame, sizeof frame);
 	memcpy(msg + sizeof frame, &body, sizeof body);
-	return send_all(fd, msg, sizeof msg);
+	memcpy(msg + sizeof frame + sizeof body, text, text_len);
+	return send_all(fd, msg, sizeof frame + sizeof body + text_len);
 }
 
 static int send_gm(int fd, const struct proto_gm_admin *body)
@@ -3484,9 +3522,15 @@ struct play_state {
 	int arg_digits;
 	int saying;
 	int say_len;
-	char say_text[PROTO_SAY_MAX + 1];
-	char say_q[SAY_QCAP][PROTO_SAY_MAX];
-	uint16_t say_qlen[SAY_QCAP];
+	char say_text[PROTO_CHAT_MAX + 1];
+	uint8_t chat_scope;
+	char chat_target_name[PROTO_USERNAME_MAX + 1u];
+	struct {
+		uint8_t scope;
+		char target_name[PROTO_USERNAME_MAX + 1u];
+		uint16_t len;
+		char text[PROTO_CHAT_MAX];
+	} chat_q[SAY_QCAP];
 	int say_qh;
 	int say_qt;
 	int say_qn;
@@ -3646,7 +3690,7 @@ static const char *result_label(uint16_t code)
 static void format_result(char *dst, size_t cap, const struct view_result *row)
 {
 	char idbuf[32];
-	char who[PROTO_SAY_NAME_MAX + 1];
+	char who[PROTO_USERNAME_MAX + 1];
 	const char *action;
 	const char *word;
 	int n;
@@ -4025,7 +4069,8 @@ static void print_hold_text(struct play_state *st, const char *text, uint32_t n,
 static void draw_curses(const struct play_state *st,
 			const struct view_image *view, const char *status,
 			uint64_t selected, int cursor_live, int entry,
-			int32_t cursor_x, int32_t cursor_y, const char *prompt)
+			int32_t cursor_x, int32_t cursor_y, const char *prompt,
+			int gm_line)
 {
 	char image[65536];
 	char top[192];
@@ -4145,7 +4190,7 @@ static void draw_curses(const struct play_state *st,
 	if (lines > 1) {
 		mvhline(lines - 1, 0, ' ', cols);
 		if (entry) {
-			mvaddnstr(lines - 1, 0, ">", cols);
+			mvaddnstr(lines - 1, 0, gm_line ? ":" : ">", cols);
 			if (prompt != NULL && prompt[0] != '\0' && cols > 2)
 				mvaddnstr(lines - 1, 2, prompt, cols - 2);
 		} else if (status != NULL && status[0] != '\0') {
@@ -4377,6 +4422,7 @@ static void *display_main(void *arg)
 	uint16_t arg_action = 0;
 	int arg_digits = 0;
 	int saying = 0;
+	int gming = 0;
 	int cursor_live = 0;
 	int32_t cursor_x = 0;
 	int32_t cursor_y = 0;
@@ -4438,7 +4484,8 @@ static void *display_main(void *arg)
 		arg_action = st->arg_action;
 		arg_value = st->arg_value;
 		arg_digits = st->arg_digits;
-		saying = st->saying || st->gming;
+		saying = st->saying;
+		gming = st->gming;
 		memcpy(say_text, st->say_text, sizeof say_text);
 		memcpy(status, st->status, sizeof status);
 		hold = st->hold;
@@ -4456,7 +4503,7 @@ static void *display_main(void *arg)
 		}
 		pthread_mutex_unlock(&st->mu);
 		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits,
-			      saying, say_text);
+			      saying || gming, say_text);
 		if (suspend) {
 			display_suspend(st, curses_up);
 			if (atomic_load(&st->stop) != STOP_NONE)
@@ -4476,8 +4523,8 @@ static void *display_main(void *arg)
 				draw_belief(st, &snap, map_x, map_y);
 			else
 				draw_curses(st, &snap, status, selected, cursor_live,
-					    saying || arg_action != 0, cursor_x, cursor_y,
-					    prompt);
+					    saying || gming || arg_action != 0, cursor_x,
+					    cursor_y, prompt, gming);
 		} else if (!curses_up && do_draw) {
 			if (hold)
 				print_hold_text(st, hold_text, hold_len, seen);
@@ -4505,7 +4552,8 @@ static void *display_main(void *arg)
 		arg_action = st->arg_action;
 		arg_value = st->arg_value;
 		arg_digits = st->arg_digits;
-		saying = st->saying || st->gming;
+		saying = st->saying;
+		gming = st->gming;
 		memcpy(say_text, st->say_text, sizeof say_text);
 		memcpy(status, st->status, sizeof status);
 		hold = st->hold;
@@ -4520,7 +4568,7 @@ static void *display_main(void *arg)
 		seen = st->tick;
 		pthread_mutex_unlock(&st->mu);
 		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits,
-			      saying, say_text);
+			      saying || gming, say_text);
 		if (curses_up) {
 			if (hold)
 				draw_hold(hold_text, hold_len);
@@ -4528,8 +4576,8 @@ static void *display_main(void *arg)
 				draw_belief(st, &snap, map_x, map_y);
 			else
 				draw_curses(st, &snap, status, selected, cursor_live,
-					    saying || arg_action != 0, cursor_x, cursor_y,
-					    prompt);
+					    saying || gming || arg_action != 0, cursor_x,
+					    cursor_y, prompt, gming);
 		} else {
 			if (hold)
 				print_hold_text(st, hold_text, hold_len, seen);
@@ -4562,15 +4610,122 @@ static int queue_action(struct play_state *st, uint16_t id, uint64_t typed)
 	return 1;
 }
 
-/* The caller holds st->mu. A full queue drops the line.
+/* 1 when line is /team, /world, or /whisper. *rest is the
+ * bytes after the command word and its one separating space.
+ */
+static int slash_scope(const char *line, uint8_t *scope, const char **rest)
+{
+	static const struct {
+		const char *word;
+		uint8_t scope;
+	} words[] = {
+		{"team", PROTO_CHAT_TEAM},
+		{"world", PROTO_CHAT_WORLD},
+		{"whisper", PROTO_CHAT_WHISPER},
+	};
+	uint8_t i;
+
+	if (line == NULL || line[0] != '/')
+		return 0;
+	line++;
+	for (i = 0; i < 3; i++) {
+		size_t n = strlen(words[i].word);
+
+		if (strncmp(line, words[i].word, n) != 0)
+			continue;
+		if (line[n] == '\0') {
+			*scope = words[i].scope;
+			*rest = line + n;
+			return 1;
+		}
+		if (line[n] == ' ') {
+			*scope = words[i].scope;
+			*rest = line + n + 1;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static const char *skip_spaces(const char *text)
+{
+	if (text == NULL)
+		return "";
+	while (*text == ' ')
+		text++;
+	return text;
+}
+
+/* The caller holds st->mu. A known slash command sets the scope.
+ * An empty message queues nothing. A full queue drops the line.
+ * Any other line that starts with / is a local note.
  */
 static int queue_say(struct play_state *st)
 {
-	if (st->say_qn >= SAY_QCAP || st->say_len <= 0 ||
-	    st->say_len > (int)PROTO_SAY_MAX)
+	uint8_t scope = 0;
+	const char *rest = NULL;
+	const char *text;
+	size_t n;
+
+	if (st->say_len <= 0 || st->say_len > (int)PROTO_CHAT_MAX)
 		return 0;
-	memcpy(st->say_q[st->say_qt], st->say_text, (size_t)st->say_len);
-	st->say_qlen[st->say_qt] = (uint16_t)st->say_len;
+	if (st->say_text[0] == '/' && !slash_scope(st->say_text, &scope, &rest)) {
+		note_gm_line(&st->shown, "unknown slash command");
+		st->tick++;
+		pthread_cond_broadcast(&st->cv);
+		return 0;
+	}
+	if (slash_scope(st->say_text, &scope, &rest)) {
+		rest = skip_spaces(rest);
+		if (scope == PROTO_CHAT_WHISPER) {
+			const char *sp;
+			char name[PROTO_USERNAME_MAX + 1u];
+			size_t name_n;
+
+			if (rest[0] == '\0')
+				return 0;
+			sp = strchr(rest, ' ');
+			name_n = sp == NULL ? strlen(rest) : (size_t)(sp - rest);
+			while (name_n > 0 && rest[name_n - 1] == ' ')
+				name_n--;
+			if (name_n == 0 || name_n > PROTO_USERNAME_MAX)
+				return 0;
+			memcpy(name, rest, name_n);
+			name[name_n] = '\0';
+			if (!chat_name_ok(name, (uint8_t)name_n))
+				return 0;
+			st->chat_scope = PROTO_CHAT_WHISPER;
+			memset(st->chat_target_name, 0, sizeof st->chat_target_name);
+			memcpy(st->chat_target_name, name, name_n);
+			if (sp == NULL)
+				return 0;
+			text = skip_spaces(sp + 1);
+			if (text[0] == '\0')
+				return 0;
+		} else {
+			st->chat_scope = scope;
+			memset(st->chat_target_name, 0, sizeof st->chat_target_name);
+			if (rest[0] == '\0')
+				return 0;
+			text = rest;
+		}
+	} else {
+		if (st->chat_scope == PROTO_CHAT_WHISPER && st->chat_target_name[0] == '\0')
+			return 0;
+		text = st->say_text;
+	}
+	if (st->say_qn >= SAY_QCAP)
+		return 0;
+	n = strlen(text);
+	if (n == 0 || n > PROTO_CHAT_MAX)
+		return 0;
+	memset(&st->chat_q[st->say_qt], 0, sizeof st->chat_q[st->say_qt]);
+	st->chat_q[st->say_qt].scope = st->chat_scope;
+	if (st->chat_scope == PROTO_CHAT_WHISPER)
+		memcpy(st->chat_q[st->say_qt].target_name, st->chat_target_name,
+		       sizeof st->chat_q[st->say_qt].target_name);
+	st->chat_q[st->say_qt].len = (uint16_t)n;
+	memcpy(st->chat_q[st->say_qt].text, text, n);
 	st->say_qt = (st->say_qt + 1) % SAY_QCAP;
 	st->say_qn++;
 	return 1;
@@ -5392,9 +5547,10 @@ static int take_press(struct play_state *st, unsigned char c, unsigned char *byt
 
 /* 1 the thread should leave. 0 keep reading. The quit key replaces
  * a failure already stored, so a quit typed as the peer closes
- * still exits 0. SAY edits a line on the prompt. Esc cancels it.
- * Enter sends it when the line is not empty. The quit key is a
- * character while that line is open.
+ * still exits 0. SAY edits a line on the > prompt. / opens that
+ * line with / already entered. The GM key edits a line on the :
+ * prompt. Esc cancels it. Enter sends it when the line is not
+ * empty. The quit key is a character while that line is open.
  *
  * A scan hold sits in front of the say line, the GM line, and
  * key dispatch. The next completed press clears it and is not
@@ -5470,7 +5626,7 @@ static int handle_byte(struct play_state *st, unsigned char c)
 			pthread_mutex_unlock(&st->mu);
 			return 0;
 		}
-		if (c >= 0x20 && c <= 0x7e && st->say_len < (int)PROTO_SAY_MAX) {
+		if (c >= 0x20 && c <= 0x7e && st->say_len < (int)PROTO_CHAT_MAX) {
 			st->say_text[st->say_len++] = (char)c;
 			st->say_text[st->say_len] = '\0';
 			touch_prompt(st);
@@ -5626,6 +5782,21 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		touch_prompt(st);
 		pthread_mutex_unlock(&st->mu);
 		return 0;
+	}
+	if (st->arg_action == 0 && code == 0 && byte == '/') {
+		uint16_t slash_id = 0;
+
+		if (!action_for_press(st->rules, byte, code, &slash_id)) {
+			drop_wait(st);
+			st->saying = 1;
+			st->gming = 0;
+			st->say_len = 1;
+			st->say_text[0] = '/';
+			st->say_text[1] = '\0';
+			touch_prompt(st);
+			pthread_mutex_unlock(&st->mu);
+			return 0;
+		}
 	}
 	if (code == 0 && byte == 'm') {
 		if (st->belief != NULL && belief_cache_ready(st->belief)) {
@@ -6153,27 +6324,35 @@ static void *network_main(void *arg)
 			continue;
 		}
 		{
-			char said[PROTO_SAY_MAX];
+			uint8_t scope = 0;
+			char said[PROTO_CHAT_MAX];
+			char who[PROTO_USERNAME_MAX + 1u];
+			char to[PROTO_USERNAME_MAX + 1u];
 			uint16_t said_n = 0;
 			int have_say = 0;
 
+			memset(who, 0, sizeof who);
+			memset(to, 0, sizeof to);
 			pthread_mutex_lock(&st->mu);
 			if (st->say_qn > 0) {
-				said_n = st->say_qlen[st->say_qh];
-				if (said_n > PROTO_SAY_MAX)
-					said_n = PROTO_SAY_MAX;
-				memcpy(said, st->say_q[st->say_qh], said_n);
+				scope = st->chat_q[st->say_qh].scope;
+				said_n = st->chat_q[st->say_qh].len;
+				if (said_n > PROTO_CHAT_MAX)
+					said_n = PROTO_CHAT_MAX;
+				memcpy(said, st->chat_q[st->say_qh].text, said_n);
+				memcpy(to, st->chat_q[st->say_qh].target_name, sizeof to);
+				to[PROTO_USERNAME_MAX] = '\0';
+				if (st->display_name[0] != '\0')
+					snprintf(who, sizeof who, "%s", st->display_name);
+				else
+					snprintf(who, sizeof who, "%s", st->username);
 				st->say_qh = (st->say_qh + 1) % SAY_QCAP;
 				st->say_qn--;
 				have_say = 1;
 			}
 			pthread_mutex_unlock(&st->mu);
 			if (have_say) {
-				const char *who = st->username;
-
-				if (say_name_ok(st->display_name))
-					who = st->display_name;
-				if (send_say(st->fd, who, said, said_n) != 0) {
+				if (send_chat(st->fd, st->account, scope, who, to, said, said_n) != 0) {
 					request_stop(st, STOP_FAIL);
 					break;
 				}
@@ -6454,6 +6633,7 @@ static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_un
 	st->fd = *fd_io;
 	st->fd_owner = fd_io;
 	st->account = account;
+	st->chat_scope = PROTO_CHAT_WORLD;
 	st->expires_unix = expires_unix;
 	st->shown = *view;
 	st->rules = rules;

@@ -445,8 +445,8 @@ The map is the 10 by 10 grid from `rulesets/ruleset5/ruleset5.c`. Row numbers
 and the column axis are not drawn. Terrain comes
 from `proto_map_cell.material_id`, which is `terrain_id` on this
 ruleset. The five terrain types stay distinct: water, coast,
-plains, forest, and mountain. Water draws `~` and mountain
-draws `^`. Coast, plains, and forest draw a space for now.
+plains, forest, and mountain. Water draws `~`, coast draws `.`,
+plains draws `,`, forest draws `;`, and mountain draws `^`.
 Entities cover the terrain. Designation 10 is
 `&`. Designation 20 is `#`. Designation 11 is `{`.
 A player's letter is fixed by account id. Account 1 is `a` and
@@ -498,10 +498,11 @@ rejected for water or mountain reads `rejected water` or
 `rejected mountain`. The client does not step the glyph. The
 next snapshot is what moves it. Admission `REJECT` is still the
 `command refused` note on the bottom row, with no chevron. It is
-not a line in this block. The `>` on that row is drawn only while
-say is open, while the GM line is open, or while trace or target
-is collecting digits. The row
-stays reserved when the chevron is off.
+not a line in this block. The `>` on that row is drawn while
+say is open, or while trace or target is collecting digits.
+The GM line draws `:` there instead. The `/` key opens the say
+line with `/` already entered. The row
+stays reserved when the mark is off.
 
 Kick, destroy, create, and terrain leave that pane. On the curses
 screen they are their own list, each line flush to the right edge,
