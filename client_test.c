@@ -994,6 +994,77 @@ static void write_chat_frame(int fd, uint64_t account, uint8_t scope, uint64_t t
 		       (uint32_t)(sizeof body + n));
 }
 
+static void check_desire(const uint8_t *msg, size_t n, uint64_t from, uint64_t actor,
+			 uint8_t compulsion, const char *token, const char *goal,
+			 const char *sym)
+{
+	struct proto_frame frame;
+	struct proto_desire_view view;
+	const uint8_t *bytes = NULL;
+	uint16_t len = 0;
+	size_t token_n;
+	size_t goal_n;
+	size_t sym_n;
+
+	token_n = strlen(token);
+	goal_n = strlen(goal);
+	sym_n = sym == NULL ? 0 : strlen(sym);
+	check(n >= sizeof frame, "desire frame");
+	if (n < sizeof frame)
+		return;
+	memcpy(&frame, msg, sizeof frame);
+	check(frame.magic == PROTO_VIEW_MAGIC, "desire magic");
+	check(frame.version == (uint16_t)PROTO_LAYOUT_VERSION, "desire version");
+	check(frame.type == (uint16_t)PROTO_VIEW_DESIRE, "desire type");
+	check(frame.reserved == 0, "desire reserved");
+	check(n == sizeof frame + frame.nbytes, "desire length");
+	check(proto_desire_open(msg + sizeof frame, frame.nbytes, &view) == 1, "desire open");
+	check(view.from_account == from, "desire account");
+	check(view.to_actor_id == actor, "desire actor");
+	check(view.compulsion == compulsion, "desire compulsion");
+	check(view.token_len == token_n && memcmp(view.token, token, token_n) == 0, "desire token");
+	check(view.goal_len == goal_n && memcmp(view.goal, goal, goal_n) == 0, "desire goal");
+	if (sym == NULL) {
+		check(view.constraint_n == 0, "desire constraints");
+		return;
+	}
+	check(view.constraint_n == 1, "desire constraints");
+	check(proto_desire_symbol(&view, 0, &bytes, &len) == 1, "desire symbol");
+	check(len == sym_n && bytes != NULL && memcmp(bytes, sym, sym_n) == 0, "desire symbol bytes");
+}
+
+static void write_inspect_frame(int fd, uint64_t actor, uint64_t account, uint8_t kind,
+				const void *token, uint16_t token_len, const void *body,
+				uint16_t body_len)
+{
+	uint8_t raw[64];
+	uint32_t n = 0;
+
+	if ((uint32_t)token_len + (uint32_t)body_len + 21u > sizeof raw) {
+		check(0, "inspect fits");
+		return;
+	}
+	memset(raw, 0, sizeof raw);
+	memcpy(raw + n, &actor, 8);
+	n += 8;
+	memcpy(raw + n, &account, 8);
+	n += 8;
+	raw[n++] = kind;
+	memcpy(raw + n, &token_len, 2);
+	n += 2;
+	if (token_len > 0 && token != NULL) {
+		memcpy(raw + n, token, token_len);
+		n += token_len;
+	}
+	memcpy(raw + n, &body_len, 2);
+	n += 2;
+	if (body_len > 0 && body != NULL) {
+		memcpy(raw + n, body, body_len);
+		n += body_len;
+	}
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_INSPECT, PROTO_VIEW_MAGIC, raw, n);
+}
+
 static void fill_plains(uint32_t terrain[10][10])
 {
 	int x;
@@ -3894,6 +3965,10 @@ static int take_request_full(int fd, const char *what)
  * and h sends harvest for the deer.
  * 28 replaces the deer with the name deer, then removes it.
  * The harvest label follows the name and drops it with the object.
+ * 33 is a game master. :desire with compulsion 9 notes
+ * "bad gm command" and sends nothing. :desire 1001 2 go harvest near
+ * sends PROTO_VIEW_DESIRE for actor 1001. A kind-9 inspect is
+ * consumed. The next inspect is "inspect 1 go b.y".
  */
 static void test_play(int kind)
 {
@@ -4092,7 +4167,7 @@ static void test_play(int kind)
 	check_login_frame(msg, n, key);
 	if (kind == 9)
 		write_hello_named(game_fd, account, game, "bob");
-	else if (kind == 20)
+	else if (kind == 20 || kind == 33)
 		write_hello_kind(game_fd, account, game, 0,
 				 (uint16_t)PROTO_ACCOUNT_GAME_MASTER);
 	else
@@ -4136,7 +4211,7 @@ static void test_play(int kind)
 		ids[1] = (uint16_t)PROTO_ACTION_TRACE_TARGET;
 		write_ruleset5(game_fd, 1, 1, terrain, objs, 1, ids, 2, NULL, NULL, 0,
 			       NULL, 0, (uint32_t)PROTO_VIEW_PAUSED);
-	} else if (kind == 20) {
+	} else if (kind == 20 || kind == 33) {
 		uint16_t ids[1];
 
 		ids[0] = (uint16_t)PROTO_ACTION_W;
@@ -4827,6 +4902,72 @@ static void test_play(int kind)
 		finished = 1;
 		check(cap.status == 0, "play edit exits 0");
 		check(strstr(cap.err, "client: view failed\n") == NULL, "play edit stays up");
+		goto done;
+	}
+	if (kind == 33) {
+		int prompts;
+		uint8_t said[sizeof(struct proto_frame) + 256];
+		struct proto_frame frame;
+		size_t said_n = 0;
+		uint8_t body[3];
+
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play desire settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":desire 1001 9 go harvest\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play desire refused");
+			goto done;
+		}
+		if (write_fd_all(master, ":desire 1001 2 go harvest near\n") != 0 ||
+		    read_some(game_fd, said, sizeof frame, &said_n) != 0) {
+			check(0, "play desire send");
+			goto done;
+		}
+		memcpy(&frame, said, sizeof frame);
+		if (frame.nbytes > sizeof said - sizeof frame ||
+		    read_some(game_fd, said + sizeof frame, frame.nbytes, &said_n) != 0) {
+			check(0, "play desire payload");
+			goto done;
+		}
+		check_desire(said, sizeof frame + frame.nbytes, account, 1001, 2, "go",
+			     "harvest", "near");
+		if (!stayed_quiet(game_fd, 120)) {
+			check(0, "play desire one frame");
+			goto done;
+		}
+		body[0] = 'b';
+		body[1] = 0x01;
+		body[2] = 'y';
+		write_inspect_frame(game_fd, 1001, account, 9, NULL, 0, NULL, 0);
+		write_inspect_frame(game_fd, 1001, account, 1, "go", 2, body, 3);
+		prompts = count_of(cap.err, "> ");
+		if (wait_marks(child.err_fd, master, &cap, prompts + 1) != 0) {
+			check(0, "play inspect");
+			goto done;
+		}
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play desire quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play desire client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play desire closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play desire child");
+		finished = 1;
+		check(cap.status == 0, "play desire exits 0");
+		check(strstr(cap.out, "bad gm command\n") != NULL, "play desire bad line");
+		check(strstr(cap.out, "inspect 1 go b.y\n") != NULL, "play inspect line");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play desire stays up");
 		goto done;
 	}
 	if (kind == 9) {
@@ -5967,6 +6108,7 @@ int main(int argc, char **argv)
 	test_play(30);
 	test_play(31);
 	test_play(32);
+	test_play(33);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

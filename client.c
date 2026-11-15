@@ -27,6 +27,9 @@
  * A bare line sends to that scope as PROTO_VIEW_CHAT. The result
  * pane shows an incoming line as the sender's display name.
  * The GM key edits a line on the : prompt.
+ * desire <actor> <compulsion> <token> <goal> [constraint ...]
+ * on that line sends PROTO_VIEW_DESIRE and does not wait.
+ * An inbound PROTO_VIEW_INSPECT is a result line.
  * The top bar shows
  * the HELLO display name when the daemon sent one, and otherwise
  * that username. Health, thirst, and hunger come from
@@ -1714,6 +1717,53 @@ static void note_gm_text(struct view_image *view, const uint8_t *text, uint16_t 
 	}
 }
 
+/* A byte outside 0x20..0x7e is a dot. The pane keeps PROTO_SAY_MAX. */
+static void append_show(char *dst, size_t cap, size_t *used, const uint8_t *bytes,
+			uint16_t len)
+{
+	uint16_t i;
+
+	for (i = 0; i < len; i++) {
+		unsigned char c;
+
+		if (*used + 1 >= cap)
+			return;
+		c = bytes == NULL ? (unsigned char)'.' : bytes[i];
+		if (c < 0x20u || c > 0x7eu)
+			c = (unsigned char)'.';
+		dst[(*used)++] = (char)c;
+		dst[*used] = '\0';
+	}
+}
+
+/* inspect <kind> <body>, or inspect <kind> <token> <body> when the
+ * token length is not 0.
+ */
+static void note_inspect(struct view_image *view, const struct proto_inspect_view *row)
+{
+	char line[PROTO_SAY_MAX + 1];
+	size_t n;
+	int wrote;
+
+	wrote = snprintf(line, sizeof line, "inspect %u", (unsigned)row->kind);
+	if (wrote < 0)
+		return;
+	n = (size_t)wrote;
+	if (n >= sizeof line)
+		n = sizeof line - 1u;
+	if (row->token_len != 0 && n + 1u < sizeof line) {
+		line[n++] = ' ';
+		line[n] = '\0';
+		append_show(line, sizeof line, &n, row->token, row->token_len);
+	}
+	if (n + 1u < sizeof line) {
+		line[n++] = ' ';
+		line[n] = '\0';
+		append_show(line, sizeof line, &n, row->body, row->body_len);
+	}
+	note_gm_line(view, line);
+}
+
 /* 1 the generation was newer and is now stored. 0 the frame was
  * older or the same and was discarded. -1 is a bad frame.
  */
@@ -2316,8 +2366,8 @@ out:
 }
 
 /* 1 applied a newer snapshot or a matching delta. 2 is REJECT
- * NOT_ALLOWED. 3 stored a RESULT, a SAY, a GM reply, or a scan
- * text and left the map as it was. 4 consumed a delta and left
+ * NOT_ALLOWED. 3 stored a RESULT, a SAY, a GM reply, a scan
+ * text, or an inspect and left the map as it was. 4 consumed a delta and left
  * the map as it was. No base, a mismatch, MORE, or a failed op
  * also asks for a full snapshot. 0 is a snapshot or a matching delta that
  * was not newer, or REJECT BUSY. BUSY leaves the socket up.
@@ -2545,6 +2595,17 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 			return -1;
 		return 4;
 	}
+	if (frame.type == (uint16_t)PROTO_VIEW_INSPECT) {
+		uint8_t *buf = NULL;
+		struct proto_inspect_view opened;
+
+		if (read_payload(fd, frame.nbytes, &buf) != 0)
+			return -1;
+		if (proto_inspect_open(buf, frame.nbytes, &opened))
+			note_inspect(view, &opened);
+		free(buf);
+		return 3;
+	}
 	if (frame.type != PROTO_VIEW_SNAPSHOT || frame.nbytes != sizeof snap)
 		return -1;
 	memset(&snap, 0, sizeof snap);
@@ -2765,6 +2826,32 @@ static int send_gm(int fd, const struct proto_gm_admin *body)
 	memcpy(msg, &frame, sizeof frame);
 	memcpy(msg + sizeof frame, body, sizeof *body);
 	return send_all(fd, msg, sizeof msg);
+}
+
+#define DESIRE_QCAP 4
+#define DESIRE_PAY_MAX 256
+
+/* Public desire record. Communication adds the ring address.
+ * The client does not wait for a reply.
+ */
+static int send_desire(int fd, const uint8_t *payload, uint32_t nbytes)
+{
+	struct proto_frame frame;
+	uint8_t msg[sizeof frame + DESIRE_PAY_MAX];
+
+	if (payload == NULL || nbytes == 0 || nbytes > DESIRE_PAY_MAX ||
+	    !proto_desire_ok(payload, nbytes))
+		return -1;
+	memset(&frame, 0, sizeof frame);
+	memset(msg, 0, sizeof msg);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = (uint16_t)PROTO_VIEW_DESIRE;
+	frame.nbytes = nbytes;
+	frame.reserved = 0;
+	memcpy(msg, &frame, sizeof frame);
+	memcpy(msg + sizeof frame, payload, nbytes);
+	return send_all(fd, msg, sizeof frame + nbytes);
 }
 
 static int gm_name_token(const char *text, uint8_t *dst, uint8_t *len_out)
@@ -3539,6 +3626,13 @@ struct play_state {
 	int gm_qh;
 	int gm_qt;
 	int gm_qn;
+	struct {
+		uint32_t nbytes;
+		uint8_t bytes[DESIRE_PAY_MAX];
+	} desire_q[DESIRE_QCAP];
+	int desire_qh;
+	int desire_qt;
+	int desire_qn;
 	uint64_t selected_id;
 	int hold;
 	uint32_t hold_len;
@@ -5066,6 +5160,113 @@ static void open_place(struct play_state *st, uint16_t action, uint64_t value)
 	pthread_cond_broadcast(&st->cv);
 }
 
+/* Decimal with no leading zero. 0 itself is a number. Message drops it. */
+static int desire_id(const char *text, uint64_t *out)
+{
+	char *end = NULL;
+	unsigned long long n;
+
+	if (text == NULL || text[0] < '0' || text[0] > '9')
+		return -1;
+	if (text[0] == '0' && text[1] != '\0')
+		return -1;
+	errno = 0;
+	n = strtoull(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0')
+		return -1;
+	*out = (uint64_t)n;
+	return 0;
+}
+
+static int put_mem(uint8_t *out, uint32_t cap, uint32_t *n, const void *src, uint32_t len)
+{
+	if (*n > cap || len > cap - *n)
+		return -1;
+	if (len > 0)
+		memcpy(out + *n, src, len);
+	*n += len;
+	return 0;
+}
+
+/* 0 the payload is one desire. 1 the first word is desire and the
+ * line is refused. -1 some other line. Token is one word of 1..64
+ * bytes. Goal is one word. Each later word is one constraint.
+ */
+static int parse_desire_line(const char *line, uint64_t from, uint8_t *out, uint32_t cap,
+			     uint32_t *nbytes)
+{
+	char buf[PROTO_CHAT_MAX + 1];
+	char *tok[40];
+	char *p;
+	int nt = 0;
+	uint64_t actor = 0;
+	uint8_t compulsion;
+	uint32_t n = 0;
+	uint16_t count;
+	int i;
+	size_t token_n;
+	size_t goal_n;
+
+	if (line == NULL || out == NULL || nbytes == NULL)
+		return -1;
+	snprintf(buf, sizeof buf, "%s", line);
+	p = buf;
+	while (*p == ' ')
+		p++;
+	while (*p != '\0' && nt < 40) {
+		tok[nt++] = p;
+		while (*p != '\0' && *p != ' ')
+			p++;
+		if (*p == ' ') {
+			*p++ = '\0';
+			while (*p == ' ')
+				p++;
+		}
+	}
+	if (nt == 0 || strcmp(tok[0], "desire") != 0)
+		return -1;
+	if (*p != '\0' || nt < 5 || desire_id(tok[1], &actor) != 0)
+		return 1;
+	if (strcmp(tok[2], "0") == 0)
+		compulsion = 0;
+	else if (strcmp(tok[2], "1") == 0)
+		compulsion = 1;
+	else if (strcmp(tok[2], "2") == 0)
+		compulsion = 2;
+	else
+		return 1;
+	token_n = strlen(tok[3]);
+	goal_n = strlen(tok[4]);
+	if (token_n < 1u || token_n > PROTO_DESIRE_TOKEN_MAX || goal_n > 65535u)
+		return 1;
+	count = (uint16_t)(nt - 5);
+	for (i = 5; i < nt; i++) {
+		if (strlen(tok[i]) > 65535u)
+			return 1;
+	}
+	if (put_mem(out, cap, &n, &from, 8) != 0 || put_mem(out, cap, &n, &actor, 8) != 0 ||
+	    n >= cap)
+		return 1;
+	out[n++] = compulsion;
+	if (put_mem(out, cap, &n, &(uint16_t){ (uint16_t)token_n }, 2) != 0 ||
+	    put_mem(out, cap, &n, tok[3], (uint32_t)token_n) != 0 ||
+	    put_mem(out, cap, &n, &(uint16_t){ (uint16_t)goal_n }, 2) != 0 ||
+	    put_mem(out, cap, &n, tok[4], (uint32_t)goal_n) != 0 ||
+	    put_mem(out, cap, &n, &count, 2) != 0)
+		return 1;
+	for (i = 5; i < nt; i++) {
+		uint16_t sym_n = (uint16_t)strlen(tok[i]);
+
+		if (put_mem(out, cap, &n, &sym_n, 2) != 0 ||
+		    put_mem(out, cap, &n, tok[i], sym_n) != 0)
+			return 1;
+	}
+	if (!proto_desire_ok(out, n))
+		return 1;
+	*nbytes = n;
+	return 0;
+}
+
 static int queue_gm(struct play_state *st)
 {
 	struct proto_gm_admin body;
@@ -5130,6 +5331,29 @@ static int queue_gm(struct play_state *st)
 			st->tick++;
 			pthread_cond_broadcast(&st->cv);
 			return 0;
+		}
+	}
+	if (st->say_len > 0) {
+		uint8_t payload[DESIRE_PAY_MAX];
+		uint32_t nbytes = 0;
+		int desire;
+
+		desire = parse_desire_line(st->say_text, st->account, payload, sizeof payload,
+					   &nbytes);
+		if (desire == 1) {
+			note_gm_line(&st->shown, "bad gm command");
+			st->tick++;
+			pthread_cond_broadcast(&st->cv);
+			return 0;
+		}
+		if (desire == 0) {
+			if (st->desire_qn >= DESIRE_QCAP)
+				return 0;
+			memcpy(st->desire_q[st->desire_qt].bytes, payload, nbytes);
+			st->desire_q[st->desire_qt].nbytes = nbytes;
+			st->desire_qt = (st->desire_qt + 1) % DESIRE_QCAP;
+			st->desire_qn++;
+			return 1;
 		}
 	}
 	if (st->say_len <= 0 || parse_gm_line(st->say_text, &body) != 0) {
@@ -6353,6 +6577,30 @@ static void *network_main(void *arg)
 			pthread_mutex_unlock(&st->mu);
 			if (have_say) {
 				if (send_chat(st->fd, st->account, scope, who, to, said, said_n) != 0) {
+					request_stop(st, STOP_FAIL);
+					break;
+				}
+				continue;
+			}
+		}
+		{
+			uint8_t desire[DESIRE_PAY_MAX];
+			uint32_t desire_n = 0;
+			int have_desire = 0;
+
+			pthread_mutex_lock(&st->mu);
+			if (st->desire_qn > 0) {
+				desire_n = st->desire_q[st->desire_qh].nbytes;
+				if (desire_n > DESIRE_PAY_MAX)
+					desire_n = DESIRE_PAY_MAX;
+				memcpy(desire, st->desire_q[st->desire_qh].bytes, desire_n);
+				st->desire_qh = (st->desire_qh + 1) % DESIRE_QCAP;
+				st->desire_qn--;
+				have_desire = 1;
+			}
+			pthread_mutex_unlock(&st->mu);
+			if (have_desire) {
+				if (send_desire(st->fd, desire, desire_n) != 0) {
 					request_stop(st, STOP_FAIL);
 					break;
 				}
