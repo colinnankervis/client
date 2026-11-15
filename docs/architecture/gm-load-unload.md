@@ -15,6 +15,7 @@ spawnunit <caste_id> <x> <y>
 spawnunit <display_name>
 create <number>
 terrain <number>
+desire <to_actor_id> <compulsion> <token> <goal> [constraint ...]
 ```
 
 `loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily` are not commands.
@@ -40,6 +41,7 @@ A second bare load reattaches the only unplaced row of that script. `load ... ne
 - `spawnunit` goes to the simulation as a world action. It does not go to the agenthost.
 - The display-name table starts empty. Login does not fill it. `spawnunit harvest-1` notes `spawnunit harvest-1 unknown` until this session has seen that name on a status-0 load line or an occupied slots line. `slots worker1` stores the occupied names for that worker. `spawnunit 1 4 4` does not use the table and sends at once.
 - `create` and `terrain` go to the simulation as view actions. They do not go to the agenthost.
+- `desire` posts PROTO_VIEW_DESIRE on the player socket. It is not a host command.
 - Load does not `ENTER`. The script starts with zero bodies.
 - Unload drops that connection and keeps the `caste` row. It does not delete a unit. `drop` deletes the row. The simulation destroys units on `DESTROY`.
 - The 129th load on one host is status 4 `grid-full`.
