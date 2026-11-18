@@ -102,10 +102,11 @@ protocol symbols. `QUIT` is the client's own key. The sample
 `PROTO_ACTION_D` to `d` (east), `PROTO_ACTION_HARVEST` to `h`,
 and `PROTO_ACTION_DEPOSIT` to `b`. `QUIT` is `q`. The same
 file also binds `PROTO_ACTION_KICK` to `k`, `PROTO_ACTION_DESTROY`
-to `x`, `PROTO_ACTION_PICKUP` to `g`, and `PROTO_ACTION_DROP` to
+to `x`, `PROTO_ACTION_DEATH` to `y`, `PROTO_ACTION_PICKUP` to `g`,
+and `PROTO_ACTION_DROP` to
 `o`. `PROTO_ACTION_PAUSE` is `p` and `PROTO_ACTION_UNPAUSE` is
 `u`. `PROTO_ACTION_TRACE_MODE` is `F1` and
-`PROTO_ACTION_TRACE_TARGET` is `F2`. Those eight lines may be
+`PROTO_ACTION_TRACE_TARGET` is `F2`. Those nine lines may be
 omitted. `PROTO_ACTION_SCAN` is `i` in the sample and may be
 omitted; an omitted scan name uses `i`. Create and terrain are
 not keys. `SAY` is `ENTER`. It is the

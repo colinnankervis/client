@@ -87,7 +87,7 @@ struct client_binds client_binds;
 
 _Static_assert(PROTO_TOKEN_BYTES == 32, "raw key is 32 bytes");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "wire is little-endian");
-_Static_assert(PROTO_ACTION_SCAN + 1u == CLIENT_BIND_COUNT,
+_Static_assert(PROTO_ACTION_DEATH + 1u == CLIENT_BIND_COUNT,
 	       "bind table covers every action id");
 _Static_assert(CLIENT_KEY_F1 + 11 == CLIENT_KEY_F12,
 	       "F1 through F12 are contiguous");
@@ -2712,8 +2712,22 @@ static void fill_player_token(struct proto_action *action)
 		memcpy(action->resume_token, text, (size_t)n);
 }
 
+/* Birth keeps the player: prefix and appends the designation as the
+ * last two token bytes, little-endian. token_len counts both.
+ */
+static void append_designation(struct proto_action *action, uint16_t kind)
+{
+	uint16_t n = action->token_len;
+
+	if ((uint32_t)n + 2u > PROTO_RESUME_TOKEN_MAX)
+		return;
+	action->resume_token[n] = (uint8_t)(kind & 0xffu);
+	action->resume_token[n + 1u] = (uint8_t)((kind >> 8) & 0xffu);
+	action->token_len = (uint16_t)(n + 2u);
+}
+
 static int send_command(int fd, uint64_t actor, uint16_t action_id, int32_t x, int32_t y,
-			uint64_t target)
+			uint64_t target, uint16_t kind)
 {
 	struct proto_frame frame;
 	struct proto_view_command cmd;
@@ -2735,6 +2749,8 @@ static int send_command(int fd, uint64_t actor, uint16_t action_id, int32_t x, i
 	cmd.action.y = y;
 	cmd.action.target_id = target;
 	fill_player_token(&cmd.action);
+	if (action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT)
+		append_designation(&cmd.action, kind);
 	memcpy(msg, &frame, sizeof frame);
 	memcpy(msg + sizeof frame, &cmd, sizeof cmd);
 	return send_all(fd, msg, sizeof msg);
@@ -3313,8 +3329,8 @@ static int append_field_lines(const struct view_image *view, char lines[][AFFORD
 	return n;
 }
 
-/* Kick, destroy, scan, create, terrain, trace, and target. A
- * game master is the only account that receives these rows.
+/* Kick, destroy, death, scan, create, terrain, trace, and target.
+ * A game master is the only account that receives these rows.
  * Pause and unpause join this list when the snapshot says the
  * pause switch is gm. Trace and target are one word each.
  * Create and terrain lines are the number and the word, with
@@ -3333,6 +3349,9 @@ static int format_gm_affordances(const struct view_image *view, char lines[][AFF
 	if (afford_row(view, (uint16_t)PROTO_ACTION_DESTROY) != NULL)
 		n = append_word(client_binds.by_action[PROTO_ACTION_DESTROY], "destroy", lines,
 				cap, n);
+	if (afford_row(view, (uint16_t)PROTO_ACTION_DEATH) != NULL)
+		n = append_word(client_binds.by_action[PROTO_ACTION_DEATH], "death", lines, cap,
+				n);
 	if (afford_row(view, (uint16_t)PROTO_ACTION_SCAN) != NULL)
 		n = append_word(client_binds.by_action[PROTO_ACTION_SCAN], "scan", lines, cap, n);
 	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_CREATE, bare, lines, cap, n);
@@ -3424,7 +3443,7 @@ static int player_cell(const struct view_image *view, uint64_t account, int32_t 
 }
 
 /* Harvest and pickup stay live only while several targets are
- * published. Kick, destroy, drop, trace, and target stay live
+ * published. Kick, destroy, death, drop, trace, and target stay live
  * while the action id is still offered. command_allowed is the
  * wrong test for harvest: it is true only for one target.
  * Create and terrain keep their cursor on place_wait.
@@ -3558,6 +3577,7 @@ struct known_caste {
 
 struct play_cmd {
 	uint16_t id;
+	uint16_t kind;
 	uint64_t typed;
 	int32_t x;
 	int32_t y;
@@ -3645,6 +3665,7 @@ struct play_state {
 	int known_n;
 	int spawn_wait;
 	uint32_t spawn_caste;
+	uint16_t spawn_kind;
 	int place_wait;
 	uint16_t place_action;
 	uint64_t place_value;
@@ -3742,6 +3763,8 @@ static const char *action_label(uint16_t id, char *tmp, size_t n)
 		return "kick";
 	if (id == PROTO_ACTION_DESTROY)
 		return "destroy";
+	if (id == PROTO_ACTION_DEATH)
+		return "death";
 	if (id == PROTO_ACTION_SCAN)
 		return "scan";
 	if (id == PROTO_ACTION_CREATE)
@@ -4695,10 +4718,29 @@ static int queue_action(struct play_state *st, uint16_t id, uint64_t typed)
 	if (st->qn >= PLAY_QCAP)
 		return 0;
 	st->q[st->qt].id = id;
+	st->q[st->qt].kind = 0;
 	st->q[st->qt].typed = typed;
 	st->q[st->qt].x = 0;
 	st->q[st->qt].y = 0;
 	st->q[st->qt].have_cell = 0;
+	st->qt = (st->qt + 1) % PLAY_QCAP;
+	st->qn++;
+	return 1;
+}
+
+/* Birth keeps opcode 20. kind is the living designation. A wrapped
+ * slot must not keep a previous designation.
+ */
+static int queue_birth(struct play_state *st, uint64_t caste, uint16_t kind, int32_t x, int32_t y)
+{
+	if (st->qn >= PLAY_QCAP)
+		return 0;
+	st->q[st->qt].id = (uint16_t)PROTO_ACTION_SPAWNUNIT;
+	st->q[st->qt].kind = kind;
+	st->q[st->qt].typed = caste;
+	st->q[st->qt].x = x;
+	st->q[st->qt].y = y;
+	st->q[st->qt].have_cell = 1;
 	st->qt = (st->qt + 1) % PLAY_QCAP;
 	st->qn++;
 	return 1;
@@ -4825,25 +4867,45 @@ static int queue_say(struct play_state *st)
 	return 1;
 }
 
-/* spawnunit <caste_id> <x> <y>. A view command, not a host command. */
-static int parse_spawn_line(const char *line, uint64_t *caste, int32_t *x, int32_t *y)
+/* A designation is 1..65535 with no leading zero. The ruleset
+ * refuses a designation that is not a living body.
+ */
+static int parse_designation(const char *text, uint16_t *kind_out)
+{
+	char *end = NULL;
+	unsigned long n;
+
+	if (text == NULL || text[0] < '1' || text[0] > '9')
+		return -1;
+	errno = 0;
+	n = strtoul(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0' || n < 1ul || n > 65535ul)
+		return -1;
+	*kind_out = (uint16_t)n;
+	return 0;
+}
+
+/* birth <caste_id> <designation> <x> <y>. A view command, not a host command. */
+static int parse_birth_line(const char *line, uint64_t *caste, uint16_t *kind, int32_t *x,
+			    int32_t *y)
 {
 	char buf[PROTO_SAY_MAX + 1];
-	char *tok[4];
+	char *tok[6];
 	char *p;
 	char *end = NULL;
 	int nt = 0;
 	unsigned long id;
 	long cx;
 	long cy;
+	uint16_t designation = 0;
 
-	if (line == NULL)
+	if (line == NULL || kind == NULL)
 		return -1;
 	snprintf(buf, sizeof buf, "%s", line);
 	p = buf;
 	while (*p == ' ')
 		p++;
-	while (*p != '\0' && nt < 4) {
+	while (*p != '\0' && nt < 6) {
 		tok[nt++] = p;
 		while (*p != '\0' && *p != ' ')
 			p++;
@@ -4853,7 +4915,7 @@ static int parse_spawn_line(const char *line, uint64_t *caste, int32_t *x, int32
 				p++;
 		}
 	}
-	if (*p != '\0' || nt != 4 || strcmp(tok[0], "spawnunit") != 0)
+	if (*p != '\0' || nt != 5 || strcmp(tok[0], "birth") != 0)
 		return -1;
 	if (tok[1][0] < '1' || tok[1][0] > '9')
 		return -1;
@@ -4862,17 +4924,20 @@ static int parse_spawn_line(const char *line, uint64_t *caste, int32_t *x, int32
 	if (errno != 0 || end == tok[1] || *end != '\0' || id < 1ul ||
 	    id > (unsigned long)INT32_MAX)
 		return -1;
+	if (parse_designation(tok[2], &designation) != 0)
+		return -1;
 	errno = 0;
-	cx = strtol(tok[2], &end, 10);
-	if (errno != 0 || end == tok[2] || *end != '\0' || cx < (-2147483647L - 1) ||
+	cx = strtol(tok[3], &end, 10);
+	if (errno != 0 || end == tok[3] || *end != '\0' || cx < (-2147483647L - 1) ||
 	    cx > 2147483647L)
 		return -1;
 	errno = 0;
-	cy = strtol(tok[3], &end, 10);
-	if (errno != 0 || end == tok[3] || *end != '\0' || cy < (-2147483647L - 1) ||
+	cy = strtol(tok[4], &end, 10);
+	if (errno != 0 || end == tok[4] || *end != '\0' || cy < (-2147483647L - 1) ||
 	    cy > 2147483647L)
 		return -1;
 	*caste = (uint64_t)id;
+	*kind = designation;
 	*x = (int32_t)cx;
 	*y = (int32_t)cy;
 	return 0;
@@ -5037,25 +5102,26 @@ static void remember_castes(struct play_state *st, const uint8_t *text, uint16_t
 	}
 }
 
-/* spawnunit <display>. The token is the whole display name. */
-static int parse_spawn_name(const char *line, char *display, size_t cap)
+/* birth <display> <designation>. The display is one stored name. */
+static int parse_birth_name(const char *line, char *display, size_t cap, uint16_t *kind)
 {
 	char buf[PROTO_SAY_MAX + 1];
-	char *tok[3];
+	char *tok[4];
 	char *p;
 	int nt = 0;
 	uint8_t script[32];
 	uint8_t script_len = 0;
 	uint32_t ordinal = 0;
+	uint16_t designation = 0;
 	size_t n;
 
-	if (line == NULL || display == NULL || cap < 2)
+	if (line == NULL || display == NULL || cap < 2 || kind == NULL)
 		return -1;
 	snprintf(buf, sizeof buf, "%s", line);
 	p = buf;
 	while (*p == ' ')
 		p++;
-	while (*p != '\0' && nt < 3) {
+	while (*p != '\0' && nt < 4) {
 		tok[nt++] = p;
 		while (*p != '\0' && *p != ' ')
 			p++;
@@ -5065,15 +5131,18 @@ static int parse_spawn_name(const char *line, char *display, size_t cap)
 				p++;
 		}
 	}
-	if (*p != '\0' || nt != 2 || strcmp(tok[0], "spawnunit") != 0)
+	if (*p != '\0' || nt != 3 || strcmp(tok[0], "birth") != 0)
 		return -1;
 	if (gm_display_token(tok[1], script, &script_len, &ordinal) != 0)
+		return -1;
+	if (parse_designation(tok[2], &designation) != 0)
 		return -1;
 	n = strlen(tok[1]);
 	if (n == 0 || n >= cap)
 		return -1;
 	memcpy(display, tok[1], n);
 	display[n] = '\0';
+	*kind = designation;
 	return 0;
 }
 
@@ -5120,15 +5189,16 @@ static int parse_place_line(const char *line, uint16_t *action, uint64_t *value)
 }
 
 /* The caller holds st->mu. The highlight starts on the player.
- * Action 20 is not stored as an aim.
+ * Birth is not stored as an aim. kind is the living designation.
  */
-static void open_spawn(struct play_state *st, uint32_t caste)
+static void open_spawn(struct play_state *st, uint32_t caste, uint16_t kind)
 {
 	int32_t x;
 	int32_t y;
 
 	drop_wait(st);
 	st->spawn_caste = caste;
+	st->spawn_kind = kind;
 	st->spawn_wait = 1;
 	st->cursor_live = 1;
 	if (player_cell(&st->shown, st->account, &x, &y)) {
@@ -5278,31 +5348,23 @@ static int queue_gm(struct play_state *st)
 	char note[96];
 	uint32_t found = 0;
 	uint16_t place_action = 0;
+	uint16_t kind = 0;
 	int matches;
 	int place;
 
-	if (st->say_len > 0 && parse_spawn_line(st->say_text, &caste, &sx, &sy) == 0) {
-		if (st->qn >= PLAY_QCAP)
-			return 0;
-		st->q[st->qt].id = (uint16_t)PROTO_ACTION_SPAWNUNIT;
-		st->q[st->qt].typed = caste;
-		st->q[st->qt].x = sx;
-		st->q[st->qt].y = sy;
-		st->q[st->qt].have_cell = 1;
-		st->qt = (st->qt + 1) % PLAY_QCAP;
-		st->qn++;
-		return 1;
-	}
-	if (st->say_len > 0 && parse_spawn_name(st->say_text, display, sizeof display) == 0) {
+	if (st->say_len > 0 && parse_birth_line(st->say_text, &caste, &kind, &sx, &sy) == 0)
+		return queue_birth(st, caste, kind, sx, sy);
+	if (st->say_len > 0 &&
+	    parse_birth_name(st->say_text, display, sizeof display, &kind) == 0) {
 		matches = known_find(st, display, &found);
 		if (matches == 1) {
-			open_spawn(st, found);
+			open_spawn(st, found, kind);
 			return 0;
 		}
 		if (matches == 0)
-			snprintf(note, sizeof note, "spawnunit %s unknown", display);
+			snprintf(note, sizeof note, "birth %s unknown", display);
 		else
-			snprintf(note, sizeof note, "spawnunit %s ambiguous", display);
+			snprintf(note, sizeof note, "birth %s ambiguous", display);
 		note_gm_line(&st->shown, note);
 		st->tick++;
 		pthread_cond_broadcast(&st->cv);
@@ -5394,6 +5456,7 @@ static void drop_wait(struct play_state *st)
 	st->arg_digits = 0;
 	st->spawn_wait = 0;
 	st->spawn_caste = 0;
+	st->spawn_kind = 0;
 	st->place_wait = 0;
 	st->place_action = 0;
 	st->place_value = 0;
@@ -5439,6 +5502,7 @@ static int confirm_aim(struct play_state *st)
 		queued = queue_action(st, id, 0);
 	} else if (id == (uint16_t)PROTO_ACTION_KICK ||
 		   id == (uint16_t)PROTO_ACTION_DESTROY ||
+		   id == (uint16_t)PROTO_ACTION_DEATH ||
 		   id == (uint16_t)PROTO_ACTION_SCAN) {
 		if (!command_allowed(&st->shown, id)) {
 			drop_wait(st);
@@ -5521,7 +5585,7 @@ static int start_command(struct play_state *st, uint16_t id)
 		return 0;
 	}
 	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY ||
-	    id == (uint16_t)PROTO_ACTION_SCAN) {
+	    id == (uint16_t)PROTO_ACTION_DEATH || id == (uint16_t)PROTO_ACTION_SCAN) {
 		if (!command_allowed(&st->shown, id))
 			return 0;
 		raise_cursor(st, id);
@@ -5938,17 +6002,8 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		return 0;
 	}
 	if (st->spawn_wait && code == CLIENT_KEY_ENTER) {
-		queued = 0;
-		if (st->qn < PLAY_QCAP) {
-			st->q[st->qt].id = (uint16_t)PROTO_ACTION_SPAWNUNIT;
-			st->q[st->qt].typed = st->spawn_caste;
-			st->q[st->qt].x = st->cursor_x;
-			st->q[st->qt].y = st->cursor_y;
-			st->q[st->qt].have_cell = 1;
-			st->qt = (st->qt + 1) % PLAY_QCAP;
-			st->qn++;
-			queued = 1;
-		}
+		queued = queue_birth(st, st->spawn_caste, st->spawn_kind, st->cursor_x,
+				     st->cursor_y);
 		if (queued)
 			drop_wait(st);
 		pthread_mutex_unlock(&st->mu);
@@ -5960,6 +6015,7 @@ static int handle_byte(struct play_state *st, unsigned char c)
 		queued = 0;
 		if (st->qn < PLAY_QCAP) {
 			st->q[st->qt].id = st->place_action;
+			st->q[st->qt].kind = 0;
 			st->q[st->qt].typed = st->place_value;
 			st->q[st->qt].x = st->cursor_x;
 			st->q[st->qt].y = st->cursor_y;
@@ -6281,7 +6337,7 @@ static void close_play_fd(struct play_state *st)
 
 /* 1 when this command should be written. Movement, a single
  * harvest, and deposit keep x and y at 0. The cursor cell is
- * the kick, destroy, scan, and drop cell. Create and terrain
+ * the kick, destroy, death, scan, and drop cell. Create and terrain
  * with a frozen cell are sent before this function runs.
  * Trace mode and trace target keep x and y at 0 and put the
  * typed value in target_id.
@@ -6362,7 +6418,7 @@ static int aim_command(const struct view_image *live, uint16_t id, uint64_t type
 		return 1;
 	}
 	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY ||
-	    id == (uint16_t)PROTO_ACTION_SCAN) {
+	    id == (uint16_t)PROTO_ACTION_DEATH || id == (uint16_t)PROTO_ACTION_SCAN) {
 		if (!command_allowed(live, id))
 			return 0;
 		*x = cx;
@@ -6528,12 +6584,12 @@ static void *network_main(void *arg)
 			cy = st->cursor_y;
 			sel = st->selected_id;
 			pthread_mutex_unlock(&st->mu);
-			/* Spawnunit, create, and terrain freeze the cell
+			/* Birth, create, and terrain freeze the cell
 			 * on the command. The live cursor is not read.
 			 */
 			if (cmd.have_cell) {
 				if (send_command(st->fd, st->account, cmd.id, cmd.x, cmd.y,
-						 cmd.typed) != 0) {
+						 cmd.typed, cmd.kind) != 0) {
 					request_stop(st, STOP_FAIL);
 					break;
 				}
@@ -6541,7 +6597,7 @@ static void *network_main(void *arg)
 			}
 			if (aim_command(&live, cmd.id, cmd.typed, cx, cy, sel, &x, &y,
 					&target) &&
-			    send_command(st->fd, st->account, cmd.id, x, y, target) != 0) {
+			    send_command(st->fd, st->account, cmd.id, x, y, target, 0) != 0) {
 				request_stop(st, STOP_FAIL);
 				break;
 			}
@@ -6999,7 +7055,7 @@ static int password_text_ok(const char *text)
  * this client's keys. ENTER and LEAVE may be omitted. A line
  * still named PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored.
  * The six movement and cargo actions and QUIT are required. Kick,
- * destroy, create, terrain, pickup, drop, pause, unpause, trace
+ * destroy, death, create, terrain, pickup, drop, pause, unpause, trace
  * mode, trace target, and scan may be omitted. SAY, GM, and the cursor
  * names may be omitted. An omitted GM uses ':' when that byte is free.
  * An omitted scan uses 'i' when that byte is free. A
@@ -7023,6 +7079,7 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_DEPOSIT", (int)PROTO_ACTION_DEPOSIT, 1 },
 	{ "PROTO_ACTION_KICK", (int)PROTO_ACTION_KICK, 0 },
 	{ "PROTO_ACTION_DESTROY", (int)PROTO_ACTION_DESTROY, 0 },
+	{ "PROTO_ACTION_DEATH", (int)PROTO_ACTION_DEATH, 0 },
 	{ "PROTO_ACTION_CREATE", (int)PROTO_ACTION_CREATE, 0 },
 	{ "PROTO_ACTION_MODIFY_TERRAIN", (int)PROTO_ACTION_MODIFY_TERRAIN, 0 },
 	{ "PROTO_ACTION_PICKUP", (int)PROTO_ACTION_PICKUP, 0 },

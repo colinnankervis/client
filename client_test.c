@@ -1330,6 +1330,26 @@ static void check_aimed(const uint8_t *msg, size_t n, uint64_t actor,
 	check(cmd.action.target_id == target, "command target");
 }
 
+/* The designation is the last two resume-token bytes, little-endian. */
+static void check_designation(const uint8_t *msg, size_t n, uint16_t kind)
+{
+	struct proto_frame frame;
+	struct proto_view_command cmd;
+	uint16_t len;
+	uint16_t got;
+
+	if (n < sizeof frame + sizeof cmd)
+		return;
+	memcpy(&cmd, msg + sizeof frame, sizeof cmd);
+	len = cmd.action.token_len;
+	check(len >= 2, "birth token has kind");
+	if (len < 2)
+		return;
+	got = (uint16_t)(cmd.action.resume_token[len - 2u] |
+			 ((unsigned)cmd.action.resume_token[len - 1u] << 8));
+	check(got == kind, "birth designation");
+}
+
 static void check_command(const uint8_t *msg, size_t n, uint64_t actor,
 			  uint16_t action_id, uint64_t target)
 {
@@ -5850,17 +5870,18 @@ static void test_gm_session(int kind)
 			}
 		}
 		if (kind == 5) {
-			if (write_fd_all(master, ":spawnunit 4 3 4\n") != 0 ||
+			if (write_fd_all(master, ":birth 4 40 3 4\n") != 0 ||
 			    read_some(game_fd, frame, cmd_len, &frame_n) != 0) {
 				check(0, "spawn immediate");
 				goto done;
 			}
 			check_aimed(frame, frame_n, account, (uint16_t)PROTO_ACTION_SPAWNUNIT,
 				    3, 4, 4);
-			if (write_fd_all(master, ":spawnunit 4\n") != 0 ||
+			check_designation(frame, frame_n, 40);
+			if (write_fd_all(master, ":birth 4\n") != 0 ||
 			    !stayed_quiet(game_fd, 200) ||
 			    wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-			    write_fd_all(master, ":spawnunit foo\n") != 0 ||
+			    write_fd_all(master, ":birth foo\n") != 0 ||
 			    !stayed_quiet(game_fd, 200) ||
 			    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 				check(0, "spawn bare name");
@@ -5869,19 +5890,20 @@ static void test_gm_session(int kind)
 			drain_out(child.out_fd, screen, sizeof screen, &screen_n);
 			check(count_of(screen, "bad gm command\n") >= 2, "spawn bare stays bad");
 		} else if (kind == 4) {
-			if (write_fd_all(master, ":spawnunit harvest-1\n") != 0 ||
+			if (write_fd_all(master, ":birth harvest-1 40\n") != 0 ||
 			    !stayed_quiet(game_fd, 200) ||
 			    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 				check(0, "spawn ambiguous line");
 				goto done;
 			}
 			drain_out(child.out_fd, screen, sizeof screen, &screen_n);
-			check(strstr(screen, "spawnunit harvest-1 ambiguous\n") != NULL,
+			check(strstr(screen, "birth harvest-1 ambiguous\n") != NULL,
 			      "spawn ambiguous");
 			check(strstr(screen, "(1,0)\n") == NULL, "spawn ambiguous has no cursor");
 		} else {
-			const char *typed = kind == 6 ? ":spawnunit haul-2\n"
-						      : ":spawnunit harvest-1\n";
+			const char *typed = kind == 6 ? ":birth haul-2 50\n"
+						      : ":birth harvest-1 40\n";
+			uint16_t designation = kind == 6 ? 50 : 40;
 			uint64_t target = kind == 6 ? 9 : 4;
 
 			if (write_fd_all(master, typed) != 0 || !stayed_quiet(game_fd, 200) ||
@@ -5910,6 +5932,7 @@ static void test_gm_session(int kind)
 			}
 			check_aimed(frame, frame_n, account, (uint16_t)PROTO_ACTION_SPAWNUNIT,
 				    1, 0, target);
+			check_designation(frame, frame_n, designation);
 			if (kind == 3) {
 				if (wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 					check(0, "spawn placed prompt");
@@ -5918,14 +5941,14 @@ static void test_gm_session(int kind)
 				write_gm_reply(game_fd,
 					       "unload testagent1 harvest-1 id 4 status 0\n");
 				if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
-				    write_fd_all(master, ":spawnunit harvest-1\n") != 0 ||
+				    write_fd_all(master, ":birth harvest-1 40\n") != 0 ||
 				    !stayed_quiet(game_fd, 200) ||
 				    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
 					check(0, "spawn after unload");
 					goto done;
 				}
 				drain_out(child.out_fd, screen, sizeof screen, &screen_n);
-				check(strstr(screen, "spawnunit harvest-1 unknown\n") != NULL,
+				check(strstr(screen, "birth harvest-1 unknown\n") != NULL,
 				      "spawn unknown");
 			}
 		}
