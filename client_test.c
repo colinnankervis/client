@@ -5634,13 +5634,26 @@ static void test_gm_admin_ok(void)
 	memcpy(row.key, "testagent1", 10);
 	row.script_len = 7;
 	memcpy(row.script, "harvest", 7);
+	check(!proto_gm_admin_ok(&row), "load rate rejected");
+	row.reserved1 = 20;
 	check(proto_gm_admin_ok(&row), "load ok");
+	row.reserved1 = 100;
+	check(proto_gm_admin_ok(&row), "load fast ok");
+	row.reserved1 = 101;
+	check(!proto_gm_admin_ok(&row), "load rate high rejected");
+	row.reserved1 = 20;
 	row.kind = 2;
 	check(!proto_gm_admin_ok(&row), "load kind rejected");
 	row.kind = 0;
-	row.reserved1 = 2;
-	check(!proto_gm_admin_ok(&row), "load reserved rejected");
+	row.op = (uint16_t)PROTO_GM_LOAD_NEW;
+	check(proto_gm_admin_ok(&row), "load new ok");
+	row.ordinal = 1;
+	check(!proto_gm_admin_ok(&row), "load new ordinal rejected");
+	row.ordinal = 0;
+	row.op = (uint16_t)PROTO_GM_LOAD;
 	row.reserved1 = 0;
+	check(!proto_gm_admin_ok(&row), "load reserved rejected");
+	row.reserved1 = 20;
 	row.worker_len = 7;
 	memcpy(row.worker, "worker1", 7);
 	check(!proto_gm_admin_ok(&row), "load worker rejected");
@@ -5680,8 +5693,8 @@ static void check_gm_name(const uint8_t *bytes, uint8_t len, const char *expect,
 }
 
 static void check_gm_admin(const uint8_t *msg, size_t n, uint16_t op, uint8_t kind,
-			   uint32_t ordinal, const char *worker, const char *key,
-			   const char *script)
+			   uint8_t rate, uint32_t ordinal, const char *worker,
+			   const char *key, const char *script)
 {
 	struct proto_frame frame;
 	struct proto_gm_admin body;
@@ -5699,7 +5712,7 @@ static void check_gm_admin(const uint8_t *msg, size_t n, uint16_t op, uint8_t ki
 	check(proto_gm_admin_ok(&body), "gm admin ok");
 	check(body.op == op, "gm op");
 	check(body.kind == kind, "gm kind");
-	check(body.reserved1 == 0, "gm reserved1");
+	check(body.reserved1 == rate, "gm rate");
 	check(body.ordinal == ordinal, "gm ordinal");
 	check_gm_name(body.worker, body.worker_len, worker, "gm worker");
 	check_gm_name(body.key, body.key_len, key, "gm key");
@@ -6049,21 +6062,45 @@ static void test_gm_session(int kind)
 		check(0, "gm slots send");
 		goto done;
 	}
-	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_SLOTS, 0, 0, "worker1", "", "");
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_SLOTS, 0, 0, 0, "worker1", "", "");
 	if (write_fd_all(master, ":unload testagent1 soldier-elite-12\n") != 0 ||
 	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
 		check(0, "gm unload send");
 		goto done;
 	}
-	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_UNLOAD, 0, 12, "",
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_UNLOAD, 0, 0, 12, "",
 		       "testagent1", "soldier-elite");
-	if (write_fd_all(master, ":load testagent1 harvest\n") != 0 ||
+	if (write_fd_all(master, ":load 20 testagent1 harvest\n") != 0 ||
 	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
 		check(0, "gm load send");
 		goto done;
 	}
-	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_LOAD, 0, 0, "",
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_LOAD, 0, 20, 0, "",
 		       "testagent1", "harvest");
+	if (write_fd_all(master, ":load 20 testagent1 harvest new\n") != 0 ||
+	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
+		check(0, "gm load new send");
+		goto done;
+	}
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_LOAD_NEW, 0, 20, 0, "",
+		       "testagent1", "harvest");
+	if (write_fd_all(master, ":load 1 testagent1 harvest 3\n") != 0 ||
+	    read_some(game_fd, frame, sizeof frame, &frame_n) != 0) {
+		check(0, "gm load ordinal send");
+		goto done;
+	}
+	check_gm_admin(frame, frame_n, (uint16_t)PROTO_GM_LOAD, 0, 1, 3, "",
+		       "testagent1", "harvest");
+	if (write_fd_all(master, ":load testagent1 harvest\n") != 0 ||
+	    !stayed_quiet(game_fd, 200)) {
+		check(0, "gm load without rate sent nothing");
+		goto done;
+	}
+	if (write_fd_all(master, ":load 101 testagent1 harvest\n") != 0 ||
+	    !stayed_quiet(game_fd, 200)) {
+		check(0, "gm load high rate sent nothing");
+		goto done;
+	}
 	if (write_fd_all(master, ":unloadagent testagent1\n") != 0 ||
 	    !stayed_quiet(game_fd, 200)) {
 		check(0, "gm unloadagent sent nothing");
