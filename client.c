@@ -29,7 +29,8 @@
  * The GM key edits a line on the : prompt.
  * desire <actor> <compulsion> <token> <goal> [constraint ...]
  * on that line sends PROTO_VIEW_DESIRE and does not wait.
- * An inbound PROTO_VIEW_INSPECT is a result line.
+ * inspect <actor> <kind> <token> sends PROTO_VIEW_INSPECT_REQUEST
+ * and does not wait. An inbound PROTO_VIEW_INSPECT is a result line.
  * The top bar shows
  * the HELLO display name when the daemon sent one, and otherwise
  * that username. Health, thirst, and hunger come from
@@ -2870,6 +2871,26 @@ static int send_desire(int fd, const uint8_t *payload, uint32_t nbytes)
 	return send_all(fd, msg, sizeof frame + nbytes);
 }
 
+static int send_inspect_request(int fd, const uint8_t *payload, uint32_t nbytes)
+{
+	struct proto_frame frame;
+	uint8_t msg[sizeof frame + DESIRE_PAY_MAX];
+
+	if (payload == NULL || nbytes == 0 || nbytes > DESIRE_PAY_MAX ||
+	    !proto_inspect_request_ok(payload, nbytes))
+		return -1;
+	memset(&frame, 0, sizeof frame);
+	memset(msg, 0, sizeof msg);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = (uint16_t)PROTO_VIEW_INSPECT_REQUEST;
+	frame.nbytes = nbytes;
+	frame.reserved = 0;
+	memcpy(msg, &frame, sizeof frame);
+	memcpy(msg + sizeof frame, payload, nbytes);
+	return send_all(fd, msg, sizeof frame + nbytes);
+}
+
 static int gm_name_token(const char *text, uint8_t *dst, uint8_t *len_out)
 {
 	size_t n;
@@ -3653,6 +3674,13 @@ struct play_state {
 	int desire_qh;
 	int desire_qt;
 	int desire_qn;
+	struct {
+		uint32_t nbytes;
+		uint8_t bytes[DESIRE_PAY_MAX];
+	} request_q[DESIRE_QCAP];
+	int request_qh;
+	int request_qt;
+	int request_qn;
 	uint64_t selected_id;
 	int hold;
 	uint32_t hold_len;
@@ -5337,6 +5365,68 @@ static int parse_desire_line(const char *line, uint64_t from, uint8_t *out, uint
 	return 0;
 }
 
+/* 0 the payload is one inspect request. 1 the first word is inspect
+ * and the line is refused. -1 some other line. Token is one word of
+ * 1..64 bytes. Kind is 0, 1, 2, or 3.
+ */
+static int parse_inspect_request_line(const char *line, uint64_t from, uint8_t *out,
+				      uint32_t cap, uint32_t *nbytes)
+{
+	char buf[PROTO_CHAT_MAX + 1];
+	char *tok[8];
+	char *p;
+	int nt = 0;
+	uint64_t actor = 0;
+	uint8_t kind;
+	uint32_t n = 0;
+	size_t token_n;
+
+	if (line == NULL || out == NULL || nbytes == NULL)
+		return -1;
+	snprintf(buf, sizeof buf, "%s", line);
+	p = buf;
+	while (*p == ' ')
+		p++;
+	while (*p != '\0' && nt < 8) {
+		tok[nt++] = p;
+		while (*p != '\0' && *p != ' ')
+			p++;
+		if (*p == ' ') {
+			*p++ = '\0';
+			while (*p == ' ')
+				p++;
+		}
+	}
+	if (nt == 0 || strcmp(tok[0], "inspect") != 0)
+		return -1;
+	if (*p != '\0' || nt != 4 || desire_id(tok[1], &actor) != 0)
+		return 1;
+	if (strcmp(tok[2], "0") == 0)
+		kind = 0;
+	else if (strcmp(tok[2], "1") == 0)
+		kind = 1;
+	else if (strcmp(tok[2], "2") == 0)
+		kind = 2;
+	else if (strcmp(tok[2], "3") == 0)
+		kind = 3;
+	else
+		return 1;
+	token_n = strlen(tok[3]);
+	if (token_n < 1u || token_n > PROTO_INSPECT_TOKEN_MAX)
+		return 1;
+	if (put_mem(out, cap, &n, &from, 8) != 0 || put_mem(out, cap, &n, &actor, 8) != 0 ||
+	    n >= cap)
+		return 1;
+	out[n++] = kind;
+	if (put_mem(out, cap, &n, &(uint16_t){ (uint16_t)token_n }, 2) != 0 ||
+	    put_mem(out, cap, &n, tok[3], (uint32_t)token_n) != 0)
+		return 1;
+	if (!proto_inspect_request_ok(out, n))
+		return 1;
+	*nbytes = n;
+	return 0;
+}
+
 static int queue_gm(struct play_state *st)
 {
 	struct proto_gm_admin body;
@@ -5393,6 +5483,29 @@ static int queue_gm(struct play_state *st)
 			st->tick++;
 			pthread_cond_broadcast(&st->cv);
 			return 0;
+		}
+	}
+	if (st->say_len > 0) {
+		uint8_t payload[DESIRE_PAY_MAX];
+		uint32_t nbytes = 0;
+		int request;
+
+		request = parse_inspect_request_line(st->say_text, st->account, payload,
+						     sizeof payload, &nbytes);
+		if (request == 1) {
+			note_gm_line(&st->shown, "bad gm command");
+			st->tick++;
+			pthread_cond_broadcast(&st->cv);
+			return 0;
+		}
+		if (request == 0) {
+			if (st->request_qn >= DESIRE_QCAP)
+				return 0;
+			memcpy(st->request_q[st->request_qt].bytes, payload, nbytes);
+			st->request_q[st->request_qt].nbytes = nbytes;
+			st->request_qt = (st->request_qt + 1) % DESIRE_QCAP;
+			st->request_qn++;
+			return 1;
 		}
 	}
 	if (st->say_len > 0) {
@@ -6657,6 +6770,30 @@ static void *network_main(void *arg)
 			pthread_mutex_unlock(&st->mu);
 			if (have_desire) {
 				if (send_desire(st->fd, desire, desire_n) != 0) {
+					request_stop(st, STOP_FAIL);
+					break;
+				}
+				continue;
+			}
+		}
+		{
+			uint8_t request[DESIRE_PAY_MAX];
+			uint32_t request_n = 0;
+			int have_request = 0;
+
+			pthread_mutex_lock(&st->mu);
+			if (st->request_qn > 0) {
+				request_n = st->request_q[st->request_qh].nbytes;
+				if (request_n > DESIRE_PAY_MAX)
+					request_n = DESIRE_PAY_MAX;
+				memcpy(request, st->request_q[st->request_qh].bytes, request_n);
+				st->request_qh = (st->request_qh + 1) % DESIRE_QCAP;
+				st->request_qn--;
+				have_request = 1;
+			}
+			pthread_mutex_unlock(&st->mu);
+			if (have_request) {
+				if (send_inspect_request(st->fd, request, request_n) != 0) {
 					request_stop(st, STOP_FAIL);
 					break;
 				}

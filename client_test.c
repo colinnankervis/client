@@ -3989,6 +3989,9 @@ static int take_request_full(int fd, const char *what)
  * "bad gm command" and sends nothing. :desire 1001 2 go harvest near
  * sends PROTO_VIEW_DESIRE for actor 1001. A kind-9 inspect is
  * consumed. The next inspect is "inspect 1 go b.y".
+ * 34 is a game master. :inspect with kind 9 notes
+ * "bad gm command" and sends nothing. :inspect 1001 0 token1
+ * sends PROTO_VIEW_INSPECT_REQUEST for actor 1001.
  */
 static void test_play(int kind)
 {
@@ -4187,7 +4190,7 @@ static void test_play(int kind)
 	check_login_frame(msg, n, key);
 	if (kind == 9)
 		write_hello_named(game_fd, account, game, "bob");
-	else if (kind == 20 || kind == 33)
+	else if (kind == 20 || kind == 33 || kind == 34)
 		write_hello_kind(game_fd, account, game, 0,
 				 (uint16_t)PROTO_ACCOUNT_GAME_MASTER);
 	else
@@ -4231,7 +4234,7 @@ static void test_play(int kind)
 		ids[1] = (uint16_t)PROTO_ACTION_TRACE_TARGET;
 		write_ruleset5(game_fd, 1, 1, terrain, objs, 1, ids, 2, NULL, NULL, 0,
 			       NULL, 0, (uint32_t)PROTO_VIEW_PAUSED);
-	} else if (kind == 20 || kind == 33) {
+	} else if (kind == 20 || kind == 33 || kind == 34) {
 		uint16_t ids[1];
 
 		ids[0] = (uint16_t)PROTO_ACTION_W;
@@ -4988,6 +4991,75 @@ static void test_play(int kind)
 		check(strstr(cap.out, "bad gm command\n") != NULL, "play desire bad line");
 		check(strstr(cap.out, "inspect 1 go b.y\n") != NULL, "play inspect line");
 		check(strstr(cap.err, "client: view failed\n") == NULL, "play desire stays up");
+		goto done;
+	}
+	if (kind == 34) {
+		int prompts;
+		uint8_t said[sizeof(struct proto_frame) + 256];
+		struct proto_frame frame;
+		size_t said_n = 0;
+		uint64_t from_account = 0;
+		uint64_t actor_id = 0;
+		uint16_t token_n = 0;
+
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play request settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":inspect 1001 9 token1\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play request refused");
+			goto done;
+		}
+		if (write_fd_all(master, ":inspect 1001 0 token1\n") != 0 ||
+		    read_some(game_fd, said, sizeof frame, &said_n) != 0) {
+			check(0, "play request send");
+			goto done;
+		}
+		memcpy(&frame, said, sizeof frame);
+		if (frame.nbytes > sizeof said - sizeof frame ||
+		    read_some(game_fd, said + sizeof frame, frame.nbytes, &said_n) != 0) {
+			check(0, "play request payload");
+			goto done;
+		}
+		check(frame.magic == PROTO_VIEW_MAGIC, "request magic");
+		check(frame.type == (uint16_t)PROTO_VIEW_INSPECT_REQUEST, "request type");
+		check(frame.reserved == 0, "request reserved");
+		check(proto_inspect_request_ok(said + sizeof frame, frame.nbytes) == 1,
+		      "request ok");
+		check(proto_inspect_request_ids(said + sizeof frame, frame.nbytes, &from_account,
+						&actor_id) == 1,
+		      "request ids");
+		check(from_account == account, "request account");
+		check(actor_id == 1001, "request actor");
+		check(said[sizeof frame + 16] == 0, "request kind");
+		memcpy(&token_n, said + sizeof frame + 17, 2);
+		check(token_n == 6 && memcmp(said + sizeof frame + 19, "token1", 6) == 0,
+		      "request token");
+		if (!stayed_quiet(game_fd, 120)) {
+			check(0, "play request one frame");
+			goto done;
+		}
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play request quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play request client did not close");
+		else {
+			uint8_t sink;
+			ssize_t got = recv(game_fd, &sink, 1, 0);
+
+			check(got == 0, "play request closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play request child");
+		finished = 1;
+		check(cap.status == 0, "play request exits 0");
+		check(strstr(cap.out, "bad gm command\n") != NULL, "play request bad line");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play request stays up");
 		goto done;
 	}
 	if (kind == 9) {
@@ -6132,6 +6204,7 @@ int main(int argc, char **argv)
 	test_play(31);
 	test_play(32);
 	test_play(33);
+	test_play(34);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);
