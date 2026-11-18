@@ -2963,7 +2963,7 @@ static int gm_ordinal_token(const char *text, uint32_t *ordinal)
 static int parse_gm_line(const char *line, struct proto_gm_admin *out)
 {
 	char buf[PROTO_SAY_MAX + 1];
-	char *tok[4];
+	char *tok[5];
 	char *p;
 	int nt = 0;
 
@@ -2974,7 +2974,7 @@ static int parse_gm_line(const char *line, struct proto_gm_admin *out)
 	p = buf;
 	while (*p == ' ')
 		p++;
-	while (*p != '\0' && nt < 4) {
+	while (*p != '\0' && nt < 5) {
 		tok[nt++] = p;
 		while (*p != '\0' && *p != ' ')
 			p++;
@@ -3002,15 +3002,20 @@ static int parse_gm_line(const char *line, struct proto_gm_admin *out)
 		    gm_display_token(tok[2], out->script, &out->script_len,
 				     &out->ordinal) != 0)
 			return -1;
-	} else if ((nt == 3 || nt == 4) && strcmp(tok[0], "load") == 0) {
+	} else if ((nt == 4 || nt == 5) && strcmp(tok[0], "load") == 0) {
+		uint32_t rate = 0;
+
 		out->op = (uint16_t)PROTO_GM_LOAD;
-		if (gm_name_token(tok[1], out->key, &out->key_len) != 0 ||
-		    gm_name_token(tok[2], out->script, &out->script_len) != 0)
+		if (gm_ordinal_token(tok[1], &rate) != 0 || rate > PROTO_GM_RATE_MAX)
 			return -1;
-		if (nt == 4) {
-			if (strcmp(tok[3], "new") == 0) {
+		out->reserved1 = (uint8_t)rate;
+		if (gm_name_token(tok[2], out->key, &out->key_len) != 0 ||
+		    gm_name_token(tok[3], out->script, &out->script_len) != 0)
+			return -1;
+		if (nt == 5) {
+			if (strcmp(tok[4], "new") == 0) {
 				out->op = (uint16_t)PROTO_GM_LOAD_NEW;
-			} else if (gm_ordinal_token(tok[3], &out->ordinal) != 0) {
+			} else if (gm_ordinal_token(tok[4], &out->ordinal) != 0) {
 				return -1;
 			}
 		}
