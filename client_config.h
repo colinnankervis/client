@@ -1,8 +1,8 @@
 /* Key bindings loaded from the client config.
  *
  * by_action is indexed by the PROTO_ACTION_* value. Its length is
- * one past PROTO_ACTION_SCAN. A zero byte and a zero code means
- * that action has no key. Capability and spawnunit stay zero.
+ * one past PROTO_ACTION_DEATH. A zero byte and a zero code means
+ * that action has no key. Capability, birth, and claim stay zero.
  * Each bind is one byte or one named key, not both. Codes are UP,
  * DOWN, LEFT, RIGHT, ENTER, and F1 through F12. CLIENT_KEY_F12 is
  * that last function-key code. quit, say, and gm are the client's
@@ -27,7 +27,7 @@ enum {
 	CLIENT_KEY_F12 = 17
 };
 
-enum { CLIENT_BIND_COUNT = 22 };
+enum { CLIENT_BIND_COUNT = 24 };
 
 struct client_key {
 	unsigned char byte;
