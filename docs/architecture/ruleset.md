@@ -9,8 +9,7 @@ The simulation contract stays in the protocol repository,
 `struct sim_ruleset`. The client does not call `load`, `apply`, or
 `legal_actions`. The ACTIONS frame is the list of ids this player
 may send. The live presentation header is
-`rulesets/ruleset6/ruleset_contract.h`. The Ruleset 5 header includes
-that file and defines nothing of its own.
+`rulesets/ruleset6/ruleset_contract.h`.
 
 The UNIX program is the mechanism: the threads, the terminal, the
 socket, and the view stream. A ruleset file is the policy for one
@@ -47,17 +46,18 @@ Design
   struct, not the snapshot's ruleset id.
 - Each ruleset lives in its own static library. That library
   exports only its `client_rulesetN_export` function. ruleset6
-  exports `client_ruleset6_export`. ruleset5 exports
-  `client_ruleset5_export`. Neither header defines a second struct.
+  exports `client_ruleset6_export`. A later ruleset is another export
+  beside that call. The header does not define a second struct.
 
 The snapshot carries a small id, not the name. 0 names no ruleset.
-6 is ruleset6. 5 is ruleset5. An id with no linked presentation fails the view.
+6 is ruleset6. An id with no linked presentation fails the view.
 HELLO does not carry the id. The header also carries `sim_tick`.
 Each object record is 40 bytes. `agent_mark` 1 means that body
 carries health, thirst, and hunger. The top bar reads those
 three bytes from the player's own object and from no other.
-A ruleset5 snapshot appends a name table after the objects, then
-the affordance sets, then one cargo section. `PROTO_VIEW_RESULT`
+A ruleset6 snapshot appends a name table after the objects, then
+the affordance sets, then one cargo section. The trailer symbols
+are `proto_map6_*`. `PROTO_VIEW_RESULT`
 is a separate frame. The framework reads both. A ruleset file
 does not.
 
@@ -67,18 +67,11 @@ ruleset6
 
 `client_ruleset6_export` returns the presentation for snapshot id 6.
 The picture is the centered 9×9. The player body stays at the center
-and the map slides under it. Live cells are full intensity. On the belief-map view, a remembered
-cell outside the live 9×9 is dim. That view is `ruleset6.md` in
-this directory. Key names below are the same command ids. Glyphs for
-terrain and for deer, meat, and hall are the same designations.
-
-ruleset5
---------
-
-`client_ruleset5_export` returns the presentation for snapshot id 5.
-This is the old picture.
-The picture is the 10 by 10 grid, with y 9 on the top row. The
-row numbers and the column axis are not drawn. The
+and the map slides under it. Live cells are full intensity. On the
+belief-map view, a remembered cell outside the live 9×9 is dim. That
+view is `ruleset6.md` in this directory. The library is
+`build/libruleset6.a`, built from `rulesets/ruleset6/ruleset6.c`.
+Row numbers and the column axis are not drawn. The
 cell's `material_id` is `terrain_id`. The five types stay
 distinct: 1 water, 2 coast, 3 plains, 4 forest, and 5 mountain.
 Water draws `~`, coast draws `.`, plains draws `,`, forest
@@ -125,7 +118,7 @@ An example is `test2: haha`.
 A value is one byte, or one of `UP`, `DOWN`, `LEFT`, `RIGHT`,
 `ENTER`, and `F1` through `F12`. The match is exact. A byte and
 a word cannot name two commands, and two words cannot either.
-`ruleset5_map_key` matches bytes. A word is matched after the
+`ruleset6_map_key` matches bytes. A word is matched after the
 escape sequence is read. Digit keys `1` through `8` select a
 cargo line when that byte is not one of those keys. They are
 not commands. `CURSOR_UP`, `CURSOR_DOWN`, `CURSOR_LEFT`, and
@@ -166,8 +159,6 @@ id. A paused snapshot that still lists the action still sends.
 Esc ends the wait when it is
 not the start of an arrow or function sequence. A snapshot that
 no longer offers the waiting action ends the wait.
-The library is `build/libruleset5.a`, built from `rulesets/ruleset5/ruleset5.c`.
-
 The framework prints `sim_tick` on the top bar. A snapshot with
 `PROTO_VIEW_PAUSED` set adds `PAUSE` on that bar. A HELLO kind of
 game master puts `GM` at the right edge. It keeps a result
@@ -239,9 +230,9 @@ snapshot published it. The name table is `proto_view_names` and
 then each `proto_view_name`, its bytes, and pad to 4. The cargo
 section follows the last affordance target: `proto_view_cargo`,
 then each `proto_view_cargo_item`, its name bytes, and pad to 4.
-It is present on a ruleset 6 snapshot and on a ruleset 5 snapshot.
-Count 0 is the 16-byte header and no items. Both of those ids
-carry the name table, the affordance sets, and the cargo section.
+It is present on a ruleset 6 snapshot.
+Count 0 is the 16-byte header and no items. That id
+carries the name table, the affordance sets, and the cargo section.
 The view fails when an id has no linked presentation.
 
 

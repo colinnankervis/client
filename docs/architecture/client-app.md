@@ -416,10 +416,10 @@ list, picks one catalog id, and POSTs /join.php. The port selects
 the game. The session file stays accounts/<account_id>/session.
 
 
-15. ruleset5 on the screen
+15. ruleset6 on the screen
 --------------------------
 
-The lab binary links ncurses for the play screen. A ruleset5
+The lab binary links ncurses for the play screen. A ruleset6
 snapshot uses that screen as five regions.
 
 The top bar is the display name, then health, thirst, and hunger
@@ -441,7 +441,7 @@ name is 1 to 20 letters or digits. A longer name, or a name
 with an underscore, sends the typed username instead. The
 account name stays in the logs.
 
-The map is the 10 by 10 grid from `rulesets/ruleset5/ruleset5.c`. Row numbers
+The map is the centered 9×9 from `rulesets/ruleset6/ruleset6.c`. Row numbers
 and the column axis are not drawn. Terrain comes
 from `proto_map_cell.material_id`, which is `terrain_id` on this
 ruleset. The five terrain types stay distinct: water, coast,
