@@ -8,8 +8,8 @@
  * session library: LGN1, then the daemon's view HELLO. A game name
  * is not placed on that frame. After the account line this process
  * reads the first snapshot and its action list. The snapshot's
- * ruleset id selects the drawing and the keys. Id 5 is ruleset5:
- * the 10 by 10 grid, terrain glyphs, and a pane of the movement
+ * ruleset id selects the drawing and the keys. Id 6 is ruleset6:
+ * the 9 by 9 window, terrain glyphs, and a pane of the movement
  * affordances. Key characters come from the config file. The sample
  * binds w a s d h b, and q quits. k, x, and i are edit keys.
  * i scans the cursor cell. g picks up and o drops. p pauses and
@@ -59,7 +59,6 @@
 #include "session/session.h"
 #include "belief.h"
 #include "client_config.h"
-#include "rulesets/ruleset5/ruleset5.h"
 #include "rulesets/ruleset6/ruleset6.h"
 #include "login/login.h"
 #include "view/view.h"
@@ -1346,7 +1345,6 @@ enum {
 static const struct ruleset_client *ruleset_for_id(uint32_t id)
 {
 	const struct ruleset_client *offer[] = {
-		client_ruleset5_export(),
 		client_ruleset6_export()
 	};
 	int n = (int)(sizeof offer / sizeof offer[0]);
@@ -1366,12 +1364,12 @@ static const struct ruleset_client *ruleset_for_id(uint32_t id)
 	return NULL;
 }
 
-/* Ruleset 5 and ruleset 6 share the affordance pane, the result
- * pane, and the cargo list.
+/* Ruleset 6 draws the affordance pane, the result pane, and the
+ * cargo list.
  */
 static int ruleset_rich(uint32_t id)
 {
-	return id == 5u || id == 6u;
+	return id == 6u;
 }
 
 /* Name table. count, then each name and its pad to 4 bytes.
@@ -1413,7 +1411,7 @@ static int read_name_table(int fd, struct view_image *view)
 	return 0;
 }
 
-/* ruleset5 only, after the name table. Every actor is consumed.
+/* Ruleset 6, after the name table. Every actor is consumed.
  * This account's actions are kept. 0 stored them. -1 is a bad set.
  */
 static int read_affords(int fd, struct view_image *view, uint64_t account)
@@ -1424,7 +1422,7 @@ static int read_affords(int fd, struct view_image *view, uint64_t account)
 	memset(&hdr, 0, sizeof hdr);
 	if (view_read(fd, &hdr, sizeof hdr) != 0)
 		return -1;
-	if (hdr.reserved != 0 || hdr.actor_count > PROTO_MAP5_AFFORD_ACTORS)
+	if (hdr.reserved != 0 || hdr.actor_count > PROTO_MAP6_AFFORD_ACTORS)
 		return -1;
 	for (a = 0; a < hdr.actor_count; a++) {
 		struct proto_view_afford_actor actor;
@@ -1435,19 +1433,19 @@ static int read_affords(int fd, struct view_image *view, uint64_t account)
 		if (view_read(fd, &actor, sizeof actor) != 0)
 			return -1;
 		if (actor.reserved0 != 0 || actor.reserved1 != 0 ||
-		    actor.action_count > PROTO_MAP5_AFFORD_ACTIONS)
+		    actor.action_count > PROTO_MAP6_AFFORD_ACTIONS)
 			return -1;
 		mine = account != 0 && actor.actor_id == account;
 		for (i = 0; i < actor.action_count; i++) {
 			struct proto_view_afford_action act;
-			struct proto_afford_target targets[PROTO_MAP5_AFFORD_TARGETS];
+			struct proto_afford_target targets[PROTO_MAP6_AFFORD_TARGETS];
 
 			memset(&act, 0, sizeof act);
 			memset(targets, 0, sizeof targets);
 			if (view_read(fd, &act, sizeof act) != 0)
 				return -1;
 			if (act.reserved != 0 ||
-			    act.target_count > PROTO_MAP5_AFFORD_TARGETS)
+			    act.target_count > PROTO_MAP6_AFFORD_TARGETS)
 				return -1;
 			if (act.target_count != 0 &&
 			    view_read(fd, targets,
@@ -1455,7 +1453,7 @@ static int read_affords(int fd, struct view_image *view, uint64_t account)
 				return -1;
 			if (!mine)
 				continue;
-			if (view->afford_count >= PROTO_MAP5_AFFORD_ACTIONS)
+			if (view->afford_count >= PROTO_MAP6_AFFORD_ACTIONS)
 				return -1;
 			view->affords[view->afford_count].action_id = act.action_id;
 			view->affords[view->afford_count].target_count = act.target_count;
@@ -1469,7 +1467,7 @@ static int read_affords(int fd, struct view_image *view, uint64_t account)
 	return 0;
 }
 
-/* ruleset5 only, after the affordance sets. The header is copied
+/* Ruleset 6, after the affordance sets. The header is copied
  * into an aligned local, then each item header, then that item's
  * name and pad. 0 stored this account's pack. -1 fails the frame.
  */
@@ -1483,7 +1481,7 @@ static int read_cargo(int fd, struct view_image *view, uint64_t account)
 		return -1;
 	if (hdr.account_id == 0 || hdr.account_id != account)
 		return -1;
-	if (hdr.cap != PROTO_MAP5_CARGO_CAP || hdr.count > PROTO_MAP5_CARGO_CAP ||
+	if (hdr.cap != PROTO_MAP6_CARGO_CAP || hdr.count > PROTO_MAP6_CARGO_CAP ||
 	    hdr.count > hdr.cap)
 		return -1;
 	view->cargo_account = hdr.account_id;
@@ -1875,8 +1873,8 @@ static int find_afford(const struct view_image *view, uint16_t action_id)
 	uint32_t i;
 	uint32_t n = view->afford_count;
 
-	if (n > PROTO_MAP5_AFFORD_ACTIONS)
-		n = PROTO_MAP5_AFFORD_ACTIONS;
+	if (n > PROTO_MAP6_AFFORD_ACTIONS)
+		n = PROTO_MAP6_AFFORD_ACTIONS;
 	for (i = 0; i < n; i++) {
 		if (view->affords[i].action_id == action_id)
 			return (int)i;
@@ -1889,8 +1887,8 @@ static int find_cargo(const struct view_image *view, uint64_t object_id)
 	uint32_t i;
 	uint32_t n = view->cargo_count;
 
-	if (n > PROTO_MAP5_CARGO_CAP)
-		n = PROTO_MAP5_CARGO_CAP;
+	if (n > PROTO_MAP6_CARGO_CAP)
+		n = PROTO_MAP6_CARGO_CAP;
 	for (i = 0; i < n; i++) {
 		if (view->cargo[i].object_id == object_id)
 			return (int)i;
@@ -1909,7 +1907,7 @@ static int take_object_body(const uint8_t *body, uint32_t n, struct proto_map_ob
 	memcpy(obj, body, sizeof *obj);
 	memcpy(&name_len, body + sizeof *obj, sizeof name_len);
 	memcpy(&reserved, body + sizeof *obj + sizeof name_len, sizeof reserved);
-	if (reserved != 0 || name_len > PROTO_MAP5_NAME_MAX)
+	if (reserved != 0 || name_len > PROTO_MAP6_NAME_MAX)
 		return -1;
 	if (n != (uint32_t)sizeof *obj + 4u + name_len + delta_name_pad(name_len))
 		return -1;
@@ -1963,7 +1961,7 @@ static void drop_name(struct view_image *view, uint64_t object_id)
 
 /* The actions frame arrives only with a snapshot. A delta leaves
  * that list stale unless it is rebuilt from afford rows that have
- * a target. ruleset5_legal uses the same rule.
+ * a target. The ruleset6 legal list uses the same rule.
  */
 static void refresh_actions(struct view_image *view)
 {
@@ -1972,8 +1970,8 @@ static void refresh_actions(struct view_image *view)
 	uint32_t i;
 	uint32_t afford_n = view->afford_count;
 
-	if (afford_n > PROTO_MAP5_AFFORD_ACTIONS)
-		afford_n = PROTO_MAP5_AFFORD_ACTIONS;
+	if (afford_n > PROTO_MAP6_AFFORD_ACTIONS)
+		afford_n = PROTO_MAP6_AFFORD_ACTIONS;
 	for (i = 0; i < afford_n; i++) {
 		uint32_t j;
 		uint16_t id = view->affords[i].action_id;
@@ -2130,7 +2128,7 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 			memcpy(&action_id, body + 8, sizeof action_id);
 			memcpy(&target_count, body + 10, sizeof target_count);
 			memcpy(&reserved, body + 12, sizeof reserved);
-			if (reserved != 0 || target_count > PROTO_MAP5_AFFORD_TARGETS)
+			if (reserved != 0 || target_count > PROTO_MAP6_AFFORD_TARGETS)
 				return -1;
 			if (n != 16u + (uint32_t)target_count *
 					       (uint32_t)sizeof(struct proto_afford_target))
@@ -2150,7 +2148,7 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 		if (code == PROTO_DELTA_AFFORD_REPLACE) {
 			if (slot < 0)
 				return -1;
-		} else if (slot >= 0 || view->afford_count >= PROTO_MAP5_AFFORD_ACTIONS) {
+		} else if (slot >= 0 || view->afford_count >= PROTO_MAP6_AFFORD_ACTIONS) {
 			return -1;
 		} else {
 			slot = (int)view->afford_count;
@@ -2188,7 +2186,7 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 			memcpy(&quantity, body + 20, sizeof quantity);
 			memcpy(&name_len, body + 24, sizeof name_len);
 			memcpy(&reserved, body + 26, sizeof reserved);
-			if (reserved != 0 || name_len > PROTO_MAP5_NAME_MAX)
+			if (reserved != 0 || name_len > PROTO_MAP6_NAME_MAX)
 				return -1;
 			if (n != 28u + name_len + delta_name_pad(name_len))
 				return -1;
@@ -2207,7 +2205,7 @@ static int apply_one(struct view_image *view, uint64_t account, uint16_t code,
 		if (code == PROTO_DELTA_CARGO_REPLACE) {
 			if (slot < 0)
 				return -1;
-		} else if (slot >= 0 || view->cargo_count >= PROTO_MAP5_CARGO_CAP) {
+		} else if (slot >= 0 || view->cargo_count >= PROTO_MAP6_CARGO_CAP) {
 			return -1;
 		} else {
 			slot = (int)view->cargo_count;
@@ -3561,7 +3559,7 @@ static int move_in_set(const struct view_image *view, uint16_t id)
 	return 0;
 }
 
-/* A ruleset5 move is sent only when that action has a target.
+/* A ruleset6 move is sent only when that action has a target.
  * Harvest is sent only when the set names exactly one entity.
  * Deposit is sent when the set names at least one carried item.
  */
@@ -4459,11 +4457,11 @@ static void write_cargo_text(const struct view_image *view, uint64_t selected)
 	}
 }
 
-/* Pipe form of the ruleset5 screen. The same words as the curses
+/* Pipe form of the ruleset6 screen. The same words as the curses
  * regions: the tick, the affordance lines, the result lines, and
  * every cargo line. 0 wrote them. -1 the map refused the buffer.
  */
-static int write_ruleset5_text(const struct ruleset_client *rules,
+static int write_ruleset_text(const struct ruleset_client *rules,
 			       const struct view_image *view, uint64_t account,
 			       const char *status, uint64_t selected,
 			       int cursor_live, int32_t cursor_x, int32_t cursor_y)
@@ -4497,7 +4495,7 @@ static void draw_text(const struct ruleset_client *rules,
 	if (ruleset_rich(view->ruleset_id)) {
 		if (!*text_first)
 			printf("\n");
-		write_ruleset5_text(rules, view, account, status, selected,
+		write_ruleset_text(rules, view, account, status, selected,
 				    cursor_live, cursor_x, cursor_y);
 	} else if (status != NULL && status[0] != '\0') {
 		printf("%s\n\n", status);
@@ -7057,7 +7055,7 @@ static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_un
 
 			if (view->cargo_count > 0)
 				selected = view->cargo[0].object_id;
-			if (write_ruleset5_text(rules, view, account, NULL, selected, 0, 0,
+			if (write_ruleset_text(rules, view, account, NULL, selected, 0, 0,
 						0) != 0)
 				text_rc = -1;
 		} else if (print_map(rules, view, account) != 0) {

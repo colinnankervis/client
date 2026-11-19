@@ -6,12 +6,12 @@
  * second copy. docs/architecture/ruleset.md.
  *
  * The snapshot carries ruleset_id, not the name. 0 names no
- * ruleset. 5 is ruleset5. 6 is ruleset6. Registration is the
+ * ruleset. 6 is ruleset6. Registration is the
  * explicit export. There is no constructor and no linker-only
  * table.
  *
  * The framework fills sim_tick, world_version, and agent_version
- * from the snapshot header. On ruleset 5 and ruleset 6 it also
+ * from the snapshot header. On ruleset 6 it also
  * fills the name table, the affordance sets, and the cargo
  * section that follow the objects. The sets kept are this
  * account's. The pack is that cargo section. A newer snapshot
@@ -23,7 +23,7 @@
  * Ruleset 6 adds the viewport at the end of this image. origin
  * is the world coordinate of local (0,0). Cells stay in world
  * coordinates. cell_watermark[i] is the watermark of cells[i].
- * A ruleset 5 image leaves have_window at 0.
+ * An image with no window leaves have_window at 0.
  */
 
 #ifndef GAME_RULESET_CONTRACT_H
@@ -62,7 +62,7 @@ struct view_result {
 struct view_afford {
 	uint16_t action_id;
 	uint16_t target_count;
-	struct proto_afford_target targets[PROTO_MAP5_AFFORD_TARGETS];
+	struct proto_afford_target targets[PROTO_MAP6_AFFORD_TARGETS];
 };
 
 /* One carried item from the cargo section. name is
@@ -93,11 +93,11 @@ struct view_image {
 	uint32_t name_count;
 	struct view_result results[VIEW_RESULT_CAP];
 	uint32_t result_count;
-	struct view_cargo_item cargo[PROTO_MAP5_CARGO_CAP];
+	struct view_cargo_item cargo[PROTO_MAP6_CARGO_CAP];
 	uint32_t cargo_count;
 	uint32_t cargo_cap;
 	uint64_t cargo_account;
-	struct view_afford affords[PROTO_MAP5_AFFORD_ACTIONS];
+	struct view_afford affords[PROTO_MAP6_AFFORD_ACTIONS];
 	uint32_t afford_count;
 	int have_window;
 	int32_t origin_x;
