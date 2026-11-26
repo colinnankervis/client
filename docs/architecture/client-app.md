@@ -456,8 +456,8 @@ actor id, `agent_mark` is 1, and `actor_id` is at or above
 `PROTO_AGENT_ACTOR_BASE`. The letter is `A` through `Z` from the
 raw id, and `@` when that raw id is 0 or above 26. Any other object is `?`. The name table after
 the object list names positioned entities. Harvest uses the one
-published harvest entity as `target_id`. Deposit uses the selected
-cargo id. Movement still sends target 1.
+published harvest entity as the command argument `target_id`. Deposit uses the selected
+cargo id. That field is `proto_action.target_id`. The simulation journal's `target_id` is the body the resource enters (`historian/docs/architecture/schema.md`). Movement still sends target 1.
 
 To the right of the map, a fixed pane is titled Affordances.
 Each snapshot clears that pane and draws it again from the
