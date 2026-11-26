@@ -87,7 +87,7 @@ struct client_binds client_binds;
 
 _Static_assert(PROTO_TOKEN_BYTES == 32, "raw key is 32 bytes");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "wire is little-endian");
-_Static_assert(PROTO_ACTION_DEATH + 1u == CLIENT_BIND_COUNT,
+_Static_assert(PROTO_ACTION_WITHDRAW + 1u == CLIENT_BIND_COUNT,
 	       "bind table covers every action id");
 _Static_assert(CLIENT_KEY_F1 + 11 == CLIENT_KEY_F12,
 	       "F1 through F12 are contiguous");
@@ -2688,7 +2688,8 @@ static uint64_t command_target(const struct view_image *view, uint16_t action_id
 {
 	uint64_t entity = 0;
 
-	if (action_id != PROTO_ACTION_HARVEST && action_id != PROTO_ACTION_DEPOSIT)
+	if (action_id != PROTO_ACTION_HARVEST && action_id != PROTO_ACTION_DEPOSIT &&
+	    action_id != PROTO_ACTION_WITHDRAW)
 		return 1;
 	if (!one_entity(view, action_id, &entity))
 		return 0;
@@ -3478,7 +3479,8 @@ static int aim_still(const struct view_image *view, uint16_t id)
 
 	if (!afforded(view, id))
 		return 0;
-	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_PICKUP) {
+	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW ||
+	    id == (uint16_t)PROTO_ACTION_PICKUP) {
 		row = afford_row(view, id);
 		return row != NULL && row->target_count > 1;
 	}
@@ -3569,7 +3571,7 @@ static int command_allowed(const struct view_image *view, uint16_t id)
 
 	if (!afforded(view, id))
 		return 0;
-	if (id == PROTO_ACTION_HARVEST)
+	if (id == PROTO_ACTION_HARVEST || id == PROTO_ACTION_WITHDRAW)
 		return one_entity(view, id, NULL);
 	if (id == PROTO_ACTION_DEPOSIT) {
 		row = afford_row(view, id);
@@ -3790,6 +3792,8 @@ static const char *action_label(uint16_t id, char *tmp, size_t n)
 		return "harvest";
 	if (id == PROTO_ACTION_DEPOSIT)
 		return "deposit";
+	if (id == PROTO_ACTION_WITHDRAW)
+		return "withdraw";
 	if (id == PROTO_ACTION_KICK)
 		return "kick";
 	if (id == PROTO_ACTION_DESTROY)
@@ -5608,7 +5612,8 @@ static int confirm_aim(struct play_state *st)
 
 	if (id == 0)
 		return 0;
-	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_PICKUP) {
+	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW ||
+	    id == (uint16_t)PROTO_ACTION_PICKUP) {
 		if (!target_at(&st->shown, id, st->cursor_x, st->cursor_y, NULL))
 			return 0;
 		queued = queue_action(st, id, 0);
@@ -5678,7 +5683,7 @@ static int start_command(struct play_state *st, uint16_t id)
 			return queue_action(st, id, 0);
 		return 0;
 	}
-	if (id == (uint16_t)PROTO_ACTION_HARVEST) {
+	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW) {
 		if (command_allowed(&st->shown, id))
 			return queue_action(st, id, 0);
 		row = afford_row(&st->shown, id);
@@ -6475,7 +6480,7 @@ static int aim_command(const struct view_image *live, uint16_t id, uint64_t type
 		*target = selected;
 		return 1;
 	}
-	if (id == (uint16_t)PROTO_ACTION_HARVEST) {
+	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW) {
 		if (one_entity(live, id, &entity) && command_allowed(live, id)) {
 			*target = entity;
 			return 1;
@@ -7196,7 +7201,7 @@ static int password_text_ok(const char *text)
  * still named PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored.
  * The six movement and cargo actions and QUIT are required. Kick,
  * destroy, death, create, terrain, pickup, drop, pause, unpause, trace
- * mode, trace target, and scan may be omitted. SAY, GM, and the cursor
+ * mode, trace target, scan, and withdraw may be omitted. SAY, GM, and the cursor
  * names may be omitted. An omitted GM uses ':' when that byte is free.
  * An omitted scan uses 'i' when that byte is free. A
  * value is one byte or one of UP, DOWN, LEFT, RIGHT, ENTER, and
@@ -7229,6 +7234,7 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_TRACE_MODE", (int)PROTO_ACTION_TRACE_MODE, 0 },
 	{ "PROTO_ACTION_TRACE_TARGET", (int)PROTO_ACTION_TRACE_TARGET, 0 },
 	{ "PROTO_ACTION_SCAN", (int)PROTO_ACTION_SCAN, 0 },
+	{ "PROTO_ACTION_WITHDRAW", (int)PROTO_ACTION_WITHDRAW, 0 },
 	{ "QUIT", -1, 1 },
 	{ "SAY", -2, 0 },
 	{ "GM", -7, 0 },

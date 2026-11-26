@@ -132,8 +132,10 @@ while a command is waiting for a cell. The cursor starts on the
 player when that wait begins. A later wait starts there again.
 Cursor keys do nothing until then. Movement, a harvest with one
 target, and deposit still use x 0 and y 0. Movement keeps
-target 1. Harvest puts the one published entity in `target_id`.
-Deposit puts the selected cargo id in `target_id`. Harvest or
+target 1. Harvest puts the one published entity in the command argument `target_id`.
+Deposit puts the selected cargo id in that same command argument.
+The simulation journal's `target_id` is the body the resource enters
+(`historian/docs/architecture/schema.md`). Harvest or
 pickup with one target is sent on the key. With more than one
 target the key waits, and Enter or the same key sends when the
 cell is one of the targets. Deposit is sent when the set lists
