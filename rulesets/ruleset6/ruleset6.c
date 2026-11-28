@@ -6,7 +6,7 @@
  * 26 is z. Any other account is @. An agent body, agent_mark 1
  * with actor_id at
  * or above PROTO_AGENT_ACTOR_BASE, is A through Z from the raw
- * id, and @ when that raw id is 0 or above 26. Designation 10
+ * id, and @ when that raw id is 0 or above 26. Designation 51
  * is &, designation 20 is #, and designation 11 is {. Anything
  * else is ?. Command characters come from the client config.
  * The only exported symbol is client_ruleset6_export.

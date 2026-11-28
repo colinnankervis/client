@@ -447,7 +447,7 @@ from `proto_map_cell.material_id`, which is `terrain_id` on this
 ruleset. The five terrain types stay distinct: water, coast,
 plains, forest, and mountain. Water draws `~`, coast draws `.`,
 plains draws `,`, forest draws `;`, and mountain draws `^`.
-Entities cover the terrain. Designation 10 is
+Entities cover the terrain. Designation 51 is
 `&`. Designation 20 is `#`. Designation 11 is `{`.
 A player's letter is fixed by account id. Account 1 is `a` and
 account 26 is `z`. Any other account is `@`. An agent body is

@@ -3237,7 +3237,7 @@ static int append_labeled_lines(const struct view_image *view, uint16_t id,
 static const char *choice_word(uint16_t action, uint64_t id)
 {
 	if (action == (uint16_t)PROTO_ACTION_CREATE) {
-		if (id == 10u)
+		if (id == 51u)
 			return "deer";
 		if (id == 20u)
 			return "hall";
