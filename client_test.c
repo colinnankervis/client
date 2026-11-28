@@ -405,7 +405,7 @@ static void write_scan_text(int fd, const char *text)
 }
 
 /* One row of a plains pipe grid. Nine glyphs and a newline.
- * A plains cell is ','. Account 8 at (px, py) is h. Scenery
+ * A plains cell is ','. Account 8 at (px, py) is 8. Scenery
  * at (sx, 0) is ?. The player covers the scenery. A negative
  * coordinate omits that object.
  */
@@ -419,7 +419,7 @@ static void plains_row(char *row, int y, int px, int py, int sx)
 		if (sx == x && y == 0)
 			glyph = '?';
 		if (px == x && py == y)
-			glyph = 'h';
+			glyph = '8';
 		row[x] = glyph;
 	}
 	row[9] = '\n';
@@ -752,6 +752,11 @@ static uint32_t afford_action_count(const struct proto_map_object *player,
 				n++;
 			continue;
 		}
+		if (ids[k] == (uint16_t)PROTO_ACTION_WITHDRAW) {
+			if (cargo != NULL && ncargo > 0)
+				n++;
+			continue;
+		}
 		if (bare_action(ids[k]) ||
 		    (ids[k] == (uint16_t)PROTO_ACTION_DROP &&
 		     cargo != NULL && ncargo > 0)) {
@@ -875,6 +880,22 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 					check(write_all(fd, &target, sizeof target) == 0,
 					      "write afford target");
 				}
+				continue;
+			}
+			if (ids[k] == (uint16_t)PROTO_ACTION_WITHDRAW) {
+				if (cargo == NULL || ncargo == 0)
+					continue;
+				memset(&act, 0, sizeof act);
+				memset(&target, 0, sizeof target);
+				act.action_id = ids[k];
+				act.target_count = 1;
+				target.entity_id = cargo[0].object_id;
+				target.x = 2;
+				target.y = 3;
+				check(write_all(fd, &act, sizeof act) == 0,
+				      "write afford action");
+				check(write_all(fd, &target, sizeof target) == 0,
+				      "write afford target");
 				continue;
 			}
 			if (!afford_target_for(ids[k], &objects[i], objects, nobj, &target))
@@ -2868,24 +2889,29 @@ static void test_web_session(int kind)
 	} else if (kind == 17 || kind == 18) {
 		struct proto_map_object objs[1];
 		uint32_t terrain[9][9];
-		uint16_t ids[4];
+		uint16_t ids[5];
+		uint64_t name_id;
+		const char *name_text;
 		struct test_item held;
 		uint32_t flags = 0;
 
-		ids[0] = (uint16_t)PROTO_ACTION_KICK;
-		ids[1] = (uint16_t)PROTO_ACTION_DROP;
-		ids[2] = (uint16_t)PROTO_ACTION_PAUSE;
-		ids[3] = (uint16_t)PROTO_ACTION_UNPAUSE;
+		ids[0] = (uint16_t)PROTO_ACTION_WITHDRAW;
+		ids[1] = (uint16_t)PROTO_ACTION_KICK;
+		ids[2] = (uint16_t)PROTO_ACTION_DROP;
+		ids[3] = (uint16_t)PROTO_ACTION_PAUSE;
+		ids[4] = (uint16_t)PROTO_ACTION_UNPAUSE;
 		fill_plains(terrain);
 		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + 8, 0, 0, 30);
 		held.object_id = 1000;
 		held.kind = 11;
 		held.quantity = 1;
 		held.name = "meat";
+		name_id = 1000;
+		name_text = "meat";
 		if (kind == 18)
 			flags = (uint32_t)PROTO_VIEW_PAUSE_GM;
-		write_ruleset6(game_fd, 1, (uint64_t)kind, terrain, objs, 1, ids, 4,
-			       NULL, NULL, 0, &held, 1, flags);
+		write_ruleset6(game_fd, 1, (uint64_t)kind, terrain, objs, 1, ids, 5,
+			       &name_id, &name_text, 1, &held, 1, flags);
 	} else {
 		write_plains(game_fd, 1, 1, -1, -1, -1, NULL, 0);
 	}
@@ -2921,16 +2947,16 @@ static void test_web_session(int kind)
 		for (y = 8; y >= 0; y--) {
 			memset(glyphs, ',', sizeof glyphs);
 			if (y == 8)
-				glyphs[8] = 'j';
+				glyphs[8] = 'P';
 			if (y == 1)
-				memcpy(glyphs, "abcdefghi", 9);
+				memcpy(glyphs, "123456789", 9);
 			if (y == 2) {
-				glyphs[0] = 'A';
-				glyphs[1] = 'Z';
-				glyphs[2] = '@';
-				glyphs[3] = '@';
-				glyphs[4] = 'B';
-				glyphs[5] = '&';
+				glyphs[0] = 'P';
+				glyphs[1] = 'P';
+				glyphs[2] = 'P';
+				glyphs[3] = 'P';
+				glyphs[4] = 'd';
+				glyphs[5] = 'd';
 				glyphs[6] = '{';
 			}
 			if (y == 0) {
@@ -2955,13 +2981,6 @@ static void test_web_session(int kind)
 			     "E -> (8,1)\n"
 			     "S -> (7,0)\n"
 			     "W -> (6,1)\n"
-			     "51 deer\n"
-			     "20 hall\n"
-			     "1 water\n"
-			     "2 coast\n"
-			     "3 plains\n"
-			     "4 forest\n"
-			     "5 mountain\n"
 			     "F1 trace\n"
 			     "F2 target\n"
 			     "results\ncargo:\nempty\n");
@@ -2987,11 +3006,13 @@ static void test_web_session(int kind)
 
 		afford = kind == 18
 			? "affordances\n"
+			  "l meat (2,3)\n"
 			  "k kick\n"
 			  "p pause\n"
 			  "u unpause\n"
 			  "o meat\n"
 			: "affordances\n"
+			  "l meat (2,3)\n"
 			  "k kick\n"
 			  "o meat\n"
 			  "p pause\n"
@@ -3003,7 +3024,7 @@ static void test_web_session(int kind)
 		for (y = 8; y >= 0; y--) {
 			memset(row, ',', 9);
 			if (y == 0)
-				row[0] = 'h';
+				row[0] = '8';
 			row[9] = '\n';
 			row[10] = '\0';
 			check(n + 10 < sizeof expect, "pause place expect room");
@@ -3922,8 +3943,8 @@ static void write_object_replace_name(int fd, uint64_t generation, uint64_t sim_
 	write_view_msg(fd, (uint16_t)PROTO_VIEW_DELTA, PROTO_VIEW_MAGIC, payload, n);
 }
 
-/* Bottom row of a plains grid. Account 8 is h. A deer is &.
- * A negative column omits that glyph. h is drawn over the deer.
+/* Bottom row of a plains grid. Account 8 is 8. A deer is d.
+ * A negative column omits that glyph. 8 is drawn over the deer.
  */
 static void y0_row(char *row, int hx, int deer)
 {
@@ -3932,9 +3953,9 @@ static void y0_row(char *row, int hx, int deer)
 	for (x = 0; x < 9; x++)
 		row[x] = ',';
 	if (deer >= 0 && deer < 9)
-		row[deer] = '&';
+		row[deer] = 'd';
 	if (hx >= 0 && hx < 9)
-		row[hx] = 'h';
+		row[hx] = '8';
 	row[9] = '\n';
 	row[10] = '\0';
 }
@@ -4476,7 +4497,7 @@ static void test_play(int kind)
 		finished = 1;
 		check(cap.status == 0, "play delta exits 0");
 		check(strstr(cap.err, "client: view failed\n") == NULL, "play delta stays up");
-		check(strstr(cap.out, ",,,h,,,,,\n") == NULL, "play delta leaves the player");
+		check(strstr(cap.out, ",,,8,,,,,\n") == NULL, "play delta leaves the player");
 		goto done;
 	}
 	if (kind == 22) {
@@ -4721,6 +4742,37 @@ static void test_play(int kind)
 			goto done;
 		}
 		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_SCAN, 1, 1, 0);
+		{
+			struct proto_map_object objs[1];
+			uint32_t terrain[9][9];
+			uint16_t ids[1];
+			uint64_t name_id = 1000;
+			const char *name_text = "meat";
+			struct test_item held;
+			int prompts;
+
+			if (settle_err(child.err_fd, &cap) != 0) {
+				check(0, "play withdraw settle");
+				goto done;
+			}
+			prompts = count_of(cap.err, "> ");
+			fill_plains(terrain);
+			put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+			ids[0] = (uint16_t)PROTO_ACTION_WITHDRAW;
+			held.object_id = 1000;
+			held.kind = 11;
+			held.quantity = 1;
+			held.name = "meat";
+			write_ruleset6(game_fd, 2, 2, terrain, objs, 1, ids, 1, &name_id,
+				       &name_text, 1, &held, 1, 0);
+			if (wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+			    write_fd_all(master, "l") != 0 ||
+			    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+				check(0, "play withdraw default");
+				goto done;
+			}
+			check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_WITHDRAW, 1000);
+		}
 		if (write_fd_all(master, "q\n") != 0) {
 			check(0, "play scan quit");
 			goto done;
@@ -4939,6 +4991,27 @@ static void test_play(int kind)
 			goto done;
 		}
 		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":create 11\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play create bare");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_CREATE, 3, 4, 11);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play create bare settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":terrain 9\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play terrain unknown");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
 		if (write_fd_all(master, ":terrain 3\n") != 0 ||
 		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
 		    !stayed_quiet(game_fd, 120) ||
@@ -4965,6 +5038,7 @@ static void test_play(int kind)
 			check(0, "play edit child");
 		finished = 1;
 		check(cap.status == 0, "play edit exits 0");
+		check(strstr(cap.out, "terrain 9 unknown\n") != NULL, "play terrain unknown note");
 		check(strstr(cap.err, "client: view failed\n") == NULL, "play edit stays up");
 		goto done;
 	}
@@ -5143,7 +5217,7 @@ static void test_play(int kind)
 			memset(glyphs, ',', sizeof glyphs);
 			if (y == 0) {
 				glyphs[0] = '~';
-				glyphs[1] = 'h';
+				glyphs[1] = '8';
 				glyphs[2] = '^';
 			}
 			for (i = 0; i < 9; i++)
@@ -5152,7 +5226,7 @@ static void test_play(int kind)
 		}
 		grid[gn] = '\0';
 		memcpy(hall_grid, grid, gn + 1);
-		hall_row = strstr(hall_grid, "~h^");
+		hall_row = strstr(hall_grid, "~8^");
 		check(hall_row != NULL, "play ruleset6 hall row");
 		if (hall_row != NULL)
 			hall_row[2] = '#';
@@ -5354,8 +5428,8 @@ static void test_play(int kind)
 			check(0, "play ruleset6 transcript fits");
 		check(cap.status == 0, "play ruleset6 exits 0");
 		check_transcript(&cap, transcript, "play ruleset6 transcript");
-		check(strstr(cap.out, "~h^") != NULL, "play ruleset6 glyph stayed");
-		check(strstr(cap.out, "~h#") != NULL, "play ruleset6 hall glyph");
+		check(strstr(cap.out, "~8^") != NULL, "play ruleset6 glyph stayed");
+		check(strstr(cap.out, "~8#") != NULL, "play ruleset6 hall glyph");
 		check(strstr(cap.err, "client: view failed\n") == NULL,
 		      "play ruleset6 stays up");
 		goto done;

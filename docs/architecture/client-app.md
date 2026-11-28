@@ -444,17 +444,20 @@ account name stays in the logs.
 The map is the centered 9×9 from `rulesets/ruleset6/ruleset6.c`. Row numbers
 and the column axis are not drawn. Terrain comes
 from `proto_map_cell.material_id`, which is `terrain_id` on this
-ruleset. The five terrain types stay distinct: water, coast,
-plains, forest, and mountain. Water draws `~`, coast draws `.`,
+ruleset. The five terrain types stay distinct: water, desert,
+plains, forest, and mountain. Id 2 stays the coast terrain.
+Water draws `~`, desert draws `.`,
 plains draws `,`, forest draws `;`, and mountain draws `^`.
-Entities cover the terrain. Designation 51 is
-`&`. Designation 20 is `#`. Designation 11 is `{`.
-A player's letter is fixed by account id. Account 1 is `a` and
-account 26 is `z`. Any other account is `@`. An agent body is
-drawn before that test. Its object id is the player base plus its
-actor id, `agent_mark` is 1, and `actor_id` is at or above
-`PROTO_AGENT_ACTOR_BASE`. The letter is `A` through `Z` from the
-raw id, and `@` when that raw id is 0 or above 26. Any other object is `?`. The name table after
+Entities cover the terrain. The glyph is the designation.
+Kind 30 draws a digit for a login account 1 through 9, using
+the object id minus `PROTO_PLAYER_OBJECT_BASE`, and `P` for any
+other kind 30. Kind 31 is `p`, 40 is `H`, 41 is `h`, 50 is `D`,
+51 is `d`, 60 is `R`, 61 is `r`, 70 is `S`, 71 is `s`, 80 is `L`,
+81 is `l`, 90 is `B`, 91 is `b`, 20 is `#`, 22 is `@`, and 11 is
+`{`. Anything else is `?`. Two kind-30 bodies keep the first.
+Among the living letters 40, 50, 60, 70, 80, and 90 the lowest
+kind wins, and the same rule covers the corpse letters. A
+kind-30 body covers a letter on the same cell. The name table after
 the object list names positioned entities. Harvest uses the one
 published harvest entity as the command argument `target_id`. Deposit uses the selected
 cargo id. That field is `proto_action.target_id`. The simulation journal's `target_id` is the body the resource enters (`historian/docs/architecture/schema.md`). Movement still sends target 1.
@@ -466,8 +469,10 @@ this account's. W is north, D is east, S is south, and A is
 west. Each published move is one line, `N -> (x,y)`. A harvest
 target is the configured character, the name, and the cell. With
 the sample file that is `h <name> (x,y)`, using the name table
-or the entity id. A deposit target uses the cargo array or the
-decimal id, at the hall cell. With the sample file that is
+or the entity id. A withdraw target is the next line, the same
+shape, and the sample file binds it to `l`. The name is the
+table entry. The cell is the holder's cell. A deposit target uses the cargo array or the
+decimal id, at that hall or bag. With the sample file that is
 `j <cargo name> (x,y)`. There can be more
 than one deposit line. An empty set reads `none`. The pane is
 advisory. A movement key whose action has no target in the
@@ -476,11 +481,13 @@ has exactly one target. More than one harvest or pickup target
 waits for a cell after the key. Enter, or the same key, sends
 when the cell is one of the targets. Drop, kick, and destroy
 wait the same way. The first press does not send. Create and
-terrain are not keys. A game master types `create <number>` or
+terrain are not keys and are not listed in the pane. A game master types `create <number>` or
 `terrain <number>` on the GM line. Enter on that line opens
 the cursor on the player and sends nothing. Enter on the
-cursor sends that cell. The number has to be in the action's
-row. The deposit key sends when the set lists
+cursor sends that cell. Create accepts any number at least 1
+and does not look it up in the action's row. Terrain opens the
+cursor only when the number is in that row. Any other terrain
+number notes `terrain <number> unknown` and sends nothing. The deposit key sends when the set lists
 deposit with at least one target and the selected id is one of
 them. The sample binds those keys to `h` and `j`. A bind may be
 a byte or one of `UP`, `DOWN`, `LEFT`, `RIGHT`, `ENTER`, and
@@ -504,7 +511,7 @@ The GM line draws `:` there instead. The `/` key opens the say
 line with `/` already entered. The row
 stays reserved when the mark is off.
 
-Kick, destroy, create, and terrain leave that pane. On the curses
+Kick, destroy, death, scan, trace, and target leave that pane. Create and terrain are not on it. On the curses
 screen they are their own list, each line flush to the right edge,
 starting on the row under the status bar. The list has no reverse
 title. Pause and unpause stay in the Affordances pane unless the
