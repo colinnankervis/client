@@ -73,20 +73,20 @@ view is `ruleset6.md` in this directory. The library is
 `build/libruleset6.a`, built from `rulesets/ruleset6/ruleset6.c`.
 Row numbers and the column axis are not drawn. The
 cell's `material_id` is `terrain_id`. The five types stay
-distinct: 1 water, 2 coast, 3 plains, 4 forest, and 5 mountain.
-Water draws `~`, coast draws `.`, plains draws `,`, forest
+distinct: 1 water, 2 desert, 3 plains, 4 forest, and 5 mountain.
+Id 2 stays `PROTO_TERRAIN_COAST`.
+Water draws `~`, desert draws `.`, plains draws `,`, forest
 draws `;`, and mountain draws `^`. An entity covers the
-terrain. An agent body is tested first. Its object id is
-`PROTO_PLAYER_OBJECT_BASE` plus its actor id, and `agent_mark` is 1
-with `actor_id` at or above `PROTO_AGENT_ACTOR_BASE`. The raw id is
-that actor id minus the agent base. Raw 1 is `A` and raw 26 is `Z`.
-Raw 0 or above 26 is `@`. A player is an object at or above
-`PROTO_PLAYER_OBJECT_BASE` that is not an agent body. The account
-id is that object id minus the base. Account 1 is `a` and account
-26 is `z`. Any other account is `@`. The letter stays with the
-account. A player letter covers that cell.
-Designation 51 is `&`. Designation 20 is `#`. Designation 11 is
-`{`. Anything else is `?`.
+terrain. The glyph is the designation. Kind 30 draws a digit
+for a login account 1 through 9, using the object id minus
+`PROTO_PLAYER_OBJECT_BASE`, and `P` for any other kind 30.
+Kind 31 is `p`, 40 is `H`, 41 is `h`, 50 is `D`, 51 is `d`,
+60 is `R`, 61 is `r`, 70 is `S`, 71 is `s`, 80 is `L`, 81 is
+`l`, 90 is `B`, 91 is `b`, 20 is `#`, 22 is `@`, and 11 is
+`{`. Anything else is `?`. Two kind-30 bodies keep the first.
+Among the living letters 40, 50, 60, 70, 80, and 90 the lowest
+kind wins, and the same rule covers the corpse letters. A
+kind-30 body covers a letter on the same cell.
 Command characters come from the key file. The names are the
 protocol symbols. `QUIT` is the client's own key. The sample
 `client.conf` binds `PROTO_ACTION_W` to `w` (north),
@@ -101,7 +101,9 @@ and `PROTO_ACTION_DROP` to
 `u`. `PROTO_ACTION_TRACE_MODE` is `F1` and
 `PROTO_ACTION_TRACE_TARGET` is `F2`. Those nine lines may be
 omitted. `PROTO_ACTION_SCAN` is `i` in the sample and may be
-omitted; an omitted scan name uses `i`. Create and terrain are
+omitted; an omitted scan name uses `i`. `PROTO_ACTION_WITHDRAW`
+is `l` in the sample and may be omitted; an omitted withdraw
+name uses `l`. Create and terrain are
 not keys. `SAY` is `ENTER`. It is the
 client's own key, like `QUIT`, and it may be omitted. That key
 edits a line on the bottom row. The `>` is drawn when that line
@@ -130,9 +132,10 @@ the cursor and does not run an action or select cargo.
 The highlight and the `(x,y)` on the status bar are drawn only
 while a command is waiting for a cell. The cursor starts on the
 player when that wait begins. A later wait starts there again.
-Cursor keys do nothing until then. Movement, a harvest with one
+Cursor keys do nothing until then. Movement, a harvest or withdraw with one
 target, and deposit still use x 0 and y 0. Movement keeps
 target 1. Harvest puts the one published entity in the command argument `target_id`.
+Withdraw does the same for the one published item.
 Deposit puts the selected cargo id in that same command argument.
 The simulation journal's `target_id` is the body the resource enters
 (`historian/docs/architecture/schema.md`). Harvest or
@@ -147,12 +150,13 @@ Drop sends the selected cargo id with that cell. Pause and
 unpause send `x` 0, `y` 0, and `target_id` 0, and do not raise
 the highlight. Create and terrain are not keys. A game master
 types `create <number>` or `terrain <number>` on the GM line.
-Enter on that line does not send. It opens the cursor on the
-player when the number is in that action's row. Enter then
-sends the cursor cell. The number is the designation, 10 or
-20, or the terrain id, 1 through 5. A number that is not in
-the row notes `create <number> unknown` or
-`terrain <number> unknown` and does not open the cursor. A
+Enter on that line does not send. Create opens the cursor on
+the player for any number at least 1. Terrain opens it when
+the number is in that action's row. Enter then
+sends the cursor cell. The create number is the designation.
+The terrain number is an id from 1 through 5. A terrain number
+that is not in the row notes `terrain <number> unknown` and
+does not open the cursor. A
 missing number, an extra token, or a leading zero is a bad
 command. Trace and target wait for digits
 and leave the highlight down. Enter sends `x` 0, `y` 0, and the
@@ -166,7 +170,7 @@ The framework prints `sim_tick` on the top bar. A snapshot with
 game master puts `GM` at the right edge. It keeps a result
 block, keeps a fixed Affordances pane to the right of the map,
 and keeps the cargo pane one column to the right of that.
-Kick, destroy, create, terrain, trace, and target are a second
+Kick, destroy, death, scan, trace, and target are a second
 list, flush to the right edge of the curses screen, on the row
 under the status bar. That list has no title. Pause and unpause
 stay in the Affordances pane. A snapshot with `PROTO_VIEW_PAUSE_GM`
@@ -183,19 +187,16 @@ A harvest target is the configured character, a space, the name,
 and the cell. With the sample file that line is `h <name> (x,y)`.
 The name is the table
 entry for that entity, or the entity id when the table has none.
-A deposit target uses the same shape. With the sample file it is
+A withdraw target is the next line and uses that same shape.
+With the sample file it is `l <name> (x,y)`. The cell is the
+holder's cell. A deposit target uses the same shape. With the sample file it is
 `j <cargo name> (x,y)`. The name comes from
 the cargo array, or the decimal id when that id is absent. The
-cell is the hall cell, for display. There can be more than one
-deposit line. Kick and destroy are one word each. Trace and target are one
+cell is the hall or bag, for display. There can be more than one
+deposit line. Kick, destroy, death, and scan are one word each. Trace and target are one
 word each. With the sample file those lines are `F1 trace` and
 `F2 target`. A result for those ids reads `trace` or `target`
-and the result word. A create
-line is the designation and a fixed name: `10 deer` or
-`20 hall`. A terrain line is the terrain id and a fixed name:
-`1 water`, `2 coast`, `3 plains`, `4 forest`, `5 mountain`.
-An id with no fixed name is the number alone. These lines have
-no key prefix. They do not use the object name table.
+and the result word. Create and terrain are not listed.
 Pickup keeps the cell. Drop names the carried item. An empty set reads `none`. A movement key with no
 target in that set is not sent. A result of
 `PROTO_RESULT_NOT_AFFORDED` reads `not afforded`. A pipe prints

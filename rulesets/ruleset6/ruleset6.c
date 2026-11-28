@@ -1,15 +1,11 @@
 /* ruleset6. A 9 by 9 viewport. The actor is at local (4,4).
  * A cell shows terrain unless an entity stands on it. Water
- * draws ~, coast draws ., plains draws ,, forest draws ;,
- * and mountain draws ^. Terrain 0 draws a space. A player's
- * letter is fixed by account id: account 1 is a and account
- * 26 is z. Any other account is @. An agent body, agent_mark 1
- * with actor_id at
- * or above PROTO_AGENT_ACTOR_BASE, is A through Z from the raw
- * id, and @ when that raw id is 0 or above 26. Designation 51
- * is &, designation 20 is #, and designation 11 is {. Anything
- * else is ?. Command characters come from the client config.
- * The only exported symbol is client_ruleset6_export.
+ * draws ~, desert (terrain 2) draws ., plains draws ,, forest
+ * draws ;, and mountain draws ^. Terrain 0 draws a space.
+ * An entity glyph comes from its designation. Kind 30 uses the
+ * login account: 1 through 9 draw that digit, and any other
+ * kind-30 body draws P. Command characters come from the client
+ * config. The only exported symbol is client_ruleset6_export.
  */
 
 #include "rulesets/ruleset6/ruleset6.h"
@@ -32,47 +28,73 @@ static void text_putc(struct text_buf *b, char c)
 		b->data[b->len++] = c;
 }
 
-static int is_player(const struct proto_map_object *obj)
+/* 0 is a login player and covers the cell. 1 is a living letter.
+ * 2 is a corpse letter. Then a bag, a hall, meat, and anything else.
+ */
+static int glyph_class(uint32_t kind)
 {
-	return obj->object_id >= PROTO_PLAYER_OBJECT_BASE;
+	if (kind == 30u)
+		return 0;
+	if (kind == 40u || kind == 50u || kind == 60u || kind == 70u || kind == 80u ||
+	    kind == 90u)
+		return 1;
+	if (kind == 31u || kind == 41u || kind == 51u || kind == 61u || kind == 71u ||
+	    kind == 81u || kind == 91u)
+		return 2;
+	if (kind == 22u)
+		return 3;
+	if (kind == 20u)
+		return 4;
+	if (kind == 11u)
+		return 5;
+	return 6;
 }
 
-static char player_glyph(uint64_t object_id)
+static char kind_glyph(uint32_t kind, uint64_t object_id)
 {
-	uint64_t account;
+	if (kind == 30u) {
+		uint64_t account;
 
-	if (object_id < PROTO_PLAYER_OBJECT_BASE)
+		if (object_id >= PROTO_PLAYER_OBJECT_BASE) {
+			account = object_id - PROTO_PLAYER_OBJECT_BASE;
+			if (account >= 1u && account <= 9u)
+				return (char)('0' + (int)account);
+		}
+		return 'P';
+	}
+	if (kind == 31u)
+		return 'p';
+	if (kind == 40u)
+		return 'H';
+	if (kind == 41u)
+		return 'h';
+	if (kind == 50u)
+		return 'D';
+	if (kind == 51u)
+		return 'd';
+	if (kind == 60u)
+		return 'R';
+	if (kind == 61u)
+		return 'r';
+	if (kind == 70u)
+		return 'S';
+	if (kind == 71u)
+		return 's';
+	if (kind == 80u)
+		return 'L';
+	if (kind == 81u)
+		return 'l';
+	if (kind == 90u)
+		return 'B';
+	if (kind == 91u)
+		return 'b';
+	if (kind == 22u)
 		return '@';
-	account = object_id - PROTO_PLAYER_OBJECT_BASE;
-	if (account < 1u || account > 26u)
-		return '@';
-	return (char)('a' + (int)(account - 1u));
-}
-
-static int glyph_rank(char glyph, char first)
-{
-	if (glyph >= first && glyph <= (char)(first + 25))
-		return (int)(glyph - first);
-	return 26;
-}
-
-static int is_agent_body(const struct proto_map_object *obj)
-{
-	return obj->agent_mark == 1 &&
-	       obj->actor_id >= PROTO_AGENT_ACTOR_BASE &&
-	       obj->actor_id < PROTO_PLAYER_OBJECT_BASE;
-}
-
-static char agent_glyph(uint64_t actor_id)
-{
-	uint64_t raw;
-
-	if (actor_id < PROTO_AGENT_ACTOR_BASE)
-		return '@';
-	raw = actor_id - PROTO_AGENT_ACTOR_BASE;
-	if (raw < 1u || raw > 26u)
-		return '@';
-	return (char)('A' + (int)(raw - 1u));
+	if (kind == 20u)
+		return '#';
+	if (kind == 11u)
+		return '{';
+	return '?';
 }
 
 /* Every local pair once. World coordinate is origin plus local.
@@ -140,62 +162,38 @@ static char terrain_at(const struct view_image *view, int32_t x, int32_t y)
 	return ' ';
 }
 
-/* A player letter covers the cell. An agent letter is next. Then
- * a deer, a hall, meat, and any other object. The earliest letter
- * of each alphabet wins. x and y are world coordinates.
+/* Kind 30 covers the cell. Otherwise the lowest living letter
+ * wins, then the lowest corpse letter, then a bag, a hall, and
+ * meat. A named glyph beats ?. x and y are world coordinates.
  */
 static char ruleset6_glyph(const struct view_image *view, int32_t x, int32_t y)
 {
-	char best_player = 0;
-	char best_agent = 0;
-	int deer = 0;
-	int hall = 0;
-	int meat = 0;
-	int other = 0;
+	int have = 0;
+	int best_class = 7;
+	uint32_t best_kind = 0;
+	char best = 0;
 	uint32_t i;
 
 	for (i = 0; i < view->object_count; i++) {
 		const struct proto_map_object *obj = &view->objects[i];
-		char glyph;
+		int class;
 
 		if (obj->x != x || obj->y != y)
 			continue;
-		if (is_agent_body(obj)) {
-			glyph = agent_glyph(obj->actor_id);
-			if (best_agent == 0 ||
-			    glyph_rank(glyph, 'A') < glyph_rank(best_agent, 'A'))
-				best_agent = glyph;
+		class = glyph_class(obj->designation_id);
+		if (have && class > best_class)
 			continue;
-		}
-		if (is_player(obj)) {
-			glyph = player_glyph(obj->object_id);
-			if (best_player == 0 ||
-			    glyph_rank(glyph, 'a') < glyph_rank(best_player, 'a'))
-				best_player = glyph;
+		if (have && class == best_class &&
+		    ((class != 1 && class != 2) || obj->designation_id >= best_kind))
 			continue;
-		}
-		if (obj->designation_id == RULESET6_KIND_DEER)
-			deer = 1;
-		else if (obj->designation_id == RULESET6_KIND_HALL)
-			hall = 1;
-		else if (obj->designation_id == RULESET6_KIND_MEAT)
-			meat = 1;
-		else
-			other = 1;
+		have = 1;
+		best_class = class;
+		best_kind = obj->designation_id;
+		best = kind_glyph(obj->designation_id, obj->object_id);
 	}
-	if (best_player != 0)
-		return best_player;
-	if (best_agent != 0)
-		return best_agent;
-	if (deer)
-		return '&';
-	if (hall)
-		return '#';
-	if (meat)
-		return '{';
-	if (other)
-		return '?';
-	return terrain_at(view, x, y);
+	if (!have)
+		return terrain_at(view, x, y);
+	return best;
 }
 
 /* Up is +y, so local y 8 is the first row. World is origin plus local. */

@@ -8,7 +8,7 @@ The client’s perception of the ruleset is called the presentation. For Ruleset
 
 ## Merge
 
-The live view is still one window. That window carries origin, publisher, and `world_gen`. There is no geometry-id field. Cells and objects in the sent window stay in world coordinates. The curses view keeps the player body fixed at the center and slides the map underneath. Live cells are full intensity. When the account flag is set, those same cells are also merged into the in-memory cache by world coordinate. Remembered cells are drawn only after key `m`.
+The live view is still one window. That window carries origin, publisher, and `world_gen`. There is no geometry-id field. Cells and objects in the sent window stay in world coordinates. The curses view keeps the viewpoint fixed at the center and slides the map underneath. A carried player is centered on the holder, and the center cell shows that holder. Live cells are full intensity. When the account flag is set, those same cells are also merged into the in-memory cache by world coordinate. Remembered cells are drawn only after key `m`.
 
 ## Persistence
 

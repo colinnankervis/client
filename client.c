@@ -3230,66 +3230,6 @@ static int append_labeled_lines(const struct view_image *view, uint16_t id,
 	return n;
 }
 
-/* The number is the argument on the GM line. The word is fixed.
- * The object name table is not used: these ids are designations
- * and terrain ids, and a scenery object can share the number.
- */
-static const char *choice_word(uint16_t action, uint64_t id)
-{
-	if (action == (uint16_t)PROTO_ACTION_CREATE) {
-		if (id == 51u)
-			return "deer";
-		if (id == 20u)
-			return "hall";
-		return NULL;
-	}
-	if (action == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
-		if (id == PROTO_TERRAIN_WATER)
-			return "water";
-		if (id == PROTO_TERRAIN_COAST)
-			return "coast";
-		if (id == PROTO_TERRAIN_PLAINS)
-			return "plains";
-		if (id == PROTO_TERRAIN_FOREST)
-			return "forest";
-		if (id == PROTO_TERRAIN_MOUNTAIN)
-			return "mountain";
-	}
-	return NULL;
-}
-
-static int append_choice_lines(const struct view_image *view, uint16_t id,
-			       struct client_key key, char lines[][AFFORD_TEXT], int cap, int n)
-{
-	const struct view_afford *row;
-	uint16_t t;
-
-	row = afford_row(view, id);
-	if (row == NULL)
-		return n;
-	for (t = 0; t < row->target_count && n < cap; t++) {
-		uint64_t entity = row->targets[t].entity_id;
-		const char *word = choice_word(id, entity);
-		char prefix[8];
-
-		key_prefix(key, prefix, sizeof prefix);
-		if (prefix[0] != '\0' && word != NULL)
-			snprintf(lines[n], AFFORD_TEXT, "%s%llu %s", prefix,
-				 (unsigned long long)entity, word);
-		else if (prefix[0] != '\0')
-			snprintf(lines[n], AFFORD_TEXT, "%s%llu", prefix,
-				 (unsigned long long)entity);
-		else if (word != NULL)
-			snprintf(lines[n], AFFORD_TEXT, "%llu %s",
-				 (unsigned long long)entity, word);
-		else
-			snprintf(lines[n], AFFORD_TEXT, "%llu",
-				 (unsigned long long)entity);
-		n++;
-	}
-	return n;
-}
-
 static int append_word(struct client_key key, const char *word, char lines[][AFFORD_TEXT],
 		       int cap, int n)
 {
@@ -3354,19 +3294,16 @@ static int append_field_lines(const struct view_image *view, char lines[][AFFORD
 	return n;
 }
 
-/* Kick, destroy, death, scan, create, terrain, trace, and target.
- * A game master is the only account that receives these rows.
- * Pause and unpause join this list when the snapshot says the
- * pause switch is gm. Trace and target are one word each.
- * Create and terrain lines are the number and the word, with
- * no key. The marker target is not printed.
+/* Kick, destroy, death, scan, trace, and target. A game master
+ * is the only account that receives these rows. Pause and unpause
+ * join this list when the snapshot says the pause switch is gm.
+ * Each of those is one word. Create and terrain stay colon
+ * commands and are not listed. The marker target is not printed.
  */
 static int format_gm_affordances(const struct view_image *view, char lines[][AFFORD_TEXT], int cap)
 {
-	struct client_key bare;
 	int n = 0;
 
-	memset(&bare, 0, sizeof bare);
 	if (cap < 1)
 		return 0;
 	if (afford_row(view, (uint16_t)PROTO_ACTION_KICK) != NULL)
@@ -3379,8 +3316,6 @@ static int format_gm_affordances(const struct view_image *view, char lines[][AFF
 				n);
 	if (afford_row(view, (uint16_t)PROTO_ACTION_SCAN) != NULL)
 		n = append_word(client_binds.by_action[PROTO_ACTION_SCAN], "scan", lines, cap, n);
-	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_CREATE, bare, lines, cap, n);
-	n = append_choice_lines(view, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, bare, lines, cap, n);
 	if (afford_row(view, (uint16_t)PROTO_ACTION_TRACE_MODE) != NULL)
 		n = append_word(client_binds.by_action[PROTO_ACTION_TRACE_MODE], "trace", lines,
 				cap, n);
@@ -3392,9 +3327,9 @@ static int format_gm_affordances(const struct view_image *view, char lines[][AFF
 	return n;
 }
 
-/* Movement, harvest, deposit, pickup, drop, and pause. Pause
- * leaves this list when the pause switch is gm. The game master
- * rows are a separate list.
+/* Movement, harvest, withdraw, deposit, pickup, drop, and pause.
+ * Withdraw names an item in another pack and prints that pack's
+ * cell. Pause leaves this list when the pause switch is gm.
  */
 static int format_player_affordances(const struct view_image *view, char lines[][AFFORD_TEXT],
 				     int cap)
@@ -3406,14 +3341,17 @@ static int format_player_affordances(const struct view_image *view, char lines[]
 	n = append_moves(view, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
 				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_WITHDRAW,
+				 client_binds.by_action[PROTO_ACTION_WITHDRAW], 0, 1, lines, cap,
+				 n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DEPOSIT,
 				 client_binds.by_action[PROTO_ACTION_DEPOSIT], 1, 1, lines, cap, n);
 	return append_field_lines(view, lines, cap, n);
 }
 
-/* Pipe order. Movement, harvest, deposit, the game-master rows,
- * then pickup and drop. Pause follows drop, or the game-master
- * rows when the pause switch is gm.
+/* Pipe order. Movement, harvest, withdraw, deposit, the
+ * game-master rows, then pickup and drop. Pause follows drop,
+ * or the game-master rows when the pause switch is gm.
  */
 static int format_affordances(const struct view_image *view, char lines[][AFFORD_TEXT], int cap)
 {
@@ -3424,6 +3362,9 @@ static int format_affordances(const struct view_image *view, char lines[][AFFORD
 	n = append_moves(view, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
 				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_WITHDRAW,
+				 client_binds.by_action[PROTO_ACTION_WITHDRAW], 0, 1, lines, cap,
+				 n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_DEPOSIT,
 				 client_binds.by_action[PROTO_ACTION_DEPOSIT], 1, 1, lines, cap, n);
 	n = format_gm_affordances(view, lines + n, cap - n) + n;
@@ -4405,7 +4346,7 @@ static void draw_belief(const struct play_state *st, const struct view_image *vi
 		return;
 	}
 	self = own_object(view, st->account);
-	if (self != NULL) {
+	if (self != NULL && self->designation_id == 30u) {
 		have_player = 1;
 		px = self->x;
 		py = self->y;
@@ -5472,9 +5413,9 @@ static int queue_gm(struct play_state *st)
 		if (place == 0) {
 			const char *word;
 
-			if (!afford_entity(&st->shown, place_action, place_value, NULL, NULL)) {
-				word = place_action == (uint16_t)PROTO_ACTION_CREATE ? "create"
-										     : "terrain";
+			if (place_action != (uint16_t)PROTO_ACTION_CREATE &&
+			    !afford_entity(&st->shown, place_action, place_value, NULL, NULL)) {
+				word = "terrain";
 				snprintf(note, sizeof note, "%s %llu unknown", word,
 					 (unsigned long long)place_value);
 				note_gm_line(&st->shown, note);
@@ -6517,8 +6458,15 @@ static int aim_command(const struct view_image *live, uint16_t id, uint64_t type
 		*target = selected;
 		return 1;
 	}
-	if (id == (uint16_t)PROTO_ACTION_CREATE ||
-	    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
+	if (id == (uint16_t)PROTO_ACTION_CREATE) {
+		if (typed == 0)
+			return 0;
+		*x = cx;
+		*y = cy;
+		*target = typed;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
 		if (!afford_entity(live, id, typed, NULL, NULL))
 			return 0;
 		*x = cx;
@@ -7203,7 +7151,8 @@ static int password_text_ok(const char *text)
  * destroy, death, create, terrain, pickup, drop, pause, unpause, trace
  * mode, trace target, scan, and withdraw may be omitted. SAY, GM, and the cursor
  * names may be omitted. An omitted GM uses ':' when that byte is free.
- * An omitted scan uses 'i' when that byte is free. A
+ * An omitted scan uses 'i' when that byte is free. An omitted
+ * withdraw uses 'l' when that byte is free. A
  * value is one byte or one of UP, DOWN, LEFT, RIGHT, ENTER, and
  * F1 through F12. A byte or a word used twice is a bad file.
  */
@@ -7458,6 +7407,20 @@ static void fill_scan_default(struct client_binds *b)
 		b->by_action[PROTO_ACTION_SCAN] = key;
 }
 
+/* An omitted withdraw name uses 'l', unless that byte is already a command. */
+static void fill_withdraw_default(struct client_binds *b)
+{
+	struct client_key key;
+
+	if (b->by_action[PROTO_ACTION_WITHDRAW].byte != 0 ||
+	    b->by_action[PROTO_ACTION_WITHDRAW].code != 0)
+		return;
+	memset(&key, 0, sizeof key);
+	key.byte = 'l';
+	if (!key_taken(b, &key))
+		b->by_action[PROTO_ACTION_WITHDRAW] = key;
+}
+
 /* An omitted GM name uses ':', unless that byte is already a command. */
 static void fill_gm_default(struct client_binds *b)
 {
@@ -7525,6 +7488,7 @@ static int load_client_config(const char *flag_path)
 	fill_cursor_defaults(&next);
 	fill_gm_default(&next);
 	fill_scan_default(&next);
+	fill_withdraw_default(&next);
 	client_binds = next;
 	return 0;
 }
