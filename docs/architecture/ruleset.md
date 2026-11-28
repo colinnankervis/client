@@ -85,7 +85,7 @@ Raw 0 or above 26 is `@`. A player is an object at or above
 id is that object id minus the base. Account 1 is `a` and account
 26 is `z`. Any other account is `@`. The letter stays with the
 account. A player letter covers that cell.
-Designation 10 is `&`. Designation 20 is `#`. Designation 11 is
+Designation 51 is `&`. Designation 20 is `#`. Designation 11 is
 `{`. Anything else is `?`.
 Command characters come from the key file. The names are the
 protocol symbols. `QUIT` is the client's own key. The sample

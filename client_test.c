@@ -664,7 +664,7 @@ static int choice_ids(uint16_t id, uint64_t *out, uint32_t cap, uint32_t *n)
 	if (id == (uint16_t)PROTO_ACTION_CREATE) {
 		if (cap < 2)
 			return 0;
-		out[0] = 10;
+		out[0] = 51;
 		out[1] = 20;
 		*n = 2;
 		return 1;
@@ -700,7 +700,7 @@ static int afford_target_for(uint16_t id, const struct proto_map_object *player,
 	return 1;
 }
 
-/* Every designation-10 object that is not a player, up to cap. */
+/* Every designation-51 object that is not a player, up to cap. */
 static uint32_t deer_targets(const struct proto_map_object *objects, uint32_t nobj,
 			     struct proto_afford_target *out, uint32_t cap)
 {
@@ -712,7 +712,7 @@ static uint32_t deer_targets(const struct proto_map_object *objects, uint32_t no
 	for (i = 0; i < nobj && n < cap; i++) {
 		if (objects[i].object_id >= PROTO_PLAYER_OBJECT_BASE)
 			continue;
-		if (objects[i].designation_id != 10u)
+		if (objects[i].designation_id != 51u)
 			continue;
 		if (out != NULL) {
 			memset(&out[n], 0, sizeof out[n]);
@@ -2853,10 +2853,10 @@ static void test_web_session(int kind)
 		put_entity(&objs[16], 13, 3, 2, 30);
 		objs[16].agent_mark = 1;
 		objs[16].actor_id = PROTO_AGENT_ACTOR_BASE + 27;
-		put_entity(&objs[17], 14, 4, 2, 10);
+		put_entity(&objs[17], 14, 4, 2, 51);
 		objs[17].agent_mark = 1;
 		objs[17].actor_id = PROTO_AGENT_ACTOR_BASE + 2;
-		put_entity(&objs[18], 15, 5, 2, 10);
+		put_entity(&objs[18], 15, 5, 2, 51);
 		objs[18].actor_id = PROTO_AGENT_ACTOR_BASE + 1;
 		put_entity(&objs[19], 16, 6, 2, 11);
 		name_ids[0] = 1;
@@ -2955,7 +2955,7 @@ static void test_web_session(int kind)
 			     "E -> (8,1)\n"
 			     "S -> (7,0)\n"
 			     "W -> (6,1)\n"
-			     "10 deer\n"
+			     "51 deer\n"
 			     "20 hall\n"
 			     "1 water\n"
 			     "2 coast\n"
@@ -3993,9 +3993,9 @@ static int take_request_full(int fd, const char *what)
  * send nothing. F2 and 1001 send trace target. A later snapshot
  * that omits both, then F1 and 1 and Enter, sends nothing.
  * 20 is a game master. The config still binds create to c and
- * terrain to t. Those keys send nothing. :create 10 opens the
+ * terrain to t. Those keys send nothing. :create 51 opens the
  * cursor and sends nothing. Enter sends create for the player
- * cell, designation 10. :terrain 3 does the same for terrain.
+ * cell, designation 51. :terrain 3 does the same for terrain.
  * 21 sends a delta whose base is not the snapshot world_version.
  * The client asks for one full snapshot and leaves the player
  * on the snapshot cell. 22 applies a matching move and a matching
@@ -4242,7 +4242,7 @@ static void test_play(int kind)
 		fill_plains(terrain);
 		terrain[0][0] = PROTO_TERRAIN_WATER;
 		terrain[0][2] = PROTO_TERRAIN_MOUNTAIN;
-		put_entity(&objs[0], 1, 1, 0, 10);
+		put_entity(&objs[0], 1, 1, 0, 51);
 		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
 		name_id = 1;
 		name_text = "deer";
@@ -4286,8 +4286,8 @@ static void test_play(int kind)
 		uint16_t ids[1];
 
 		fill_plains(terrain);
-		put_entity(&objs[0], 1, 1, 0, 10);
-		put_entity(&objs[1], 2, 1, 1, 10);
+		put_entity(&objs[0], 1, 1, 0, 51);
+		put_entity(&objs[1], 2, 1, 1, 51);
 		put_entity(&objs[2], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
 		ids[0] = (uint16_t)PROTO_ACTION_HARVEST;
 		write_ruleset6(game_fd, 1, 1, terrain, objs, 3, ids, 1, NULL, NULL, 0,
@@ -4297,7 +4297,7 @@ static void test_play(int kind)
 		uint32_t terrain[9][9];
 
 		fill_plains(terrain);
-		put_entity(&objs[0], 1, 4, 0, 10);
+		put_entity(&objs[0], 1, 4, 0, 51);
 		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
 		write_ruleset6(game_fd, 1, 1, terrain, objs, 2, east_only, 1, NULL, NULL, 0,
 			       NULL, 0, 0);
@@ -4308,7 +4308,7 @@ static void test_play(int kind)
 		uint32_t terrain[9][9];
 
 		fill_plains(terrain);
-		put_entity(&objs[0], 1, 4, 0, 10);
+		put_entity(&objs[0], 1, 4, 0, 51);
 		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
 		write_ruleset6(game_fd, 1, 1, terrain, objs, 2, east_only, 1, NULL, NULL, 0,
 			       NULL, 0, 0);
@@ -4318,7 +4318,7 @@ static void test_play(int kind)
 		uint16_t ids[2];
 
 		fill_plains(terrain);
-		put_entity(&objs[0], 1, 4, 0, 10);
+		put_entity(&objs[0], 1, 4, 0, 51);
 		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
 		ids[0] = (uint16_t)PROTO_ACTION_D;
 		ids[1] = (uint16_t)PROTO_ACTION_HARVEST;
@@ -4635,7 +4635,7 @@ static void test_play(int kind)
 		uint8_t sink;
 		ssize_t closed;
 
-		put_entity(&named, 1, 4, 0, 10);
+		put_entity(&named, 1, 4, 0, 51);
 		write_object_replace_name(game_fd, 2, 2, 0, 1, 1, &named, "deer");
 		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
 		    !socket_quiet(game_fd)) {
@@ -4925,7 +4925,7 @@ static void test_play(int kind)
 			check(0, "play edit key inert");
 			goto done;
 		}
-		if (write_fd_all(master, ":create 10\n") != 0 ||
+		if (write_fd_all(master, ":create 51\n") != 0 ||
 		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
 		    !stayed_quiet(game_fd, 120) ||
 		    write_fd_all(master, "\n") != 0 ||
@@ -4933,7 +4933,7 @@ static void test_play(int kind)
 			check(0, "play create");
 			goto done;
 		}
-		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_CREATE, 3, 4, 10);
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_CREATE, 3, 4, 51);
 		if (settle_err(child.err_fd, &cap) != 0) {
 			check(0, "play create settle");
 			goto done;
@@ -5166,7 +5166,7 @@ static void test_play(int kind)
 		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_A, 1);
 		write_result_frame(game_fd, (uint16_t)PROTO_ACTION_A,
 				   (uint16_t)PROTO_RESULT_REJECTED, PROTO_TERRAIN_WATER);
-		put_entity(&objs[0], 1, 1, 0, 10);
+		put_entity(&objs[0], 1, 1, 0, 51);
 		put_entity(&objs[1], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
 		name_id = 1;
 		name_text = "deer";
