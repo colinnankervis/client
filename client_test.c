@@ -389,6 +389,33 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 	check(write_all(fd, msg, sizeof frame + n) == 0, "write view");
 }
 
+/* belief_map 0 or 1. name NULL sends team_len 0. short_body keeps
+ * team_len and sends only the 8-byte struct.
+ */
+static void write_account(int fd, uint8_t belief_map, const char *name, int short_body)
+{
+	struct proto_view_account body;
+	uint8_t raw[sizeof body + PROTO_TEAM_NAME_MAX];
+	size_t nlen = 0;
+	uint32_t nbytes;
+
+	memset(&body, 0, sizeof body);
+	memset(raw, 0, sizeof raw);
+	body.belief_map = belief_map;
+	if (name != NULL) {
+		nlen = strlen(name);
+		if (nlen > PROTO_TEAM_NAME_MAX)
+			nlen = PROTO_TEAM_NAME_MAX;
+		body.team_len = (uint8_t)nlen;
+		memcpy(raw + sizeof body, name, nlen);
+	}
+	memcpy(raw, &body, sizeof body);
+	nbytes = (uint32_t)sizeof body;
+	if (!short_body)
+		nbytes += (uint32_t)nlen;
+	write_view_msg(fd, (uint16_t)PROTO_VIEW_ACCOUNT, PROTO_VIEW_MAGIC, raw, nbytes);
+}
+
 static void write_scan_text(int fd, const char *text)
 {
 	struct proto_scan_text body;
@@ -3629,6 +3656,40 @@ static void tty_settle(int master)
 	}
 }
 
+/* Keep pty bytes until needle shows up. Escapes stay in the buffer. */
+static int read_tty_text(int master, char *dst, size_t cap, const char *needle)
+{
+	size_t n = 0;
+	int i;
+
+	dst[0] = '\0';
+	for (i = 0; i < 80; i++) {
+		struct pollfd pfd;
+		ssize_t got;
+
+		if (strstr(dst, needle) != NULL)
+			return 0;
+		pfd.fd = master;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		if (poll(&pfd, 1, 50) <= 0)
+			continue;
+		if (n + 1 >= cap)
+			return -1;
+		got = read(master, dst + n, cap - 1 - n);
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (got == 0)
+			return -1;
+		n += (size_t)got;
+		dst[n] = '\0';
+	}
+	return strstr(dst, needle) == NULL ? -1 : 0;
+}
+
 /* The scan hold is painted on the pty. Wait until that paint
  * goes quiet so the input thread is past its first drain.
  */
@@ -4043,6 +4104,11 @@ static int take_request_full(int fd, const char *what)
  * 34 is a game master. :inspect with kind 9 notes
  * "bad gm command" and sends nothing. :inspect 1001 0 token1
  * sends PROTO_VIEW_INSPECT_REQUEST for actor 1001.
+ * 35 is a pipe. An account frame with belief_map 0 and the name
+ * wolves is accepted. Stdout has results and does not contain
+ * wolves. 36 draws curses on the pty. The top bar contains
+ * [wolves] after alice. 37 sends team_len 3 in an 8-byte body
+ * and no snapshot. The client exits with view failed.
  */
 static void test_play(int kind)
 {
@@ -4184,7 +4250,7 @@ static void test_play(int kind)
 		conf_made = 1;
 	}
 	memset(&cap, 0, sizeof cap);
-	if (kind == 24) {
+	if (kind == 24 || kind == 36) {
 		struct winsize ws;
 
 		memset(&ws, 0, sizeof ws);
@@ -4196,7 +4262,8 @@ static void test_play(int kind)
 		}
 		setenv("TERM", "xterm", 1);
 	}
-	if (start_child_in(av, &child, slave, kind == 24 ? slave : -1) != 0) {
+	if (start_child_in(av, &child, slave,
+			   (kind == 24 || kind == 36) ? slave : -1) != 0) {
 		check(0, "play start");
 		goto done;
 	}
@@ -4246,6 +4313,17 @@ static void test_play(int kind)
 				 (uint16_t)PROTO_ACCOUNT_GAME_MASTER);
 	else
 		write_hello(game_fd, account, game, 0);
+	if (kind == 35 || kind == 36)
+		write_account(game_fd, 0, "wolves", 0);
+	if (kind == 37) {
+		write_account(game_fd, 0, "wol", 1);
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "team account child");
+		finished = 1;
+		check(cap.status != 0, "team account exits");
+		check(strstr(cap.err, "client: view failed\n") != NULL, "team account refused");
+		goto done;
+	}
 	if (kind == 6) {
 		write_plains(game_fd, 1, 1, 0, 0, 0, east_only, 1);
 	} else if (kind == 9) {
@@ -4368,6 +4446,58 @@ static void test_play(int kind)
 			goto done;
 		}
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
+	}
+	if (kind == 35) {
+		uint8_t sink;
+		ssize_t closed;
+
+		if (wait_marks(child.err_fd, master, &cap, marks) != 0 ||
+		    write_fd_all(master, "q\n") != 0) {
+			check(0, "team pipe quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "team pipe client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "team pipe closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "team pipe child");
+		finished = 1;
+		check(cap.status == 0, "team pipe exits 0");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "team pipe stays up");
+		check(strstr(cap.out, "results\n") != NULL, "team pipe prints results");
+		check(strstr(cap.out, "wolves") == NULL, "team pipe hides the name");
+		goto done;
+	}
+	if (kind == 36) {
+		char screen[16384];
+		uint8_t sink;
+		ssize_t closed;
+
+		if (read_tty_text(master, screen, sizeof screen, "[wolves]") != 0) {
+			check(0, "team name on the bar");
+			goto done;
+		}
+		check(strstr(screen, "alice [wolves]") != NULL, "team name after the user");
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "team bar quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "team bar client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "team bar closed");
+		}
+		drain_fd(master);
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "team bar child");
+		finished = 1;
+		check(cap.status == 0, "team bar exits 0");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "team bar stays up");
+		goto done;
 	}
 	if (kind == 24) {
 		if (wait_tty(master) != 0) {
@@ -6357,6 +6487,9 @@ int main(int argc, char **argv)
 	test_play(32);
 	test_play(33);
 	test_play(34);
+	test_play(35);
+	test_play(36);
+	test_play(37);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

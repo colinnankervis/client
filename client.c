@@ -9,8 +9,9 @@
  * is not placed on that frame. After the account line this process
  * reads the first snapshot and its action list. The snapshot's
  * ruleset id selects the drawing and the keys. Id 6 is ruleset6:
- * the 9 by 9 window, terrain glyphs, and a pane of the movement
- * affordances. Key characters come from the config file. The sample
+ * the belief map fills the terminal, the player stays centered,
+ * the live 9 by 9 is full intensity, and the movement affordances
+ * sit on the left. Key characters come from the config file. The sample
  * binds w a s d h b, and q quits. k, x, and i are edit keys.
  * i scans the cursor cell. g picks up and o drops. p pauses and
  * u unpauses when the server offers them. Create and terrain are
@@ -33,7 +34,8 @@
  * and does not wait. An inbound PROTO_VIEW_INSPECT is a result line.
  * The top bar shows
  * the HELLO display name when the daemon sent one, and otherwise
- * that username. Health, thirst, and hunger come from
+ * that username. A team name on the account frame follows it in
+ * brackets. Health, thirst, and hunger come from
  * this account's object when agent_mark is 1.
  * A bind is one byte or a word: UP, DOWN, LEFT, RIGHT, ENTER, or
  * F1 through F12. The highlight comes up after a command that
@@ -44,8 +46,9 @@
  * presentation
  * fails the view. A belief-map account frame before that snapshot
  * loads an in-memory cache and prints progress before ncurses
- * starts. Key m opens that cache. Movement keys scroll it. Any
- * other key returns to the live viewport and is not sent.
+ * starts. Play draws that cache with the player centered.
+ * Key m opens the whole map. Movement keys scroll it. Any
+ * other key returns to the centered view and is not sent.
  * Later snapshots arrive when the map
  * generation changes and keep that same id. A snapshot is applied
  * only when its generation is newer. A delta is applied when its
@@ -1364,8 +1367,8 @@ static const struct ruleset_client *ruleset_for_id(uint32_t id)
 	return NULL;
 }
 
-/* Ruleset 6 draws the affordance pane, the result pane, and the
- * cargo list.
+/* Ruleset 6 draws the belief map, the affordance list, the
+ * game-master list, four result rows, and the cargo list.
  */
 static int ruleset_rich(uint32_t id)
 {
@@ -2415,9 +2418,43 @@ static void report_belief(const struct belief_cache *map, int done)
 	fflush(stdout);
 }
 
+/* 5 open a cache. 6 a team name and no cache. 3 a cache is already
+ * open. -1 the frame is not an account record. team_name, when
+ * set, receives the name and a trailing NUL. A play-loop account
+ * passes NULL and leaves the stored name alone.
+ */
+static int take_account(int fd, uint32_t nbytes, struct belief_cache *belief,
+			char *team_name)
+{
+	uint8_t raw[sizeof(struct proto_view_account) + PROTO_TEAM_NAME_MAX];
+	struct proto_view_account body;
+	uint32_t extra;
+
+	if (nbytes < sizeof body || nbytes > sizeof raw ||
+	    view_read(fd, raw, nbytes) != 0)
+		return -1;
+	memcpy(&body, raw, sizeof body);
+	extra = nbytes - (uint32_t)sizeof body;
+	if (body.reserved1 != 0 || body.reserved2 != 0 || body.team_len != extra ||
+	    (body.belief_map != 0 && body.belief_map != 1) ||
+	    (body.belief_map == 0 && body.team_len == 0))
+		return -1;
+	if (body.team_len != 0 &&
+	    !proto_team_name_ok(raw + sizeof body, body.team_len))
+		return -1;
+	if (team_name != NULL) {
+		if (body.team_len != 0)
+			memcpy(team_name, raw + sizeof body, body.team_len);
+		team_name[body.team_len] = '\0';
+	}
+	if (body.belief_map == 0)
+		return 6;
+	return belief == NULL ? 5 : 3;
+}
+
 static int take_frame(int fd, struct view_image *view, uint64_t account,
 		      char *hold, uint32_t *hold_n, struct proto_gm_reply *gm_out,
-		      struct belief_cache *belief, int report)
+		      struct belief_cache *belief, int report, char *team_name)
 {
 	struct proto_frame frame;
 	struct proto_view_snapshot snap;
@@ -2431,15 +2468,8 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 	    frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
 	    frame.reserved != 0)
 		return -1;
-	if (frame.type == (uint16_t)PROTO_VIEW_ACCOUNT) {
-		struct proto_view_account body;
-
-		if (frame.nbytes != sizeof body || view_read(fd, &body, sizeof body) != 0 ||
-		    body.belief_map != 1 || body.reserved0 != 0 || body.reserved1 != 0 ||
-		    body.reserved2 != 0)
-			return -1;
-		return belief == NULL ? 5 : 3;
-	}
+	if (frame.type == (uint16_t)PROTO_VIEW_ACCOUNT)
+		return take_account(fd, frame.nbytes, belief, team_name);
 	if (frame.type == (uint16_t)PROTO_VIEW_MAP_IMAGE ||
 	    frame.type == (uint16_t)PROTO_VIEW_MAP_DELTA) {
 		uint8_t *buf = NULL;
@@ -2615,10 +2645,12 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 
 /* 0 the first snapshot is stored. -1 the view failed. -2 the
  * belief-map load failed and the line is already on stderr.
- * A clear flag never allocates a cache and does not send a request.
+ * A clear flag does not allocate a cache and does not send a
+ * request. team_name, when set, holds a team name from the
+ * account frame. It is PROTO_TEAM_NAME_MAX + 1 bytes.
  */
 static int read_opening(int fd, struct view_image *view, uint64_t account,
-			struct belief_cache **belief_out)
+			struct belief_cache **belief_out, char *team_name)
 {
 	struct belief_cache *map = NULL;
 
@@ -2626,8 +2658,11 @@ static int read_opening(int fd, struct view_image *view, uint64_t account,
 		*belief_out = NULL;
 	memset(view, 0, sizeof *view);
 	for (;;) {
-		int got = take_frame(fd, view, account, NULL, NULL, NULL, map, map != NULL);
+		int got = take_frame(fd, view, account, NULL, NULL, NULL, map, map != NULL,
+				     team_name);
 
+		if (got == 6)
+			continue;
 		if (got == 5) {
 			if (map != NULL)
 				continue;
@@ -3567,6 +3602,7 @@ struct play_state {
 	uint64_t expires_unix;
 	char username[21];
 	char display_name[PROTO_USERNAME_MAX + 1u];
+	char team_name[PROTO_TEAM_NAME_MAX + 1u];
 	char gamename[33];
 	int gm;
 	const struct ruleset_client *rules;
@@ -3828,27 +3864,25 @@ static void format_result(char *dst, size_t cap, const struct view_result *row)
 
 enum { RESULT_ROWS = 4 };
 
-/* Fixed pane to the right of the map. Title plus the movement,
- * harvest, deposit, pickup, drop, and pause lines. The pane is
- * as wide as its longest line. Cargo is the next pane, one
- * column past that edge, under the status bar. Game-master rows
- * are a separate list on the right edge.
+/* Player list on the left, under the title. The width is the
+ * longest line, and it stops before the live 9x9. Cargo continues
+ * under that list. Game-master rows stay on the right. Four result
+ * rows sit above the prompt, with no heading.
  */
-enum { AFFORD_COL = 14, AFFORD_WIDTH = 40, AFFORD_LINES = 24 };
+enum { AFFORD_WIDTH = 40 };
 
 /* Columns the player affordance pane occupies. The right edge is
  * the longer of the title and the indented lines, and never past
- * AFFORD_WIDTH or the screen.
+ * AFFORD_WIDTH or max_cols.
  */
-static int afford_pane_width(const struct view_image *view, int cols)
+static int afford_pane_width(const struct view_image *view, int max_cols)
 {
 	char text[AFFORD_CAP][AFFORD_TEXT];
 	int width = (int)strlen(" Affordances");
-	int room;
 	int n;
 	int i;
 
-	if (cols <= AFFORD_COL)
+	if (max_cols < 1)
 		return 0;
 	n = format_player_affordances(view, text, AFFORD_CAP);
 	if (n == 0) {
@@ -3866,9 +3900,8 @@ static int afford_pane_width(const struct view_image *view, int cols)
 	}
 	if (width > AFFORD_WIDTH)
 		width = AFFORD_WIDTH;
-	room = cols - AFFORD_COL;
-	if (width > room)
-		width = room;
+	if (width > max_cols)
+		width = max_cols;
 	return width;
 }
 
@@ -3888,37 +3921,49 @@ static void write_affordance_text(const struct view_image *view)
 		printf("%s\n", lines[i]);
 }
 
-static void paint_affordance_pane(const struct view_image *view, int top, int limit,
-				  int cols)
+/* Rows used, including the title. 0 when the pane does not fit.
+ * Only those rows are cleared, so the map shows under a short list.
+ */
+static int paint_affordance_pane(const struct view_image *view, int top, int limit,
+				 int col, int max_cols)
 {
 	char text[AFFORD_CAP][AFFORD_TEXT];
 	int n;
 	int i;
 	int width;
 	int rows;
+	int text_col;
+	int text_w;
 
-	if (cols <= AFFORD_COL || top >= limit)
-		return;
-	width = afford_pane_width(view, cols);
-	rows = AFFORD_LINES;
+	if (max_cols < 1 || top >= limit)
+		return 0;
+	width = afford_pane_width(view, max_cols);
+	n = format_player_affordances(view, text, AFFORD_CAP);
+	rows = 1 + (n == 0 ? 1 : n);
 	if (top + rows > limit)
 		rows = limit - top;
 	if (rows < 1 || width < 1)
-		return;
+		return 0;
 	for (i = 0; i < rows; i++)
-		mvhline(top + i, AFFORD_COL, ' ', width);
+		mvhline(top + i, col, ' ', width);
 	attron(A_REVERSE);
-	mvaddnstr(top, AFFORD_COL, " Affordances", width);
+	mvaddnstr(top, col, " Affordances", width);
 	attroff(A_REVERSE);
 	if (rows < 2)
-		return;
-	n = format_player_affordances(view, text, AFFORD_CAP);
+		return rows;
+	text_col = col + 1;
+	text_w = width - 1;
+	if (text_w < 1) {
+		text_col = col;
+		text_w = width;
+	}
 	if (n == 0) {
-		mvaddnstr(top + 1, AFFORD_COL + 1, "none", width - 1);
-		return;
+		mvaddnstr(top + 1, text_col, "none", text_w);
+		return rows;
 	}
 	for (i = 0; i < n && i + 1 < rows; i++)
-		mvaddnstr(top + 1 + i, AFFORD_COL + 1, text[i], width - 1);
+		mvaddnstr(top + 1 + i, text_col, text[i], text_w);
+	return rows;
 }
 
 static void paint_lines(const char *image, int row, int row_end, int cols)
@@ -3972,91 +4017,75 @@ static const char *cargo_title(const struct view_image *view)
 	return "cargo:";
 }
 
-/* Columns of the game-master list. 0 means that list is empty.
- */
-static int gm_pane_width(const struct view_image *view)
-{
-	char text[AFFORD_CAP][AFFORD_TEXT];
-	int width = 0;
-	int n;
-	int i;
-
-	n = format_gm_affordances(view, text, AFFORD_CAP);
-	for (i = 0; i < n; i++) {
-		int line = (int)strlen(text[i]);
-
-		if (line > width)
-			width = line;
-	}
-	return width;
-}
-
 /* Game-master rows, flush to the right edge, on the row under the
- * status bar. No title. A short screen clips the tail.
+ * status bar. No title. min_col is the first column the list may
+ * use, so a long line does not cross the live 9x9. A short screen
+ * clips the tail.
  */
-static void paint_gm_table(const struct view_image *view, int top, int row_limit, int cols)
+static void paint_gm_table(const struct view_image *view, int top, int row_limit, int cols,
+			   int min_col)
 {
 	char text[AFFORD_CAP][AFFORD_TEXT];
 	int n;
-	int width;
 	int rows;
-	int x;
 	int i;
 
-	if (cols < 1 || top >= row_limit)
+	if (cols < 1 || top >= row_limit || min_col >= cols)
 		return;
+	if (min_col < 0)
+		min_col = 0;
 	n = format_gm_affordances(view, text, AFFORD_CAP);
 	if (n == 0)
-		return;
-	width = gm_pane_width(view);
-	if (width > cols)
-		width = cols;
-	if (width < 1)
 		return;
 	rows = n;
 	if (top + rows > row_limit)
 		rows = row_limit - top;
 	for (i = 0; i < rows; i++) {
 		int len = (int)strlen(text[i]);
+		int x;
+		int skip = 0;
 
 		if (len > cols)
 			len = cols;
 		x = cols - len;
-		mvaddnstr(top + i, x, text[i], len);
+		if (x < min_col) {
+			skip = min_col - x;
+			if (skip >= len)
+				continue;
+			x = min_col;
+		}
+		mvaddnstr(top + i, x, text[i] + skip, len - skip);
 	}
 }
 
-/* Cargo pane, one column past the affordance pane's right edge,
- * on the row under the status bar. The heading is reverse video.
- * Item lines are regular video and run downward, one per carried
- * item, until the prompt. A short screen keeps the heading and
- * clips the highest indexes. A game-master list keeps one column
- * clear on its left.
+/* Cargo pane under the affordance list, in the same left column.
+ * The heading is reverse video. Item lines are regular video and
+ * run downward, one per carried item, until the result rows. A
+ * short screen keeps the heading and clips the highest indexes.
  */
 static void paint_cargo(const struct view_image *view, uint64_t selected,
-			int top, int row_limit, int cols)
+			int top, int row_limit, int col, int max_cols)
 {
 	char line[128];
 	const char *title;
-	int col;
 	int width;
 	int rows;
 	int shown;
 	int i;
-	int right;
-	int gm_w;
 
-	col = AFFORD_COL + afford_pane_width(view, cols) + 1;
-	if (col >= cols || top >= row_limit)
+	if (max_cols < 1 || top >= row_limit)
 		return;
-	right = cols;
-	gm_w = gm_pane_width(view);
-	if (gm_w > 0) {
-		right = cols - gm_w - 1;
-		if (right < col)
-			return;
+	width = (int)strlen(cargo_title(view));
+	for (i = 0; i < (int)view->cargo_count; i++) {
+		int line_w;
+
+		format_cargo_line(line, sizeof line, &view->cargo[i], 0);
+		line_w = (int)strlen(line);
+		if (line_w > width)
+			width = line_w;
 	}
-	width = right - col;
+	if (width > max_cols)
+		width = max_cols;
 	if (width < 1)
 		return;
 	title = cargo_title(view);
@@ -4159,6 +4188,240 @@ static void print_hold_text(struct play_state *st, const char *text, uint32_t n,
 	pthread_mutex_unlock(&st->mu);
 }
 
+/* The player sits on the terminal center when the live 9x9 fits
+ * between the title and the result rows. A short screen shifts
+ * that cell so the 9x9 stays above the results. left_max is the
+ * first column of the 9x9. gm_min is the first column after it.
+ */
+static void play_metrics(int lines, int cols, int *want_col, int *want_row,
+			 int *result_top, int *result_h, int *left_max, int *gm_min)
+{
+	int body;
+	int half;
+	int top;
+	int height;
+	int row;
+	int lo;
+	int hi;
+
+	*want_col = 0;
+	*want_row = 0;
+	*result_top = 1;
+	*result_h = 0;
+	*left_max = 0;
+	*gm_min = cols > 0 ? cols : 0;
+	if (lines < 2 || cols < 1)
+		return;
+	body = lines - 2;
+	height = RESULT_ROWS;
+	if (height > body)
+		height = body;
+	*result_h = height;
+	top = lines - 1 - height;
+	*result_top = top;
+	*want_col = cols / 2;
+	row = lines / 2;
+	half = (int)(PROTO_VIEW6_SIDE / 2u);
+	lo = 1 + half;
+	hi = top - 1 - half;
+	if (lo <= hi) {
+		if (row < lo)
+			row = lo;
+		if (row > hi)
+			row = hi;
+	} else if (top > 1) {
+		row = 1 + (top - 1) / 2;
+	}
+	*want_row = row;
+	*left_max = *want_col - half;
+	if (*left_max < 1)
+		*left_max = 1;
+	if (*left_max > cols)
+		*left_max = cols;
+	*gm_min = *want_col + half + 1;
+	if (*gm_min < 0)
+		*gm_min = 0;
+	if (*gm_min > cols)
+		*gm_min = cols;
+}
+
+/* Four result lines. The oldest of that window is the top row.
+ * No heading. An empty row stays a reverse blank so the band
+ * keeps its height.
+ */
+static void paint_results(const struct view_image *view, int top, int rows, int cols)
+{
+	uint32_t start = 0;
+	uint32_t i;
+	int row;
+	int nlines = 0;
+
+	if (rows < 1 || cols < 1)
+		return;
+	if (view->result_count > (uint32_t)rows)
+		start = view->result_count - (uint32_t)rows;
+	for (row = 0; row < rows; row++) {
+		attron(A_REVERSE);
+		mvhline(top + row, 0, ' ', cols);
+		attroff(A_REVERSE);
+	}
+	for (i = start; i < view->result_count && nlines < rows; i++) {
+		char linebuf[160];
+
+		format_result(linebuf, sizeof linebuf, &view->results[i]);
+		mvaddnstr(top + nlines, 1, linebuf, cols > 1 ? cols - 1 : cols);
+		nlines++;
+	}
+}
+
+/* Belief map across the whole terminal. The player is on
+ * (player_col, player_row). Cells in the live 9x9 are full
+ * intensity. Every other drawn cell is dim. 0 painted. -1 there
+ * is no ready cache.
+ */
+static int paint_play_map(const struct play_state *st, const struct view_image *view,
+			  int cols, int lines, int player_col, int player_row,
+			  int cursor_live, int32_t cursor_x, int32_t cursor_y)
+{
+	uint32_t vw;
+	uint32_t vh;
+	char *chars;
+	uint8_t *dim;
+	const struct proto_map_object *self;
+	int have_player = 0;
+	int32_t px = 0;
+	int32_t py = 0;
+	char glyph = '@';
+	int have_live = 0;
+	int32_t live_x = 0;
+	int32_t live_y = 0;
+	int32_t view_x = 0;
+	int32_t view_y = 0;
+	uint32_t row;
+	uint32_t col;
+
+	if (st->belief == NULL || !belief_cache_ready(st->belief) || cols < 1 || lines < 1)
+		return -1;
+	if (player_col < 0 || player_row < 0)
+		return -1;
+	vw = (uint32_t)cols;
+	vh = (uint32_t)lines;
+	chars = malloc((size_t)vw * (size_t)vh);
+	dim = malloc((size_t)vw * (size_t)vh);
+	if (chars == NULL || dim == NULL) {
+		free(chars);
+		free(dim);
+		return -1;
+	}
+	self = own_object(view, st->account);
+	if (self != NULL && self->designation_id == 30u) {
+		have_player = 1;
+		px = self->x;
+		py = self->y;
+		glyph = belief_player_glyph(self->object_id);
+	}
+	if (have_player)
+		belief_cache_place(px, py, vw, vh, (uint32_t)player_col, (uint32_t)player_row,
+				   &view_x, &view_y);
+	if (view->have_window && view->ruleset_id == 6u) {
+		have_live = 1;
+		live_x = view->origin_x;
+		live_y = view->origin_y;
+	}
+	if (belief_cache_paint(st->belief, view_x, view_y, vw, vh, have_live, live_x, live_y,
+			       have_player, px, py, glyph, chars, dim) != 0) {
+		free(chars);
+		free(dim);
+		return -1;
+	}
+	for (row = 0; row < vh; row++) {
+		for (col = 0; col < vw; col++) {
+			size_t at = (size_t)row * vw + col;
+
+			if (chars[at] == ' ')
+				continue;
+			if (dim[at] != 0)
+				attron(A_DIM);
+			mvaddch((int)row, (int)col, (chtype)(unsigned char)chars[at]);
+			if (dim[at] != 0)
+				attroff(A_DIM);
+		}
+	}
+	if (cursor_live) {
+		int sc = (int)(cursor_x - view_x);
+		int sr = (int)vh - 1 - (int)(cursor_y - view_y);
+
+		if (sc >= 0 && sr >= 0 && sc < cols && sr < lines) {
+			char ch = chars[(size_t)sr * vw + (size_t)sc];
+
+			attron(A_REVERSE);
+			mvaddch(sr, sc, (chtype)(unsigned char)ch);
+			attroff(A_REVERSE);
+		}
+	}
+	free(chars);
+	free(dim);
+	return 0;
+}
+
+/* The live 9x9, centered on the same screen cell, when the cache
+ * is not ready. The cursor cell is drawn in reverse.
+ */
+static void paint_live_grid(const char *image, const struct view_image *view,
+			    int cols, int lines, int want_col, int want_row,
+			    int cursor_live, int32_t cursor_x, int32_t cursor_y)
+{
+	int side = (int)PROTO_VIEW6_SIDE;
+	int stride = side + 1;
+	int origin_col = want_col - side / 2;
+	int origin_row = want_row - side / 2;
+	int row;
+	int col;
+
+	for (row = 0; row < side; row++) {
+		int sr = origin_row + row;
+
+		if (sr < 0 || sr >= lines)
+			continue;
+		for (col = 0; col < side; col++) {
+			int sc = origin_col + col;
+			int off = row * stride + col;
+			char ch;
+
+			if (sc < 0 || sc >= cols)
+				continue;
+			ch = image[off];
+			if (ch == '\0' || ch == '\n')
+				continue;
+			mvaddch(sr, sc, (chtype)(unsigned char)ch);
+		}
+	}
+	if (!cursor_live || !view->have_window)
+		return;
+	{
+		int lx = (int)(cursor_x - view->origin_x);
+		int ly = (int)(cursor_y - view->origin_y);
+		int grow;
+		int off;
+		int sr;
+		int sc;
+
+		if (lx < 0 || ly < 0 || lx >= side || ly >= side)
+			return;
+		grow = (side - 1) - ly;
+		off = grow * stride + lx;
+		sr = origin_row + grow;
+		sc = origin_col + lx;
+		if (sr < 0 || sr >= lines || sc < 0 || sc >= cols)
+			return;
+		if (image[off] == '\0' || image[off] == '\n')
+			return;
+		attron(A_REVERSE);
+		mvaddch(sr, sc, (chtype)(unsigned char)image[off]);
+		attroff(A_REVERSE);
+	}
+}
+
 static void draw_curses(const struct play_state *st,
 			const struct view_image *view, const char *status,
 			uint64_t selected, int cursor_live, int entry,
@@ -4166,13 +4429,13 @@ static void draw_curses(const struct play_state *st,
 			int gm_line)
 {
 	char image[65536];
-	char top[192];
-	char linebuf[160];
+	char top[256];
 	int cols;
 	int lines;
-	int row_end;
+	int rich;
 
-	if (render_view(st->rules, image, sizeof image, view, st->account) != 0)
+	rich = ruleset_rich(view->ruleset_id);
+	if (!rich && render_view(st->rules, image, sizeof image, view, st->account) != 0)
 		return;
 	cols = COLS;
 	lines = LINES;
@@ -4190,8 +4453,11 @@ static void draw_curses(const struct play_state *st,
 		if (self != NULL && self->agent_mark == 1)
 			snprintf(vitals, sizeof vitals, "H%u T%u U%u", self->health,
 				 self->thirst, self->hunger);
-		if (ruleset_rich(view->ruleset_id)) {
-			n = snprintf(top, sizeof top, " %s", name);
+		if (rich) {
+			if (st->team_name[0] != '\0')
+				n = snprintf(top, sizeof top, " %s [%s]", name, st->team_name);
+			else
+				n = snprintf(top, sizeof top, " %s", name);
 			if (n > 0 && (size_t)n < sizeof top && vitals[0] != '\0')
 				n += snprintf(top + n, sizeof top - (size_t)n, "  %s",
 					      vitals);
@@ -4205,80 +4471,39 @@ static void draw_curses(const struct play_state *st,
 			if (n > 0 && (size_t)n < sizeof top &&
 			    (view->flags & PROTO_VIEW_PAUSED) != 0)
 				snprintf(top + n, sizeof top - (size_t)n, "  PAUSE");
+		} else if (st->team_name[0] != '\0') {
+			snprintf(top, sizeof top, " %s [%s]  %s", name, st->team_name,
+				 st->gamename);
 		} else {
 			snprintf(top, sizeof top, " %s  %s", name, st->gamename);
 		}
 	}
-	paint_top_bar(top, st->gm, cols);
-	row_end = lines - 1;
-	if (ruleset_rich(view->ruleset_id) && lines >= 2) {
-		int body = lines - 2;
-		int result_h;
-		int map_end;
-		int result_top;
-		uint32_t slots;
-		uint32_t start = 0;
-		uint32_t i;
-		int row;
+	if (rich && lines >= 2) {
+		int want_col = 0;
+		int want_row = 0;
+		int result_top = 1;
+		int result_h = 0;
+		int left_max = 0;
+		int gm_min = cols;
+		int used;
 
-		result_h = body;
-		if (result_h > RESULT_ROWS)
-			result_h = RESULT_ROWS;
-		map_end = 1 + (body - result_h);
-		paint_lines(image, 1, map_end, cols);
-		paint_affordance_pane(view, 1, map_end, cols);
-		if (cursor_live) {
-			int lx = (int)cursor_x;
-			int ly = (int)cursor_y;
-			int side = 10;
-			int stride = 11;
-
-			if (view->ruleset_id == 6u) {
-				lx = -1;
-				if (view->have_window) {
-					lx = (int)(cursor_x - view->origin_x);
-					ly = (int)(cursor_y - view->origin_y);
-					side = 9;
-					stride = 10;
-				}
-			}
-			if (lx >= 0 && ly >= 0 && lx < side && ly < side) {
-				int grow = (side - 1) - ly;
-				int off = grow * stride + lx;
-				int row = 1 + grow;
-
-				if (row >= 1 && row < map_end && off >= 0 &&
-				    image[off] != '\0' && image[off] != '\n') {
-					attron(A_REVERSE);
-					mvaddch(row, lx, (chtype)(unsigned char)image[off]);
-					attroff(A_REVERSE);
-				}
-			}
+		play_metrics(lines, cols, &want_col, &want_row, &result_top, &result_h,
+			     &left_max, &gm_min);
+		if (paint_play_map(st, view, cols, lines, want_col, want_row, cursor_live,
+				   cursor_x, cursor_y) != 0 &&
+		    render_view(st->rules, image, sizeof image, view, st->account) == 0) {
+			paint_live_grid(image, view, cols, lines, want_col, want_row, cursor_live,
+					cursor_x, cursor_y);
 		}
-		result_top = map_end;
-		if (result_h > 0) {
-			slots = (uint32_t)result_h - 1u;
-			if (view->result_count > slots)
-				start = view->result_count - slots;
-			attron(A_REVERSE);
-			for (row = result_top; row < result_top + result_h; row++)
-				mvhline(row, 0, ' ', cols);
-			mvaddnstr(result_top, 0, " results", cols);
-			attroff(A_REVERSE);
-			row = result_top + 1;
-			for (i = start; i < view->result_count &&
-			     row < result_top + result_h; i++) {
-				format_result(linebuf, sizeof linebuf, &view->results[i]);
-				mvaddnstr(row, 1, linebuf, cols > 1 ? cols - 1 : cols);
-				row++;
-			}
-		}
-		paint_cargo(view, selected, 1, lines - 1, cols);
-		paint_gm_table(view, 1, lines - 1, cols);
+		paint_top_bar(top, st->gm, cols);
+		used = paint_affordance_pane(view, 1, result_top, 0, left_max);
+		paint_cargo(view, selected, 1 + used, result_top, 0, left_max);
+		paint_gm_table(view, 1, result_top, cols, gm_min);
+		paint_results(view, result_top, result_h, cols);
 	} else {
-		paint_lines(image, 1, row_end, cols);
-		if (ruleset_rich(view->ruleset_id))
-			paint_affordance_pane(view, 1, row_end, cols);
+		if (!rich)
+			paint_lines(image, 1, lines > 1 ? lines - 1 : 1, cols);
+		paint_top_bar(top, st->gm, cols);
 	}
 	if (lines > 1) {
 		mvhline(lines - 1, 0, ' ', cols);
@@ -6512,7 +6737,8 @@ static int take_play_frame(struct play_state *st, struct view_image *live,
 	int got;
 
 	memset(&reply, 0, sizeof reply);
-	got = take_frame(st->fd, live, st->account, scan_text, scan_n, &reply, st->belief, 0);
+	got = take_frame(st->fd, live, st->account, scan_text, scan_n, &reply, st->belief, 0,
+			 NULL);
 	if (got >= 0 && reply.op != 0) {
 		pthread_mutex_lock(&st->mu);
 		remember_castes(st, reply.text, reply.text_len);
@@ -6977,7 +7203,7 @@ static void play_state_finish(struct play_state *st)
 static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_unix,
 		const struct view_image *view, const char *username,
 		const char *display_name, const char *gamename,
-		struct belief_cache *belief)
+		struct belief_cache *belief, const char *team_name)
 {
 	const struct ruleset_client *rules;
 	struct play_state *st;
@@ -7050,6 +7276,8 @@ static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_un
 	snprintf(st->username, sizeof st->username, "%s", username);
 	if (display_name != NULL && display_name[0] != '\0')
 		snprintf(st->display_name, sizeof st->display_name, "%s", display_name);
+	if (team_name != NULL && team_name[0] != '\0')
+		snprintf(st->team_name, sizeof st->team_name, "%s", team_name);
 	snprintf(st->gamename, sizeof st->gamename, "%s", gamename);
 	st->gm = kind == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
 	if (pthread_mutex_init(&st->mu, NULL) != 0) {
@@ -7708,7 +7936,12 @@ int main(int argc, char **argv)
 	fflush(stderr);
 	{
 		struct belief_cache *belief = NULL;
-		int opened = read_opening(session.fd, &view, session.account_id, &belief);
+		char team_name[PROTO_TEAM_NAME_MAX + 1u];
+		int opened;
+
+		team_name[0] = '\0';
+		opened = read_opening(session.fd, &view, session.account_id, &belief,
+				      team_name);
 
 		if (opened == -2) {
 			client_session_close(&session);
@@ -7721,7 +7954,8 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		if (play(&session.fd, session.account_id, session.kind, session.expires_unix,
-			 &view, shown_user, session.display_name, shown_game, belief) != 0) {
+			 &view, shown_user, session.display_name, shown_game, belief,
+			 team_name) != 0) {
 			fprintf(stderr, "client: view failed\n");
 			client_session_close(&session);
 			return 1;

@@ -96,6 +96,75 @@ static int load_world(struct belief_cache *map)
 	return rc;
 }
 
+/* One teammate MAP_DELTA: header, window, then a cell replace and
+ * an optional object replace. name_len and its reserved word are 0,
+ * so the object body is the record plus 4 bytes and no pad.
+ */
+static uint32_t pack_delta(uint8_t *buf, size_t cap, uint64_t world_gen,
+			   const struct proto_map6_cell *cell,
+			   const struct proto_map_object *obj)
+{
+	struct proto_view_map_delta hdr;
+	struct proto_view6_window win;
+	size_t n = 0;
+	uint32_t ops = 0;
+
+	if (cell != NULL)
+		ops++;
+	if (obj != NULL)
+		ops++;
+	memset(&hdr, 0, sizeof hdr);
+	memset(&win, 0, sizeof win);
+	hdr.world_gen = world_gen;
+	hdr.ruleset_id = 6;
+	hdr.op_count = ops;
+	win.world_gen = world_gen;
+	if (n + sizeof hdr + sizeof win > cap)
+		return 0;
+	memcpy(buf + n, &hdr, sizeof hdr);
+	n += sizeof hdr;
+	memcpy(buf + n, &win, sizeof win);
+	n += sizeof win;
+	if (cell != NULL) {
+		struct proto_delta_op op;
+
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_CELL_REPLACE;
+		op.nbytes = (uint32_t)sizeof *cell;
+		if (n + sizeof op + sizeof *cell > cap)
+			return 0;
+		memcpy(buf + n, &op, sizeof op);
+		n += sizeof op;
+		memcpy(buf + n, cell, sizeof *cell);
+		n += sizeof *cell;
+	}
+	if (obj != NULL) {
+		struct proto_delta_op op;
+		uint16_t name_len = 0;
+		uint16_t name_reserved = 0;
+
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+		op.nbytes = (uint32_t)sizeof *obj + 4u;
+		if (n + sizeof op + op.nbytes > cap)
+			return 0;
+		memcpy(buf + n, &op, sizeof op);
+		n += sizeof op;
+		memcpy(buf + n, obj, sizeof *obj);
+		n += sizeof *obj;
+		memcpy(buf + n, &name_len, sizeof name_len);
+		n += sizeof name_len;
+		memcpy(buf + n, &name_reserved, sizeof name_reserved);
+		n += sizeof name_reserved;
+	}
+	return (uint32_t)n;
+}
+
+static size_t paint_at(int x, int y)
+{
+	return (size_t)(11 - y) * 16u + (size_t)x;
+}
+
 int main(void)
 {
 	struct belief_cache *map;
@@ -134,6 +203,69 @@ int main(void)
 	       "scrolled paint");
 	expect(chars[3 * vw + 0] == '~', "window moved");
 	expect(chars[0 * vw + 4] == 'a', "player followed the cell");
+	{
+		char wide[9 * 9];
+		uint8_t wdim[9 * 9];
+
+		belief_cache_place(12, 4, 9, 9, 4, 4, &vx, &vy);
+		expect(vx == 8 && vy == 0, "place origin");
+		expect(belief_cache_paint(map, vx, vy, 9, 9, 1, 10, 0, 1, 12, 4, 'a', wide,
+					  wdim) == 0,
+		       "place paint");
+		expect(wide[4 * 9 + 4] == 'a', "player at center cell");
+		belief_cache_place(0, 0, 9, 9, 4, 4, &vx, &vy);
+		expect(vx == -4 && vy == -4, "place off the map");
+	}
+	{
+		struct belief_cache *early = belief_cache_new();
+		struct proto_map6_cell forest;
+		struct proto_map_object deer;
+		uint8_t payload[512];
+		char wide[16 * 12];
+		uint8_t wdim[16 * 12];
+		uint32_t n;
+
+		expect(early != NULL, "delta cache");
+		put_cell(&forest, 1, 1, PROTO_TERRAIN_FOREST);
+		memset(&deer, 0, sizeof deer);
+		deer.object_id = 40;
+		deer.x = 1;
+		deer.y = 1;
+		deer.designation_id = 51;
+		n = pack_delta(payload, sizeof payload, 4, &forest, &deer);
+		expect(n != 0, "team window packed");
+		expect(belief_cache_delta(early, payload, n) == -1, "delta before ready");
+		belief_cache_free(early);
+		expect(belief_cache_paint(map, 0, 0, 16, 12, 1, 10, 0, 0, 0, 0, 0, wide,
+					  wdim) == 0,
+		       "world paint");
+		expect(wide[paint_at(1, 1)] == '.', "deer cell starts as coast");
+		expect(belief_cache_delta(map, payload, n) == 0, "team window applied");
+		expect(belief_cache_paint(map, 0, 0, 16, 12, 1, 10, 0, 0, 0, 0, 0, wide,
+					  wdim) == 0,
+		       "team paint");
+		expect(wide[paint_at(1, 1)] == 'd', "deer outside the live window");
+		expect(wdim[paint_at(1, 1)] == 1, "deer dim");
+		expect(wide[paint_at(12, 4)] == '?', "player object stayed");
+		expect(wdim[paint_at(12, 4)] == 0, "player cell is live");
+		expect(wide[paint_at(0, 0)] == ',', "plains outside the delta");
+		expect(wide[paint_at(7, 1)] == '^', "mountain outside the delta");
+		n = pack_delta(payload, sizeof payload, 9, &forest, NULL);
+		expect(belief_cache_delta(map, payload, n) == -1, "wrong world_gen");
+		expect(belief_cache_paint(map, 0, 0, 16, 12, 1, 10, 0, 0, 0, 0, 0, wide,
+					  wdim) == 0,
+		       "paint after a rejected delta");
+		expect(wide[paint_at(1, 1)] == 'd', "rejected delta keeps the deer");
+		n = pack_delta(payload, sizeof payload, 4, &forest, NULL);
+		expect(belief_cache_delta(map, payload, n) == 0, "cell with no object");
+		expect(belief_cache_paint(map, 0, 0, 16, 12, 1, 10, 0, 0, 0, 0, 0, wide,
+					  wdim) == 0,
+		       "paint after the deer left");
+		expect(wide[paint_at(1, 1)] == ';', "forest remains");
+		expect(wide[paint_at(12, 4)] == '?', "player remains");
+		expect(wide[paint_at(0, 0)] == ',', "plains remains");
+		expect(wide[paint_at(7, 1)] == '^', "mountain remains");
+	}
 	belief_cache_free(map);
 	if (failed)
 		return 1;

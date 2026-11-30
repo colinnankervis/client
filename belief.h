@@ -50,6 +50,14 @@ void belief_cache_span(const struct belief_cache *map, uint32_t term_cols, uint3
 void belief_cache_home(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 		       int have_player, int32_t player_x, int32_t player_y, int32_t *view_x,
 		       int32_t *view_y);
+
+/* Place the player on one screen cell. Row 0 is the top. The origin
+ * may lie outside the map. player_col and player_row are clamped
+ * into the view.
+ */
+void belief_cache_place(int32_t player_x, int32_t player_y, uint32_t view_w, uint32_t view_h,
+			uint32_t player_col, uint32_t player_row, int32_t *view_x,
+			int32_t *view_y);
 void belief_cache_clamp(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 			int32_t *view_x, int32_t *view_y);
 int belief_cache_nudge(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,

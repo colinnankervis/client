@@ -4,11 +4,11 @@ Companion to protocol docs/architecture/map6.md.
 
 ## Presentation
 
-The client’s perception of the ruleset is called the presentation. For Ruleset 6 the program draws the centered 9×9 it was sent. The player body stays at the center. A Ruleset 6 `OBJECT_REPLACE` of an id this window does not have is an appearance. No belief-map file is loaded, and this client does not flush one. The session cache and the `m` view are `docs/architecture/ruleset6.md`. The next server-side file is `communication/docs/architecture/map6.md`. It is not the source of truth for this program.
+The client’s perception of the ruleset is called the presentation. For Ruleset 6 the curses screen fills with the belief map. The player body stays at the center of the terminal. The live 9×9 is full intensity and every other cell is dim. A Ruleset 6 `OBJECT_REPLACE` of an id this window does not have is an appearance. No belief-map file is loaded, and this client does not flush one. The session cache and the `m` view are `docs/architecture/ruleset6.md`. The next server-side file is `communication/docs/architecture/map6.md`. It is not the source of truth for this program.
 
 ## Merge
 
-The live view is still one window. That window carries origin, publisher, and `world_gen`. There is no geometry-id field. Cells and objects in the sent window stay in world coordinates. The curses view keeps the viewpoint fixed at the center and slides the map underneath. A carried player is centered on the holder, and the center cell shows that holder. Live cells are full intensity. When the account flag is set, those same cells are also merged into the in-memory cache by world coordinate. Remembered cells are drawn only after key `m`.
+The live view is still one window. That window carries origin, publisher, and `world_gen`. There is no geometry-id field. Cells and objects in the sent window stay in world coordinates. The curses view keeps the viewpoint fixed at the center and slides the map underneath. A carried player is centered on the holder, and the center cell shows that holder. Live cells are full intensity. When the account flag is set, those same cells are also merged into the in-memory cache by world coordinate. Play draws the remembered cells around that center. Key `m` scrolls the whole cache.
 
 ## Persistence
 
