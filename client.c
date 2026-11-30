@@ -10,8 +10,8 @@
  * reads the first snapshot and its action list. The snapshot's
  * ruleset id selects the drawing and the keys. Id 6 is ruleset6:
  * the belief map fills the terminal, the player stays centered,
- * the live 9 by 9 is full intensity, and the movement affordances
- * sit on the left. Key characters come from the config file. The sample
+ * a carried player stays centered on the holder, the live 9 by 9
+ * is full intensity, and the movement affordances sit on the left. Key characters come from the config file. The sample
  * binds w a s d h b, and q quits. k, x, and i are edit keys.
  * i scans the cursor cell. g picks up and o drops. p pauses and
  * u unpauses when the server offers them. Create and terrain are
@@ -3432,15 +3432,24 @@ static const struct proto_map_object *own_object(const struct view_image *view,
 	return NULL;
 }
 
+/* The positioned body when the wire still has it. A carried body
+ * is omitted. The ruleset 6 window is already centered on the holder.
+ */
 static int player_cell(const struct view_image *view, uint64_t account, int32_t *x, int32_t *y)
 {
 	const struct proto_map_object *obj = own_object(view, account);
 
-	if (obj == NULL)
-		return 0;
-	*x = obj->x;
-	*y = obj->y;
-	return 1;
+	if (obj != NULL) {
+		*x = obj->x;
+		*y = obj->y;
+		return 1;
+	}
+	if (view != NULL && view->have_window && view->ruleset_id == 6u) {
+		*x = view->origin_x + (int32_t)PROTO_VIEW6_CENTER;
+		*y = view->origin_y + (int32_t)PROTO_VIEW6_CENTER;
+		return 1;
+	}
+	return 0;
 }
 
 /* Harvest and pickup stay live only while several targets are
@@ -4274,10 +4283,12 @@ static void paint_results(const struct view_image *view, int top, int rows, int 
 	}
 }
 
-/* Belief map across the whole terminal. The player is on
- * (player_col, player_row). Cells in the live 9x9 are full
- * intensity. Every other drawn cell is dim. 0 painted. -1 there
- * is no ready cache.
+/* Belief map across the whole terminal. A kind-30 body is on
+ * (player_col, player_row) and its glyph replaces that cell.
+ * A carried body is absent. The window center, the holder, is
+ * placed on that same screen cell and the holder glyph stays.
+ * Cells in the live 9x9 are full intensity. Every other drawn
+ * cell is dim. 0 painted. -1 there is no ready cache.
  */
 static int paint_play_map(const struct play_state *st, const struct view_image *view,
 			  int cols, int lines, int player_col, int player_row,
@@ -4320,7 +4331,10 @@ static int paint_play_map(const struct play_state *st, const struct view_image *
 		py = self->y;
 		glyph = belief_player_glyph(self->object_id);
 	}
-	if (have_player)
+	/* A standing corpse is still in the object list. Leave that
+	 * camera where it was. Only a missing body uses the window.
+	 */
+	if (have_player || (self == NULL && player_cell(view, st->account, &px, &py)))
 		belief_cache_place(px, py, vw, vh, (uint32_t)player_col, (uint32_t)player_row,
 				   &view_x, &view_y);
 	if (view->have_window && view->ruleset_id == 6u) {
