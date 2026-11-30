@@ -659,6 +659,25 @@ void belief_cache_home(const struct belief_cache *map, uint32_t view_w, uint32_t
 	*view_y = y;
 }
 
+void belief_cache_place(int32_t player_x, int32_t player_y, uint32_t view_w, uint32_t view_h,
+			uint32_t player_col, uint32_t player_row, int32_t *view_x,
+			int32_t *view_y)
+{
+	if (view_x == NULL || view_y == NULL)
+		return;
+	if (view_w == 0 || view_h == 0) {
+		*view_x = 0;
+		*view_y = 0;
+		return;
+	}
+	if (player_col >= view_w)
+		player_col = view_w - 1u;
+	if (player_row >= view_h)
+		player_row = view_h - 1u;
+	*view_x = player_x - (int32_t)player_col;
+	*view_y = player_y - (int32_t)((view_h - 1u) - player_row);
+}
+
 int belief_cache_nudge(const struct belief_cache *map, uint32_t view_w, uint32_t view_h, int dx,
 		       int dy, int32_t *view_x, int32_t *view_y)
 {

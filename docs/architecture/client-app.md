@@ -420,11 +420,17 @@ the game. The session file stays accounts/<account_id>/session.
 --------------------------
 
 The lab binary links ncurses for the play screen. A ruleset6
-snapshot uses that screen as five regions.
+snapshot fills that screen with the belief map. The title bar
+stays on the top row. Affordances and cargo are a left column.
+Game-master lines stay flush right. Four result rows sit above
+the prompt. Redirected stdout stays the text 9×9.
 
-The top bar is the display name, then health, thirst, and hunger
+The top bar is the display name, then the team name in brackets
+when the account frame carried one, then health, thirst, and hunger
 when this account's own object has `agent_mark` 1, then the game
-name, and `tick` plus the snapshot's `sim_tick`. The three
+name, and `tick` plus the snapshot's `sim_tick`. A frame with no
+team name leaves that bracket off. The pipe
+transcript does not include the team name. The three
 numbers are `H`, `T`, and `U` in that order, taken from that
 object only. A mark of 0, or a missing object, leaves them off
 the bar. The client does not change those bytes. The display
@@ -441,7 +447,10 @@ name is 1 to 20 letters or digits. A longer name, or a name
 with an underscore, sends the typed username instead. The
 account name stays in the logs.
 
-The map is the centered 9×9 from `rulesets/ruleset6/ruleset6.c`. Row numbers
+The map is the belief cache, drawn across the terminal with the
+player on the center cell. Cells in the live 9×9 are full
+intensity. Every other cell is dim. The picture for a pipe is
+still the centered 9×9 from `rulesets/ruleset6/ruleset6.c`. Row numbers
 and the column axis are not drawn. Terrain comes
 from `proto_map_cell.material_id`, which is `terrain_id` on this
 ruleset. The five terrain types stay distinct: water, desert,
@@ -462,7 +471,8 @@ the object list names positioned entities. Harvest uses the one
 published harvest entity as the command argument `target_id`. Deposit uses the selected
 cargo id. That field is `proto_action.target_id`. The simulation journal's `target_id` is the body the resource enters (`historian/docs/architecture/schema.md`). Movement still sends target 1.
 
-To the right of the map, a fixed pane is titled Affordances.
+On the left, under the title bar, a pane is titled Affordances.
+It stops before the live 9×9.
 Each snapshot clears that pane and draws it again from the
 affordance sets that follow the name table. The sets kept are
 this account's. W is north, D is east, S is south, and A is
@@ -498,8 +508,8 @@ key. They are not commands. The
 result line is the outcome when a command is applied. A move the
 server reports as not in the set reads `not afforded`.
 
-Under the map, a reversed block holds command results. Up to
-four rows sit above the prompt. Each `PROTO_VIEW_RESULT`
+Above the prompt, four rows hold command results. There is no
+heading. Each `PROTO_VIEW_RESULT`
 adds one line: the action, then the outcome. A move the server
 rejected for water or mountain reads `rejected water` or
 `rejected mountain`. The client does not step the glyph. The
@@ -516,12 +526,11 @@ screen they are their own list, each line flush to the right edge,
 starting on the row under the status bar. The list has no reverse
 title. Pause and unpause stay in the Affordances pane unless the
 snapshot sets `PROTO_VIEW_PAUSE_GM`, which puts those two words
-on that list. Cargo stops one column short of that list. The pipe
+on that list. Cargo stays in the left column. The pipe
 still prints those lines inside `affordances`.
 
-The curses cargo pane starts one column past the right edge of
-the Affordances pane, on the row under the status bar. That edge
-is the longest player line in the pane. Its heading is
+The curses cargo pane starts under the Affordances pane, in the
+same left column, and stops above the result rows. Its heading is
 reverse video. An empty pack titles that heading `cargo: empty`.
 A full pack titles it `cargo: full`. A pack with at least one
 free slot titles it `cargo:`. Item lines are regular video, in

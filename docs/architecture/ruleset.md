@@ -55,6 +55,8 @@ HELLO does not carry the id. The header also carries `sim_tick`.
 Each object record is 40 bytes. `agent_mark` 1 means that body
 carries health, thirst, and hunger. The top bar reads those
 three bytes from the player's own object and from no other.
+A team name on the account frame follows the display name in
+brackets.
 A ruleset6 snapshot appends a name table after the objects, then
 the affordance sets, then one cargo section. The trailer symbols
 are `proto_map6_*`. `PROTO_VIEW_RESULT`
@@ -66,10 +68,10 @@ ruleset6
 --------
 
 `client_ruleset6_export` returns the presentation for snapshot id 6.
-The picture is the centered 9×9. The player body stays at the center
-and the map slides under it. Live cells are full intensity. On the
-belief-map view, a remembered cell outside the live 9×9 is dim. That
-view is `ruleset6.md` in this directory. The library is
+The curses picture is the belief map. The player body stays at the
+center and the map slides under it. Live cells are full intensity.
+A remembered cell outside the live 9×9 is dim. Key `m` still scrolls
+the whole cache. That view is `ruleset6.md` in this directory. The library is
 `build/libruleset6.a`, built from `rulesets/ruleset6/ruleset6.c`.
 Row numbers and the column axis are not drawn. The
 cell's `material_id` is `terrain_id`. The five types stay
@@ -116,7 +118,8 @@ A line that starts with `/` and is not `team`, `world`, or
 The GM key draws `:` on that row instead of `>`.
 The result pane shows an incoming line as `name: text`. The top
 bar uses the HELLO display name when the daemon sent one.
-An example is `test2: haha`.
+A team name on the account frame is shown after that name, in
+brackets. An example is `test2: haha`.
 A value is one byte, or one of `UP`, `DOWN`, `LEFT`, `RIGHT`,
 `ENTER`, and `F1` through `F12`. The match is exact. A byte and
 a word cannot name two commands, and two words cannot either.
@@ -168,8 +171,8 @@ no longer offers the waiting action ends the wait.
 The framework prints `sim_tick` on the top bar. A snapshot with
 `PROTO_VIEW_PAUSED` set adds `PAUSE` on that bar. A HELLO kind of
 game master puts `GM` at the right edge. It keeps a result
-block, keeps a fixed Affordances pane to the right of the map,
-and keeps the cargo pane one column to the right of that.
+block, keeps a fixed Affordances pane on the left of the map,
+and keeps the cargo pane under that list.
 Kick, destroy, death, scan, trace, and target are a second
 list, flush to the right edge of the curses screen, on the row
 under the status bar. That list has no title. Pause and unpause
@@ -214,9 +217,9 @@ decimal:
     > meat kind 11 qty 1 id 1000
       hide kind 12 qty 1 id 1001
 
-On the curses screen that pane starts one column past the
-right edge of the Affordances pane, on the row under the status
-bar. The heading is reverse video. It reads
+On the curses screen that pane starts under the Affordances
+pane, in the same left column, and stops above the result rows.
+The heading is reverse video. It reads
 `cargo: empty` when the pack is empty, `cargo: full` when every
 slot is used, and `cargo:` when at least one slot is free. The
 item lines under it are regular video.
