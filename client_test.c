@@ -940,17 +940,19 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 /* One ruleset6 observation: the window, 81 MAP6 cells, objects,
  * the name table, the affordance sets, the cargo section, then
  * actions. The snapshot frame nbytes stays the header. terrain[y][x]
- * is the cell's terrain id. y is the outer index. cargo NULL and
+ * is the cell's terrain id. y is the outer index. A cell's world
+ * coordinate is origin plus that local pair. cargo NULL and
  * count 0 is the empty pack header. snap_flags is the snapshot
  * flags word.
  */
-static void write_ruleset6(int fd, uint64_t generation, uint64_t sim_tick,
-			   const uint32_t terrain[9][9],
-			   const struct proto_map_object *objects, uint32_t nobj,
-			   const uint16_t *ids, uint32_t nids,
-			   const uint64_t *name_ids, const char *const *names,
-			   uint32_t nnames, const struct test_item *cargo,
-			   uint32_t ncargo, uint32_t snap_flags)
+static void write_ruleset6_at(int fd, uint64_t generation, uint64_t sim_tick,
+			      const uint32_t terrain[9][9],
+			      const struct proto_map_object *objects, uint32_t nobj,
+			      const uint16_t *ids, uint32_t nids,
+			      const uint64_t *name_ids, const char *const *names,
+			      uint32_t nnames, const struct test_item *cargo,
+			      uint32_t ncargo, uint32_t snap_flags,
+			      int32_t origin_x, int32_t origin_y, uint64_t world_gen)
 {
 	struct proto_view_snapshot snap;
 	struct proto_view6_window win;
@@ -973,11 +975,14 @@ static void write_ruleset6(int fd, uint64_t generation, uint64_t sim_tick,
 	snap.sim_tick = sim_tick;
 	snap.cell_count = 81;
 	snap.object_count = nobj;
+	win.origin_x = origin_x;
+	win.origin_y = origin_y;
+	win.world_gen = world_gen;
 	i = 0;
 	for (y = 0; y < 9; y++) {
 		for (x = 0; x < 9; x++) {
-			cells[i].x = x;
-			cells[i].y = y;
+			cells[i].x = origin_x + x;
+			cells[i].y = origin_y + y;
 			cells[i].terrain_id = terrain[y][x];
 			i++;
 		}
@@ -1000,6 +1005,18 @@ static void write_ruleset6(int fd, uint64_t generation, uint64_t sim_tick,
 	pad_n = (4u - (id_bytes % 4u)) % 4u;
 	if (pad_n != 0)
 		check(write_all(fd, &pad, pad_n) == 0, "write ruleset6 action pad");
+}
+
+static void write_ruleset6(int fd, uint64_t generation, uint64_t sim_tick,
+			   const uint32_t terrain[9][9],
+			   const struct proto_map_object *objects, uint32_t nobj,
+			   const uint16_t *ids, uint32_t nids,
+			   const uint64_t *name_ids, const char *const *names,
+			   uint32_t nnames, const struct test_item *cargo,
+			   uint32_t ncargo, uint32_t snap_flags)
+{
+	write_ruleset6_at(fd, generation, sim_tick, terrain, objects, nobj, ids, nids,
+			  name_ids, names, nnames, cargo, ncargo, snap_flags, 0, 0, 0);
 }
 
 static void write_result_frame(int fd, uint16_t action_id, uint16_t code,
@@ -1159,6 +1176,96 @@ static void write_plains(int fd, uint64_t generation, uint64_t sim_tick,
 			   player_x, player_y, 30);
 	write_ruleset6(fd, generation, sim_tick, terrain, objs, nobj, ids, nids,
 		       NULL, NULL, 0, NULL, 0, 0);
+}
+
+/* A 9 by 25 plains image. The hall is at (4, 24), one row past a
+ * 24-line screen whose camera is still at the origin. The snapshot
+ * is centered on that hall and omits the player. The caller has
+ * already sent the account frame.
+ */
+static int write_carried_belief(int fd)
+{
+	struct proto_frame req;
+	struct proto_frame frame;
+	struct proto_view_snapshot snap;
+	struct proto_view6_window win;
+	struct proto_view_names names;
+	struct proto_map_object hall;
+	uint8_t req_buf[sizeof req];
+	uint8_t *payload;
+	size_t got = 0;
+	size_t n = 0;
+	size_t cap;
+	int32_t x;
+	int32_t y;
+	uint32_t terrain[9][9];
+	const int32_t hall_x = 4;
+	const int32_t hall_y = 24;
+
+	if (read_some(fd, req_buf, sizeof req_buf, &got) != 0) {
+		check(0, "carried map request");
+		return -1;
+	}
+	memcpy(&req, req_buf, sizeof req);
+	check(req.magic == PROTO_VIEW_MAGIC &&
+		      req.version == (uint16_t)PROTO_LAYOUT_VERSION &&
+		      req.type == (uint16_t)PROTO_VIEW_MAP_REQUEST && req.nbytes == 0 &&
+		      req.reserved == 0,
+	      "carried map request");
+	if (req.type != (uint16_t)PROTO_VIEW_MAP_REQUEST || req.nbytes != 0)
+		return -1;
+	cap = sizeof snap + sizeof win + (size_t)(9 * 25) * sizeof(struct proto_map6_cell) +
+	      sizeof hall + sizeof names;
+	payload = calloc(1, cap);
+	if (payload == NULL) {
+		check(0, "carried image");
+		return -1;
+	}
+	memset(&snap, 0, sizeof snap);
+	memset(&win, 0, sizeof win);
+	memset(&names, 0, sizeof names);
+	snap.ruleset_id = 6;
+	snap.cell_count = 9u * 25u;
+	snap.object_count = 1;
+	win.world_gen = 1;
+	put_entity(&hall, 20, hall_x, hall_y, 20);
+	memcpy(payload + n, &snap, sizeof snap);
+	n += sizeof snap;
+	memcpy(payload + n, &win, sizeof win);
+	n += sizeof win;
+	for (y = 0; y < 25; y++) {
+		for (x = 0; x < 9; x++) {
+			struct proto_map6_cell cell;
+
+			memset(&cell, 0, sizeof cell);
+			cell.x = x;
+			cell.y = y;
+			cell.terrain_id = PROTO_TERRAIN_PLAINS;
+			memcpy(payload + n, &cell, sizeof cell);
+			n += sizeof cell;
+		}
+	}
+	memcpy(payload + n, &hall, sizeof hall);
+	n += sizeof hall;
+	memcpy(payload + n, &names, sizeof names);
+	n += sizeof names;
+	memset(&frame, 0, sizeof frame);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = (uint16_t)PROTO_VIEW_MAP_IMAGE;
+	frame.nbytes = (uint32_t)n;
+	if (n != cap || write_all(fd, &frame, sizeof frame) != 0 ||
+	    write_all(fd, payload, n) != 0) {
+		free(payload);
+		check(0, "carried image");
+		return -1;
+	}
+	free(payload);
+	fill_plains(terrain);
+	write_ruleset6_at(fd, 1, 1, terrain, &hall, 1, NULL, 0, NULL, NULL, 0, NULL, 0, 0,
+			  hall_x - (int32_t)PROTO_VIEW6_CENTER,
+			  hall_y - (int32_t)PROTO_VIEW6_CENTER, 1);
+	return 0;
 }
 
 static int read_closed(int fd, uint8_t *dst, size_t cap, size_t *n)
@@ -4109,6 +4216,9 @@ static int take_request_full(int fd, const char *what)
  * wolves. 36 draws curses on the pty. The top bar contains
  * [wolves] after alice. 37 sends team_len 3 in an 8-byte body
  * and no snapshot. The client exits with view failed.
+ * 38 is a carried player. The belief image has a hall one row
+ * past a 24-line screen. The snapshot omits the player and is
+ * centered on that hall. The hall's plains row is on the screen.
  */
 static void test_play(int kind)
 {
@@ -4250,7 +4360,7 @@ static void test_play(int kind)
 		conf_made = 1;
 	}
 	memset(&cap, 0, sizeof cap);
-	if (kind == 24 || kind == 36) {
+	if (kind == 24 || kind == 36 || kind == 38) {
 		struct winsize ws;
 
 		memset(&ws, 0, sizeof ws);
@@ -4263,7 +4373,7 @@ static void test_play(int kind)
 		setenv("TERM", "xterm", 1);
 	}
 	if (start_child_in(av, &child, slave,
-			   (kind == 24 || kind == 36) ? slave : -1) != 0) {
+			   (kind == 24 || kind == 36 || kind == 38) ? slave : -1) != 0) {
 		check(0, "play start");
 		goto done;
 	}
@@ -4315,6 +4425,8 @@ static void test_play(int kind)
 		write_hello(game_fd, account, game, 0);
 	if (kind == 35 || kind == 36)
 		write_account(game_fd, 0, "wolves", 0);
+	if (kind == 38)
+		write_account(game_fd, 1, NULL, 0);
 	if (kind == 37) {
 		write_account(game_fd, 0, "wol", 1);
 		if (finish_child(&child, &cap, 2000) != 0)
@@ -4427,6 +4539,9 @@ static void test_play(int kind)
 		write_plains_bundle(game_fd, account, 1, 1, 0, east_only, 1);
 	} else if (kind == 30) {
 		write_bad_bundle(game_fd, 1);
+	} else if (kind == 38) {
+		if (write_carried_belief(game_fd) != 0)
+			goto done;
 	} else {
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
@@ -4497,6 +4612,35 @@ static void test_play(int kind)
 		finished = 1;
 		check(cap.status == 0, "team bar exits 0");
 		check(strstr(cap.err, "client: view failed\n") == NULL, "team bar stays up");
+		goto done;
+	}
+	if (kind == 38) {
+		char screen[16384];
+		uint8_t sink;
+		ssize_t closed;
+
+		if (read_tty_text(master, screen, sizeof screen, ",,,,#,,,,") != 0) {
+			check(0, "carried hall on screen");
+			goto done;
+		}
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "carried hall quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "carried hall client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "carried hall closed");
+		}
+		drain_fd(master);
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "carried hall child");
+		finished = 1;
+		check(cap.status == 0, "carried hall exits 0");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "carried hall stays up");
+		check(strstr(cap.err, "belief map load failed\n") == NULL,
+		      "carried hall image loads");
 		goto done;
 	}
 	if (kind == 24) {
@@ -6490,6 +6634,7 @@ int main(int argc, char **argv)
 	test_play(35);
 	test_play(36);
 	test_play(37);
+	test_play(38);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

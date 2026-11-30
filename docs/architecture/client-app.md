@@ -448,7 +448,9 @@ with an underscore, sends the typed username instead. The
 account name stays in the logs.
 
 The map is the belief cache, drawn across the terminal with the
-player on the center cell. Cells in the live 9×9 are full
+player on the center cell. A carried player is left out of the
+object list. The window center is the holder, and that cell keeps
+the holder's glyph. Cells in the live 9×9 are full
 intensity. Every other cell is dim. The picture for a pipe is
 still the centered 9×9 from `rulesets/ruleset6/ruleset6.c`. Row numbers
 and the column axis are not drawn. Terrain comes
