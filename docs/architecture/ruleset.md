@@ -75,9 +75,8 @@ the whole cache. That view is `ruleset6.md` in this directory. The library is
 `build/libruleset6.a`, built from `rulesets/ruleset6/ruleset6.c`.
 Row numbers and the column axis are not drawn. The
 cell's `material_id` is `terrain_id`. The five types stay
-distinct: 1 water, 2 desert, 3 plains, 4 forest, and 5 mountain.
-Id 2 stays `PROTO_TERRAIN_COAST`.
-Water draws `~`, desert draws `.`, plains draws `,`, forest
+distinct: 1 water, 2 coast, 3 plains, 4 forest, and 5 mountain.
+Water draws `~`, coast draws `.`, plains draws `,`, forest
 draws `;`, and mountain draws `^`. An entity covers the
 terrain. The glyph is the designation. Kind 30 draws a digit
 for a login account 1 through 9, using the object id minus

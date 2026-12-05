@@ -455,9 +455,8 @@ intensity. Every other cell is dim. The picture for a pipe is
 still the centered 9×9 from `rulesets/ruleset6/ruleset6.c`. Row numbers
 and the column axis are not drawn. Terrain comes
 from `proto_map_cell.material_id`, which is `terrain_id` on this
-ruleset. The five terrain types stay distinct: water, desert,
-plains, forest, and mountain. Id 2 stays the coast terrain.
-Water draws `~`, desert draws `.`,
+ruleset. The five terrain types stay distinct: water, coast,
+plains, forest, and mountain. Water draws `~`, coast draws `.`,
 plains draws `,`, forest draws `;`, and mountain draws `^`.
 Entities cover the terrain. The glyph is the designation.
 Kind 30 draws a digit for a login account 1 through 9, using
