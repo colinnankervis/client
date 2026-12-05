@@ -1,6 +1,6 @@
 /* ruleset6. A 9 by 9 viewport. The actor is at local (4,4).
  * A cell shows terrain unless an entity stands on it. Water
- * draws ~, desert (terrain 2) draws ., plains draws ,, forest
+ * draws ~, coast draws ., plains draws ,, forest
  * draws ;, and mountain draws ^. Terrain 0 draws a space.
  * An entity glyph comes from its designation. Kind 30 uses the
  * login account: 1 through 9 draw that digit, and any other
