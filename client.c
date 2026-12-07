@@ -1517,6 +1517,77 @@ static int read_cargo(int fd, struct view_image *view, uint64_t account)
 	return 0;
 }
 
+/* One container pack. 0 stored or discarded. -1 the bytes are bad.
+ * store is 0 once the image already holds VIEW_CONTAINER_CAP packs.
+ */
+static int read_one_container(int fd, struct view_image *view, int store)
+{
+	struct proto_view_cargo hdr;
+	struct view_container box;
+	uint32_t i;
+
+	memset(&hdr, 0, sizeof hdr);
+	memset(&box, 0, sizeof box);
+	if (view_read(fd, &hdr, sizeof hdr) != 0)
+		return -1;
+	if (hdr.account_id == 0 || hdr.cap != PROTO_MAP6_CARGO_CAP ||
+	    hdr.count > PROTO_MAP6_CARGO_CAP || hdr.count > hdr.cap)
+		return -1;
+	box.object_id = hdr.account_id;
+	box.count = hdr.count;
+	box.cap = hdr.cap;
+	for (i = 0; i < hdr.count; i++) {
+		struct proto_view_cargo_item item;
+		char text[PROTO_VIEW_NAME_MAX];
+		unsigned char pad[4];
+		size_t pad_n;
+
+		memset(&item, 0, sizeof item);
+		if (view_read(fd, &item, sizeof item) != 0)
+			return -1;
+		if (item.reserved0 != 0 || item.reserved1 != 0 ||
+		    item.name_len > PROTO_VIEW_NAME_MAX)
+			return -1;
+		if (item.name_len != 0 && view_read(fd, text, item.name_len) != 0)
+			return -1;
+		pad_n = (4u - ((size_t)item.name_len % 4u)) % 4u;
+		if (pad_n != 0 && view_read(fd, pad, pad_n) != 0)
+			return -1;
+		if (i >= PROTO_MAP6_CARGO_CAP)
+			continue;
+		box.items[i].object_id = item.object_id;
+		box.items[i].designation_id = item.designation_id;
+		box.items[i].quantity = item.quantity;
+		if (item.name_len != 0)
+			memcpy(box.items[i].name, text, item.name_len);
+		box.items[i].name[item.name_len] = '\0';
+	}
+	if (store && view->container_count < VIEW_CONTAINER_CAP)
+		view->containers[view->container_count++] = box;
+	return 0;
+}
+
+/* After the observer pack. count 0 is the header and no packs.
+ * A count past the store cap is still consumed.
+ */
+static int read_containers(int fd, struct view_image *view)
+{
+	struct proto_view_containers hdr;
+	uint32_t i;
+
+	memset(&hdr, 0, sizeof hdr);
+	if (view_read(fd, &hdr, sizeof hdr) != 0)
+		return -1;
+	if (hdr.reserved != 0 || hdr.count > PROTO_VIEW_MAX_OBJECTS)
+		return -1;
+	view->container_count = 0;
+	for (i = 0; i < hdr.count; i++) {
+		if (read_one_container(fd, view, view->container_count < VIEW_CONTAINER_CAP) != 0)
+			return -1;
+	}
+	return 0;
+}
+
 /* Ruleset 6 cells are 24-byte MAP6 records behind a viewport
  * window. The stored cell is the 16-byte record plus a watermark.
  */
@@ -1549,10 +1620,10 @@ static int read_view6_cells(int fd, struct view_image *view, uint32_t cell_count
 	return 0;
 }
 
-/* Cells, objects, a name table, affordance sets, a cargo section,
- * then the action list. 0 stored a drawable view. -1 is a bad
- * view. The cargo section and the action ids are consumed even
- * when this generation is not applied.
+/* Cells, objects, a name table, affordance sets, the observer
+ * cargo, container packs, then the action list. 0 stored a
+ * drawable view. -1 is a bad view. The cargo sections and the
+ * action ids are consumed even when this generation is not applied.
  */
 static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 			      struct view_image *view, uint64_t account)
@@ -1593,7 +1664,7 @@ static int read_snapshot_body(int fd, const struct proto_view_snapshot *snap,
 	view->flags = snap->flags;
 	if (ruleset_rich(snap->ruleset_id) &&
 	    (read_name_table(fd, view) != 0 || read_affords(fd, view, account) != 0 ||
-	     read_cargo(fd, view, account) != 0))
+	     read_cargo(fd, view, account) != 0 || read_containers(fd, view) != 0))
 		return -1;
 	memset(&acts, 0, sizeof acts);
 	if (view_message(fd, PROTO_VIEW_ACTIONS, &acts, sizeof acts) != 0)
@@ -4081,13 +4152,50 @@ static void format_cargo_line(char *dst, size_t cap, const struct view_cargo_ite
 /* Title of the curses cargo pane. Empty, full, and a pack with a
  * free slot are three headings. Item lines stay under the heading.
  */
-static const char *cargo_title(const struct view_image *view)
+static const char *cargo_title(uint32_t count, uint32_t cap)
 {
-	if (view->cargo_count == 0)
+	if (count == 0)
 		return "cargo: empty";
-	if (view->cargo_cap != 0 && view->cargo_count >= view->cargo_cap)
+	if (cap != 0 && count >= cap)
 		return "cargo: full";
 	return "cargo:";
+}
+
+/* The cursor cell holds exactly one hall or bag, and that pack
+ * was stored. Otherwise the observer pack stays on the pane.
+ */
+static const struct view_container *cursor_container(const struct view_image *view, int live,
+						    int32_t x, int32_t y)
+{
+	const struct view_container *pack = NULL;
+	uint32_t i;
+	int hits = 0;
+
+	if (!live || view == NULL)
+		return NULL;
+	for (i = 0; i < view->object_count && i < PROTO_VIEW_MAX_OBJECTS; i++) {
+		const struct proto_map_object *obj = &view->objects[i];
+		uint32_t k;
+
+		if (obj->x != x || obj->y != y)
+			continue;
+		if (obj->designation_id != 20u && obj->designation_id != 22u)
+			continue;
+		if ((obj->flags & (uint32_t)PROTO_OBJECT_CARRIED) != 0)
+			continue;
+		hits++;
+		if (hits > 1)
+			return NULL;
+		for (k = 0; k < view->container_count && k < VIEW_CONTAINER_CAP; k++) {
+			if (view->containers[k].object_id == obj->object_id) {
+				pack = &view->containers[k];
+				break;
+			}
+		}
+	}
+	if (hits != 1)
+		return NULL;
+	return pack;
 }
 
 /* Game-master rows, flush to the right edge, on the row under the
@@ -4137,10 +4245,15 @@ static void paint_gm_table(const struct view_image *view, int top, int row_limit
  * short screen keeps the heading and clips the highest indexes.
  */
 static void paint_cargo(const struct view_image *view, uint64_t selected,
-			int top, int row_limit, int col, int max_cols)
+			int top, int row_limit, int col, int max_cols, int cursor_live,
+			int32_t cursor_x, int32_t cursor_y)
 {
 	char line[128];
 	const char *title;
+	const struct view_container *box;
+	const struct view_cargo_item *items;
+	uint32_t count;
+	uint32_t cap;
 	int width;
 	int rows;
 	int shown;
@@ -4148,11 +4261,21 @@ static void paint_cargo(const struct view_image *view, uint64_t selected,
 
 	if (max_cols < 1 || top >= row_limit)
 		return;
-	width = (int)strlen(cargo_title(view));
-	for (i = 0; i < (int)view->cargo_count; i++) {
+	box = cursor_container(view, cursor_live, cursor_x, cursor_y);
+	if (box != NULL) {
+		items = box->items;
+		count = box->count;
+		cap = box->cap;
+	} else {
+		items = view->cargo;
+		count = view->cargo_count;
+		cap = view->cargo_cap;
+	}
+	width = (int)strlen(cargo_title(count, cap));
+	for (i = 0; i < (int)count; i++) {
 		int line_w;
 
-		format_cargo_line(line, sizeof line, &view->cargo[i], 0);
+		format_cargo_line(line, sizeof line, &items[i], 0);
 		line_w = (int)strlen(line);
 		if (line_w > width)
 			width = line_w;
@@ -4161,10 +4284,10 @@ static void paint_cargo(const struct view_image *view, uint64_t selected,
 		width = max_cols;
 	if (width < 1)
 		return;
-	title = cargo_title(view);
+	title = cargo_title(count, cap);
 	rows = 1;
-	if (view->cargo_count > 0)
-		rows += (int)view->cargo_count;
+	if (count > 0)
+		rows += (int)count;
 	if (top + rows > row_limit)
 		rows = row_limit - top;
 	if (rows < 1)
@@ -4174,14 +4297,13 @@ static void paint_cargo(const struct view_image *view, uint64_t selected,
 	attron(A_REVERSE);
 	mvaddnstr(top, col, title, width);
 	attroff(A_REVERSE);
-	if (rows < 2 || view->cargo_count == 0)
+	if (rows < 2 || count == 0)
 		return;
 	shown = rows - 1;
-	if (shown > (int)view->cargo_count)
-		shown = (int)view->cargo_count;
+	if (shown > (int)count)
+		shown = (int)count;
 	for (i = 0; i < shown; i++) {
-		format_cargo_line(line, sizeof line, &view->cargo[i],
-				  view->cargo[i].object_id == selected);
+		format_cargo_line(line, sizeof line, &items[i], items[i].object_id == selected);
 		mvaddnstr(top + 1 + i, col, line, width);
 	}
 }
@@ -4604,7 +4726,8 @@ static void draw_curses(const struct play_state *st,
 		paint_top_bar(top, st->gm, cols);
 		used = paint_affordance_pane(view, st->account, st->belief, 1, result_top, 0,
 					     left_max);
-		paint_cargo(view, selected, 1 + used, result_top, 0, left_max);
+		paint_cargo(view, selected, 1 + used, result_top, 0, left_max, cursor_live,
+			    cursor_x, cursor_y);
 		paint_gm_table(view, 1, result_top, cols, gm_min);
 		paint_results(view, result_top, result_h, cols);
 	} else {
@@ -4718,20 +4841,31 @@ static void draw_belief(const struct play_state *st, struct belief_cache *map,
  * uses the same characters inside ncurses. The belief map is not
  * drawn on that path.
  */
-static void write_cargo_text(const struct view_image *view, uint64_t selected)
+static void write_cargo_text(const struct view_image *view, uint64_t selected, int cursor_live,
+			     int32_t cursor_x, int32_t cursor_y)
 {
+	const struct view_container *box;
+	const struct view_cargo_item *items;
+	uint32_t count;
 	uint32_t i;
 
+	box = cursor_container(view, cursor_live, cursor_x, cursor_y);
+	if (box != NULL) {
+		items = box->items;
+		count = box->count;
+	} else {
+		items = view->cargo;
+		count = view->cargo_count;
+	}
 	fputs("cargo:\n", stdout);
-	if (view->cargo_count == 0) {
+	if (count == 0) {
 		fputs("empty\n", stdout);
 		return;
 	}
-	for (i = 0; i < view->cargo_count; i++) {
+	for (i = 0; i < count; i++) {
 		char line[128];
 
-		format_cargo_line(line, sizeof line, &view->cargo[i],
-				  view->cargo[i].object_id == selected);
+		format_cargo_line(line, sizeof line, &items[i], items[i].object_id == selected);
 		printf("%s\n", line);
 	}
 }
@@ -4773,7 +4907,7 @@ static int write_ruleset_text(const struct ruleset_client *rules,
 		format_result(line, sizeof line, &view->results[i]);
 		printf("%s\n", line);
 	}
-	write_cargo_text(view, selected);
+	write_cargo_text(view, selected, cursor_live, cursor_x, cursor_y);
 	return 0;
 }
 
