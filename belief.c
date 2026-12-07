@@ -402,6 +402,38 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 			upsert_object(map, &obj, (const char *)text, name_n);
 			if (nreplaced < PROTO_MAP6_OBJECT_CAP)
 				replaced[nreplaced++] = obj.object_id;
+		} else if (op.code == (uint16_t)PROTO_DELTA_CARGO_REPLACE ||
+			   op.code == (uint16_t)PROTO_DELTA_CARGO_ADD ||
+			   op.code == (uint16_t)PROTO_DELTA_CARGO_REMOVE) {
+			/* The cursor pack comes from the snapshot. These
+			 * ops must not fail the team window.
+			 */
+			if (op.code == (uint16_t)PROTO_DELTA_CARGO_REMOVE) {
+				if (op.nbytes != 16u) {
+					rc = -1;
+					goto out;
+				}
+			} else {
+				uint16_t name_len;
+				uint16_t reserved;
+				uint32_t pad;
+
+				if (op.nbytes < 28u) {
+					rc = -1;
+					goto out;
+				}
+				memcpy(&name_len, body + 24, sizeof name_len);
+				memcpy(&reserved, body + 26, sizeof reserved);
+				if (reserved != 0 || name_len > PROTO_VIEW_NAME_MAX) {
+					rc = -1;
+					goto out;
+				}
+				pad = (4u - ((uint32_t)name_len % 4u)) % 4u;
+				if (op.nbytes != 28u + (uint32_t)name_len + pad) {
+					rc = -1;
+					goto out;
+				}
+			}
 		} else {
 			rc = -1;
 			goto out;

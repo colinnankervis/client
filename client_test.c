@@ -808,6 +808,15 @@ static void write_cargo(int fd, const struct test_item *items, uint32_t count)
 	}
 }
 
+/* After the observer pack. count 0 is the header and no packs. */
+static void write_containers(int fd)
+{
+	struct proto_view_containers hdr;
+
+	memset(&hdr, 0, sizeof hdr);
+	check(write_all(fd, &hdr, sizeof hdr) == 0, "write containers");
+}
+
 /* Create and terrain publish typed ids, not map objects.
  * 1 when this action is one of those. *n is the target count.
  */
@@ -1125,6 +1134,7 @@ static void write_ruleset6_at(int fd, uint64_t generation, uint64_t sim_tick,
 	write_name_table(fd, name_ids, names, nnames);
 	write_affords(fd, objects, nobj, ids, nids, cargo, ncargo);
 	write_cargo(fd, cargo, ncargo);
+	write_containers(fd);
 	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
 	if (nids == 0)
 		return;
@@ -1503,6 +1513,7 @@ static void write_empty_tail(int fd, uint32_t action_count)
 	write_name_table(fd, NULL, NULL, 0);
 	write_affords(fd, NULL, 0, NULL, 0, NULL, 0);
 	write_cargo(fd, NULL, 0);
+	write_containers(fd);
 	write_view_msg(fd, PROTO_VIEW_ACTIONS, PROTO_VIEW_MAGIC, &acts, sizeof acts);
 }
 

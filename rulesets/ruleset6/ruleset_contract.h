@@ -75,6 +75,18 @@ struct view_cargo_item {
 	char name[PROTO_VIEW_NAME_MAX + 1];
 };
 
+/* One hall or bag pack from the container section. The cursor
+ * draws this pack when its cell holds that one container.
+ */
+#define VIEW_CONTAINER_CAP 32u
+
+struct view_container {
+	uint64_t object_id;
+	uint32_t count;
+	uint32_t cap;
+	struct view_cargo_item items[PROTO_MAP6_CARGO_CAP];
+};
+
 struct view_image {
 	struct proto_map_cell cells[PROTO_VIEW_MAX_CELLS];
 	struct proto_map_object objects[PROTO_VIEW_MAX_OBJECTS];
@@ -97,6 +109,8 @@ struct view_image {
 	uint32_t cargo_count;
 	uint32_t cargo_cap;
 	uint64_t cargo_account;
+	struct view_container containers[VIEW_CONTAINER_CAP];
+	uint32_t container_count;
 	struct view_afford affords[PROTO_MAP6_AFFORD_ACTIONS];
 	uint32_t afford_count;
 	int have_window;
