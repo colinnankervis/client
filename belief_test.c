@@ -213,12 +213,185 @@ int main(void)
 	       "restamp paint");
 	expect(chars[0] == ',', "new window is plains");
 
+	{
+		uint8_t payload[512];
+		struct proto_view_map_delta hdr;
+		struct proto_view6_window win;
+		struct proto_delta_op op;
+		struct proto_map6_cell cell;
+		struct proto_map_object mate;
+		uint32_t at;
+
+		memset(&deer, 0, sizeof deer);
+		deer.object_id = 40;
+		deer.x = 410;
+		deer.y = 200;
+		deer.designation_id = 51;
+		fill_window(cells, 406, spawn_y, PROTO_TERRAIN_FOREST);
+		expect(stamp(map, 406, spawn_y, 8, cells, &deer) == 0, "deer again");
+
+		memset(&hdr, 0, sizeof hdr);
+		memset(&win, 0, sizeof win);
+		memset(&cell, 0, sizeof cell);
+		memset(&mate, 0, sizeof mate);
+		hdr.world_gen = 8;
+		hdr.op_count = 2;
+		hdr.ruleset_id = 6u;
+		win.world_gen = 8;
+		win.origin_x = 96;
+		win.origin_y = 96;
+		cell.x = 100;
+		cell.y = 100;
+		cell.terrain_id = PROTO_TERRAIN_FOREST;
+		cell.watermark = 9;
+		mate.object_id = PROTO_PLAYER_OBJECT_BASE + 4u;
+		mate.x = 100;
+		mate.y = 100;
+		mate.designation_id = 30;
+		at = 0;
+		memcpy(payload + at, &hdr, sizeof hdr);
+		at += (uint32_t)sizeof hdr;
+		memcpy(payload + at, &win, sizeof win);
+		at += (uint32_t)sizeof win;
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_CELL_REPLACE;
+		op.nbytes = (uint32_t)sizeof cell;
+		memcpy(payload + at, &op, sizeof op);
+		at += (uint32_t)sizeof op;
+		memcpy(payload + at, &cell, sizeof cell);
+		at += (uint32_t)sizeof cell;
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+		op.nbytes = (uint32_t)sizeof mate + 4u;
+		memcpy(payload + at, &op, sizeof op);
+		at += (uint32_t)sizeof op;
+		memcpy(payload + at, &mate, sizeof mate);
+		at += (uint32_t)sizeof mate;
+		memset(payload + at, 0, 4);
+		at += 4;
+		expect(belief_cache_delta(map, payload, at) == 0, "team delta");
+		expect(belief_cache_paint(map, 100, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "mate paint");
+		expect(chars[0] == '4', "teammate outside the live window");
+		expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "deer after team delta");
+		expect(chars[0] == 'd', "remembered deer stays");
+
+		hdr.op_count = 3;
+		cell.x = 100;
+		cell.terrain_id = PROTO_TERRAIN_PLAINS;
+		at = 0;
+		memcpy(payload + at, &hdr, sizeof hdr);
+		at += (uint32_t)sizeof hdr;
+		memcpy(payload + at, &win, sizeof win);
+		at += (uint32_t)sizeof win;
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_CELL_REPLACE;
+		op.nbytes = (uint32_t)sizeof cell;
+		memcpy(payload + at, &op, sizeof op);
+		at += (uint32_t)sizeof op;
+		memcpy(payload + at, &cell, sizeof cell);
+		at += (uint32_t)sizeof cell;
+		cell.x = 101;
+		cell.terrain_id = PROTO_TERRAIN_FOREST;
+		memcpy(payload + at, &op, sizeof op);
+		at += (uint32_t)sizeof op;
+		memcpy(payload + at, &cell, sizeof cell);
+		at += (uint32_t)sizeof cell;
+		mate.x = 101;
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+		op.nbytes = (uint32_t)sizeof mate + 4u;
+		memcpy(payload + at, &op, sizeof op);
+		at += (uint32_t)sizeof op;
+		memcpy(payload + at, &mate, sizeof mate);
+		at += (uint32_t)sizeof mate;
+		memset(payload + at, 0, 4);
+		at += 4;
+		expect(belief_cache_delta(map, payload, at) == 0, "mate stepped");
+		expect(belief_cache_paint(map, 100, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "old mate cell");
+		expect(chars[0] == ',', "teammate left that cell");
+		expect(belief_cache_paint(map, 101, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "new mate cell");
+		expect(chars[0] == '4', "teammate followed the step");
+
+		hdr.op_count = 1;
+		hdr.world_gen = 8;
+		win.world_gen = 8;
+		cell.x = -1;
+		cell.y = 0;
+		cell.terrain_id = PROTO_TERRAIN_WATER;
+		cell.watermark = 4;
+		at = 0;
+		memcpy(payload + at, &hdr, sizeof hdr);
+		at += (uint32_t)sizeof hdr;
+		memcpy(payload + at, &win, sizeof win);
+		at += (uint32_t)sizeof win;
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_CELL_REPLACE;
+		op.nbytes = (uint32_t)sizeof cell;
+		memcpy(payload + at, &op, sizeof op);
+		at += (uint32_t)sizeof op;
+		memcpy(payload + at, &cell, sizeof cell);
+		at += (uint32_t)sizeof cell;
+		expect(belief_cache_delta(map, payload, at) == 0, "wrapped team cell");
+		expect(belief_cache_paint(map, 799, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "wrapped team paint");
+		expect(chars[0] == '~', "team cell x -1 is stored at 799");
+		expect(belief_cache_paint(map, 101, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "mate after wrap");
+		expect(chars[0] == '4', "teammate stays across a wrapped cell");
+
+		expect(belief_cache_delta(map, payload, at - 1) == -1, "short team delta");
+		expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "deer after a rejected delta");
+		expect(chars[0] == 'd', "a bad delta leaves the cache");
+
+		hdr.world_gen = 9;
+		win.world_gen = 9;
+		cell.x = 400;
+		cell.y = 200;
+		cell.terrain_id = PROTO_TERRAIN_PLAINS;
+		at = 0;
+		memcpy(payload + at, &hdr, sizeof hdr);
+		at += (uint32_t)sizeof hdr;
+		memcpy(payload + at, &win, sizeof win);
+		at += (uint32_t)sizeof win;
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_CELL_REPLACE;
+		op.nbytes = (uint32_t)sizeof cell;
+		memcpy(payload + at, &op, sizeof op);
+		at += (uint32_t)sizeof op;
+		memcpy(payload + at, &cell, sizeof cell);
+		at += (uint32_t)sizeof cell;
+		expect(belief_cache_delta(map, payload, at) == 0, "team generation");
+		expect(belief_cache_world_gen(map) == 9, "team gen replaced");
+		expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "cleared deer after team gen");
+		expect(chars[0] == ' ', "other team generation cleared the deer");
+		expect(belief_cache_paint(map, 101, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "cleared mate after team gen");
+		expect(chars[0] == ' ', "other team generation cleared the teammate");
+		expect(belief_cache_paint(map, 400, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "team gen paint");
+		expect(chars[0] == ',', "team generation stamped plains");
+	}
+
 	belief_cache_home(map, 6, 4, 1, 400, 200, &vx, &vy);
-	expect(vx == 395 && vy == 197, "player on screen");
+	expect(vx == 397 && vy == 199, "player centered");
 	expect(belief_cache_nudge(map, 6, 4, 1, 0, &vx, &vy) == 1, "scroll");
-	expect(vx == 396 && vy == 197, "scrolled origin");
-	expect(belief_cache_nudge(map, 6, 4, -1000, 0, &vx, &vy) == 1, "scroll to the edge");
-	expect(vx == 0 && vy == 197, "clamp at zero");
+	expect(vx == 398 && vy == 199, "scrolled origin");
+	expect(belief_cache_nudge(map, 6, 4, -1000, 0, &vx, &vy) == 1, "scroll wraps");
+	expect(vx == 198 && vy == 199, "origin wrapped");
+	belief_cache_home(map, 6, 1, 1, 0, 0, &vx, &vy);
+	expect(vx == 797 && vy == 0, "edge player centers across the seam");
+	expect(belief_cache_paint(map, vx, vy, 6, 1, 0, 0, 0, 1, 0, 0, '2', chars, dim) == 0,
+	       "seam center paint");
+	expect(chars[2] == ' ' && chars[3] == '2' && chars[4] == ' ',
+	       "the player is the center cell");
+	expect(belief_cache_nudge(map, 6, 1, 3, 0, &vx, &vy) == 1, "scroll across 0");
+	expect(vx == 0 && vy == 0, "origin crossed onto 0");
 	belief_cache_place(400, 200, 9, 9, 4, 4, &vx, &vy);
 	expect(vx == 396 && vy == 196, "place origin");
 	belief_cache_place(0, 0, 9, 9, 4, 4, &vx, &vy);

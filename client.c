@@ -2423,9 +2423,33 @@ static int take_account(int fd, uint32_t nbytes, struct belief_cache *belief,
 	return belief == NULL ? 5 : 3;
 }
 
-/* MAP_IMAGE, MAP_DELTA, and LEAF_GRID are discarded. The cache is
- * stamped from the actor view, not from a leaf image.
+/* MAP_IMAGE and LEAF_GRID are discarded. A MAP_DELTA is a teammate
+ * window and is stamped onto the cache. A flag-clear session drops
+ * that payload too.
  */
+static int take_map_delta(int fd, uint32_t nbytes, struct belief_cache *belief)
+{
+	uint8_t payload[sizeof(struct proto_view_map_delta) +
+			sizeof(struct proto_view6_window) + PROTO_DELTA_MAX];
+	uint32_t least = (uint32_t)sizeof(struct proto_view_map_delta) +
+			 (uint32_t)sizeof(struct proto_view6_window);
+
+	if (belief == NULL) {
+		if (discard_payload(fd, nbytes) != 0)
+			return -1;
+		return 3;
+	}
+	if (nbytes < least || nbytes > (uint32_t)sizeof payload) {
+		if (discard_payload(fd, nbytes) != 0)
+			return -1;
+		return -1;
+	}
+	if (view_read(fd, payload, nbytes) != 0)
+		return -1;
+	if (belief_cache_delta(belief, payload, nbytes) != 0)
+		return -1;
+	return 3;
+}
 static int take_frame(int fd, struct view_image *view, uint64_t account,
 		      char *hold, uint32_t *hold_n, struct proto_gm_reply *gm_out,
 		      struct belief_cache *belief, char *team_name)
@@ -2445,12 +2469,13 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 	if (frame.type == (uint16_t)PROTO_VIEW_ACCOUNT)
 		return take_account(fd, frame.nbytes, belief, team_name);
 	if (frame.type == (uint16_t)PROTO_VIEW_MAP_IMAGE ||
-	    frame.type == (uint16_t)PROTO_VIEW_MAP_DELTA ||
 	    frame.type == (uint16_t)PROTO_VIEW_LEAF_GRID) {
 		if (discard_payload(fd, frame.nbytes) != 0)
 			return -1;
 		return 3;
 	}
+	if (frame.type == (uint16_t)PROTO_VIEW_MAP_DELTA)
+		return take_map_delta(fd, frame.nbytes, belief);
 	if (frame.type == PROTO_VIEW_RESULT && frame.nbytes == sizeof result) {
 		memset(&result, 0, sizeof result);
 		if (view_read(fd, &result, sizeof result) != 0)
@@ -3297,6 +3322,8 @@ static int append_moves(const struct view_image *view, uint64_t account,
 			if (row->target_count > 0)
 				continue;
 		}
+		if (view != NULL && (view->flags & (uint32_t)PROTO_VIEW_PAUSED) != 0)
+			continue;
 		if (!have || n >= cap || !move_step(afford_moves[i].id, &dx, &dy))
 			continue;
 		if (!belief_cardinal(view->cells, view->cell_count, bx, by, dx, dy, side, wide,
@@ -3559,8 +3586,10 @@ static int move_in_set(const struct view_image *view, uint16_t id)
 /* A ruleset6 move is sent when that action has a target, or when
  * the live window cell in that direction is coast, plains, or
  * forest. The second case is not written into the affordance list.
- * Harvest is sent only when the set names exactly one entity.
- * Deposit is sent when the set names at least one carried item.
+ * A paused snapshot does not invent that step. A published target
+ * still sends. Harvest is sent only when the set names exactly one
+ * entity. Deposit is sent when the set names at least one carried
+ * item.
  */
 static int command_allowed(const struct view_image *view, uint64_t account,
 			   const struct belief_cache *belief, uint16_t id)
@@ -3579,6 +3608,8 @@ static int command_allowed(const struct view_image *view, uint64_t account,
 
 		if (move_in_set(view, id))
 			return 1;
+		if ((view->flags & (uint32_t)PROTO_VIEW_PAUSED) != 0)
+			return 0;
 		if (!player_cell(view, account, &bx, &by))
 			return 0;
 		belief_cache_axes(belief, &side, &wide);
@@ -4595,7 +4626,8 @@ static void draw_curses(const struct play_state *st,
 }
 
 /* The rectangle is the terminal, or the map when the map is smaller.
- * view_x and view_y stay the bottom-left world cell.
+ * view_x and view_y stay the bottom-left world cell, wrapped into
+ * the square.
  */
 static void clamp_open_map(struct play_state *st, struct belief_cache *map, int32_t *map_x,
 			   int32_t *map_y)
@@ -6235,7 +6267,7 @@ static int take_press(struct play_state *st, unsigned char c, unsigned char *byt
  * shows it was not an arrow or a function key, and that byte is
  * then handled on its own.
  */
-/* The caller holds st->mu. The window opens on the player. */
+/* The caller holds st->mu. The player is placed on the center cell. */
 static void home_map(struct play_state *st, struct belief_cache *map)
 {
 	int32_t px = 0;

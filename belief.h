@@ -35,14 +35,23 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
 		       uint32_t ncells, const struct proto_map_object *objs, uint32_t nobjs,
 		       const char *const *names);
 
+/* Apply one MAP_DELTA. Coordinates wrap into 0..799. The first
+ * stamp records world_gen, and 0 is a valid generation. A later
+ * mismatch clears the cache and applies these ops. A cell replace
+ * drops objects on that cell that this payload has not replaced.
+ * 0 applied. -1 the payload is unusable.
+ */
+int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t nbytes);
+
 /* The rectangle is the smaller of the map and the terminal. */
 void belief_cache_span(const struct belief_cache *map, uint32_t term_cols, uint32_t term_rows,
 		       uint32_t *view_w, uint32_t *view_h);
 
 /* view_x and view_y are the world cell at the left column and the
- * bottom row. The player is brought on screen when have_player is
- * set. Otherwise the window opens on seen terrain and objects. An
- * empty map stays at (0, 0).
+ * bottom row. The player is placed on the center cell when
+ * have_player is set. Otherwise the window opens on seen terrain
+ * and objects. The origin then wraps into the square, so a window
+ * may draw 799 beside 0. An empty map stays at (0, 0).
  */
 void belief_cache_home(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 		       int have_player, int32_t player_x, int32_t player_y, int32_t *view_x,
@@ -55,8 +64,16 @@ void belief_cache_home(const struct belief_cache *map, uint32_t view_w, uint32_t
 void belief_cache_place(int32_t player_x, int32_t player_y, uint32_t view_w, uint32_t view_h,
 			uint32_t player_col, uint32_t player_row, int32_t *view_x,
 			int32_t *view_y);
+
+/* Fold the origin into 0..width-1 and 0..height-1. The window may
+ * cross an edge. An unusable size stays at (0, 0).
+ */
 void belief_cache_clamp(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 			int32_t *view_x, int32_t *view_y);
+
+/* Scroll by one step and wrap the origin the same way. 1 when the
+ * origin moved.
+ */
 int belief_cache_nudge(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 		       int dx, int dy, int32_t *view_x, int32_t *view_y);
 
@@ -65,7 +82,7 @@ int belief_cache_nudge(const struct belief_cache *map, uint32_t view_w, uint32_t
  * The view origin may sit outside 0..799. Each sample wraps into
  * that square, so 799 is drawn beside 0. Terrain 0 with no object
  * is a space. chars and dim are view_h by view_w. A player glyph
- * replaces that world cell.
+ * replaces the wrapped world cell.
  */
 int belief_cache_paint(const struct belief_cache *map, int32_t view_x, int32_t view_y,
 		       uint32_t view_w, uint32_t view_h, int have_live, int32_t live_x,

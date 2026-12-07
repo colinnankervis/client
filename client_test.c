@@ -581,6 +581,51 @@ static int append_screen(char *dst, size_t cap, size_t *used,
 	return 0;
 }
 
+/* Same screen as append_screen, with the afford column printed as
+ * given. A paused snapshot's "none" stays none.
+ */
+static int append_fixed_screen(char *dst, size_t cap, size_t *used,
+			       unsigned tick, int px, int py, int sx,
+			       const char *afford)
+{
+	char row[16];
+	size_t n = *used;
+	int y;
+	int k;
+	int bx = px >= 0 ? px : 4;
+	int by = py >= 0 ? py : 4;
+
+	if (n >= cap || afford == NULL)
+		return -1;
+	k = snprintf(dst + n, cap - n, "tick %u\n", tick);
+	if (k < 0 || n + (size_t)k >= cap)
+		return -1;
+	n += (size_t)k;
+	k = snprintf(dst + n, cap - n, "leaf 0 (%d,%d)\n", bx, by);
+	if (k < 0 || n + (size_t)k >= cap)
+		return -1;
+	n += (size_t)k;
+	for (y = 8; y >= 0; y--) {
+		plains_row(row, y, px, py, sx);
+		if (n + 10 >= cap)
+			return -1;
+		memcpy(dst + n, row, 10);
+		n += 10;
+	}
+	k = snprintf(dst + n, cap - n,
+		     "affordances\n"
+		     "%s"
+		     "results\n"
+		     "cargo:\n"
+		     "empty\n",
+		     afford);
+	if (k < 0 || n + (size_t)k >= cap)
+		return -1;
+	*used = n + (size_t)k;
+	dst[*used] = '\0';
+	return 0;
+}
+
 static void write_plains(int fd, uint64_t generation, uint64_t sim_tick,
 			 int player_x, int player_y, int scenery_x,
 			 const uint16_t *ids, uint32_t nids);
@@ -4234,6 +4279,9 @@ static int take_request_full(int fd, const char *what)
  * and no snapshot. The client exits with view failed.
  * 38 is a carried player. The snapshot omits the player and is
  * centered on a hall. The hall's plains row is on the screen.
+ * 39 is a pipe. The first snapshot is paused, the player is at
+ * (1,0), and no move is listed. d sends nothing and the column
+ * stays none. The next snapshot is not paused. d sends east.
  */
 static void test_play(int kind)
 {
@@ -4557,6 +4605,14 @@ static void test_play(int kind)
 	} else if (kind == 38) {
 		if (write_carried_belief(game_fd) != 0)
 			goto done;
+	} else if (kind == 39) {
+		struct proto_map_object objs[1];
+		uint32_t terrain[9][9];
+
+		fill_plains(terrain);
+		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		write_ruleset6(game_fd, 1, 1, terrain, objs, 1, NULL, 0, NULL, NULL, 0, NULL, 0,
+			       (uint32_t)PROTO_VIEW_PAUSED);
 	} else {
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
@@ -5779,6 +5835,61 @@ static void test_play(int kind)
 		      "play push stays up");
 		goto done;
 	}
+	if (kind == 39) {
+		struct proto_map_object objs[1];
+		uint32_t terrain[9][9];
+		size_t tn = 0;
+		int k = 0;
+		uint8_t sink;
+		ssize_t got;
+
+		if (write_fd_all(master, "d") != 0 || !stayed_quiet(game_fd, 120)) {
+			check(0, "paused step stays quiet");
+			goto done;
+		}
+		fill_plains(terrain);
+		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		write_ruleset6(game_fd, 2, 2, terrain, objs, 1, NULL, 0, NULL, NULL, 0, NULL, 0, 0);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    write_fd_all(master, "d") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "unpaused step");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D, 1);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "pause step quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "pause step client did not close");
+		else {
+			got = recv(game_fd, &sink, 1, 0);
+			check(got == 0, "pause step closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "pause step child");
+		finished = 1;
+		if (append_fixed_screen(transcript, sizeof transcript, &tn, 1, 1, 0, -1,
+					"none\n") != 0 ||
+		    tn + 1 >= sizeof transcript) {
+			check(0, "paused step screen");
+		} else {
+			transcript[tn++] = '\n';
+			transcript[tn] = '\0';
+			if (append_screen(transcript, sizeof transcript, &tn, 2, 1, 0, -1, NULL,
+					  "none\n") != 0)
+				check(0, "unpaused step screen");
+			else
+				k = snprintf(transcript + tn, sizeof transcript - tn,
+					     "end program\n");
+			if (k < 0 || tn + (size_t)k >= sizeof transcript)
+				check(0, "pause step end");
+		}
+		check(cap.status == 0, "pause step exits 0");
+		check_transcript(&cap, transcript, "pause step transcript");
+		goto done;
+	}
 	if (write_fd_all(master, "d") != 0 ||
 	    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
 		check(0, "play read east");
@@ -6658,6 +6769,7 @@ int main(int argc, char **argv)
 	test_play(36);
 	test_play(37);
 	test_play(38);
+	test_play(39);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);
