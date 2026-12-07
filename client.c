@@ -1806,27 +1806,6 @@ static int send_request_full(int fd)
 	return send_all(fd, &frame, sizeof frame);
 }
 
-/* req NULL asks for the whole image. The record has no actor_id. */
-static int send_map_request(int fd, const struct proto_view_map_request *req)
-{
-	struct proto_frame frame;
-	uint8_t msg[sizeof frame + sizeof *req];
-
-	memset(&frame, 0, sizeof frame);
-	memset(msg, 0, sizeof msg);
-	frame.magic = PROTO_VIEW_MAGIC;
-	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
-	frame.type = (uint16_t)PROTO_VIEW_MAP_REQUEST;
-	if (req == NULL) {
-		frame.nbytes = 0;
-		return send_all(fd, &frame, sizeof frame);
-	}
-	frame.nbytes = (uint32_t)sizeof *req;
-	memcpy(msg, &frame, sizeof frame);
-	memcpy(msg + sizeof frame, req, sizeof *req);
-	return send_all(fd, msg, sizeof frame + sizeof *req);
-}
-
 static uint32_t delta_name_pad(uint16_t len)
 {
 	return (4u - ((uint32_t)len % 4u)) % 4u;
@@ -2395,27 +2374,19 @@ static int read_payload(int fd, uint32_t nbytes, uint8_t **out)
 	return 0;
 }
 
+/* Read and drop. A leaf image can be larger than the inspect cap. */
 static int discard_payload(int fd, uint32_t nbytes)
 {
-	uint8_t *buf;
-	int rc;
+	uint8_t buf[4096];
 
-	if (read_payload(fd, nbytes, &buf) != 0)
-		return -1;
-	free(buf);
-	rc = 0;
-	return rc;
-}
+	while (nbytes != 0) {
+		uint32_t n = nbytes > (uint32_t)sizeof buf ? (uint32_t)sizeof buf : nbytes;
 
-static void report_belief(const struct belief_cache *map, int done)
-{
-	uint32_t n;
-
-	if (!done)
-		return;
-	n = belief_cache_chunks(map);
-	printf("belief map %u/%u\n", n, n);
-	fflush(stdout);
+		if (view_read(fd, buf, n) != 0)
+			return -1;
+		nbytes -= n;
+	}
+	return 0;
 }
 
 /* 5 open a cache. 6 a team name and no cache. 3 a cache is already
@@ -2452,9 +2423,36 @@ static int take_account(int fd, uint32_t nbytes, struct belief_cache *belief,
 	return belief == NULL ? 5 : 3;
 }
 
+/* MAP_IMAGE and LEAF_GRID are discarded. A MAP_DELTA is a teammate
+ * window and is stamped onto the cache. A flag-clear session drops
+ * that payload too.
+ */
+static int take_map_delta(int fd, uint32_t nbytes, struct belief_cache *belief)
+{
+	uint8_t payload[sizeof(struct proto_view_map_delta) +
+			sizeof(struct proto_view6_window) + PROTO_DELTA_MAX];
+	uint32_t least = (uint32_t)sizeof(struct proto_view_map_delta) +
+			 (uint32_t)sizeof(struct proto_view6_window);
+
+	if (belief == NULL) {
+		if (discard_payload(fd, nbytes) != 0)
+			return -1;
+		return 3;
+	}
+	if (nbytes < least || nbytes > (uint32_t)sizeof payload) {
+		if (discard_payload(fd, nbytes) != 0)
+			return -1;
+		return -1;
+	}
+	if (view_read(fd, payload, nbytes) != 0)
+		return -1;
+	if (belief_cache_delta(belief, payload, nbytes) != 0)
+		return -1;
+	return 3;
+}
 static int take_frame(int fd, struct view_image *view, uint64_t account,
 		      char *hold, uint32_t *hold_n, struct proto_gm_reply *gm_out,
-		      struct belief_cache *belief, int report, char *team_name)
+		      struct belief_cache *belief, char *team_name)
 {
 	struct proto_frame frame;
 	struct proto_view_snapshot snap;
@@ -2471,29 +2469,13 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 	if (frame.type == (uint16_t)PROTO_VIEW_ACCOUNT)
 		return take_account(fd, frame.nbytes, belief, team_name);
 	if (frame.type == (uint16_t)PROTO_VIEW_MAP_IMAGE ||
-	    frame.type == (uint16_t)PROTO_VIEW_MAP_DELTA) {
-		uint8_t *buf = NULL;
-		int rc;
-
-		if (belief == NULL)
-			return discard_payload(fd, frame.nbytes) == 0 ? 3 : -1;
-		if (read_payload(fd, frame.nbytes, &buf) != 0)
-			return -1;
-		if (frame.type == (uint16_t)PROTO_VIEW_MAP_IMAGE) {
-			rc = belief_cache_image(belief, buf, frame.nbytes);
-			free(buf);
-			if (rc < 0)
-				return -1;
-			if (report)
-				report_belief(belief, rc == 1);
-			return 3;
-		}
-		rc = belief_cache_delta(belief, buf, frame.nbytes);
-		free(buf);
-		if (rc < 0)
+	    frame.type == (uint16_t)PROTO_VIEW_LEAF_GRID) {
+		if (discard_payload(fd, frame.nbytes) != 0)
 			return -1;
 		return 3;
 	}
+	if (frame.type == (uint16_t)PROTO_VIEW_MAP_DELTA)
+		return take_map_delta(fd, frame.nbytes, belief);
 	if (frame.type == PROTO_VIEW_RESULT && frame.nbytes == sizeof result) {
 		memset(&result, 0, sizeof result);
 		if (view_read(fd, &result, sizeof result) != 0)
@@ -2644,11 +2626,15 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 }
 
 /* 0 the first snapshot is stored. -1 the view failed. -2 the
- * belief-map load failed and the line is already on stderr.
+ * belief-map allocation failed and the line is already on stderr.
  * A clear flag does not allocate a cache and does not send a
- * request. team_name, when set, holds a team name from the
- * account frame. It is PROTO_TEAM_NAME_MAX + 1 bytes.
+ * request. A set flag allocates the 800 square and stamps the
+ * first observation. team_name, when set, holds a team name from
+ * the account frame. It is PROTO_TEAM_NAME_MAX + 1 bytes.
  */
+static int player_cell(const struct view_image *view, uint64_t account, int32_t *x, int32_t *y);
+static int merge_belief(struct belief_cache *map, const struct view_image *live);
+
 static int read_opening(int fd, struct view_image *view, uint64_t account,
 			struct belief_cache **belief_out, char *team_name)
 {
@@ -2658,18 +2644,13 @@ static int read_opening(int fd, struct view_image *view, uint64_t account,
 		*belief_out = NULL;
 	memset(view, 0, sizeof *view);
 	for (;;) {
-		int got = take_frame(fd, view, account, NULL, NULL, NULL, map, map != NULL,
-				     team_name);
+		int got = take_frame(fd, view, account, NULL, NULL, NULL, map, team_name);
 
 		if (got == 6)
 			continue;
 		if (got == 5) {
 			if (map != NULL)
 				continue;
-			if (send_map_request(fd, NULL) != 0) {
-				fprintf(stderr, "belief map load failed\n");
-				return -2;
-			}
 			map = belief_cache_new();
 			if (map == NULL) {
 				fprintf(stderr, "belief map load failed\n");
@@ -2678,18 +2659,22 @@ static int read_opening(int fd, struct view_image *view, uint64_t account,
 			continue;
 		}
 		if (map == NULL) {
-			if (got == 3 || got == 4)
+			if (got == 3 || got == 4 || got == 0)
 				continue;
 			if (got != 1)
 				return -1;
 			return 0;
 		}
 		if (got < 0 || got == 2) {
-			fprintf(stderr, "belief map load failed\n");
 			belief_cache_free(map);
-			return -2;
+			return -1;
 		}
-		if (view->have_generation && belief_cache_ready(map)) {
+		if (got == 1) {
+			if (merge_belief(map, view) < 0) {
+				fprintf(stderr, "belief map load failed\n");
+				belief_cache_free(map);
+				return -2;
+			}
 			if (belief_out != NULL)
 				*belief_out = map;
 			else
@@ -3154,6 +3139,30 @@ static int is_move(uint16_t id)
 	return 0;
 }
 
+/* W north +y, D east +x, S south -y, A west -x. */
+static int move_step(uint16_t id, int *dx, int *dy)
+{
+	*dx = 0;
+	*dy = 0;
+	if (id == (uint16_t)PROTO_ACTION_W) {
+		*dy = 1;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_D) {
+		*dx = 1;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_S) {
+		*dy = -1;
+		return 1;
+	}
+	if (id == (uint16_t)PROTO_ACTION_A) {
+		*dx = -1;
+		return 1;
+	}
+	return 0;
+}
+
 static const struct view_afford *afford_row(const struct view_image *view, uint16_t id)
 {
 	uint32_t a;
@@ -3280,23 +3289,49 @@ static int append_word(struct client_key key, const char *word, char lines[][AFF
 	return n + 1;
 }
 
-static int append_moves(const struct view_image *view, char lines[][AFFORD_TEXT], int cap, int n)
+static int append_moves(const struct view_image *view, uint64_t account,
+		       const struct belief_cache *belief, char lines[][AFFORD_TEXT], int cap,
+		       int n)
 {
 	int i;
+	int have = 0;
+	int32_t bx = 0;
+	int32_t by = 0;
+	uint16_t side = 200;
+	uint16_t wide = 4;
 
+	belief_cache_axes(belief, &side, &wide);
+	if (view != NULL && view->ruleset_id == 6u)
+		have = player_cell(view, account, &bx, &by);
 	for (i = 0; i < MOVE_N && n < cap; i++) {
 		const struct view_afford *row;
 		uint16_t t;
+		int dx = 0;
+		int dy = 0;
+		int32_t dest_x = 0;
+		int32_t dest_y = 0;
 
 		row = afford_row(view, afford_moves[i].id);
-		if (row == NULL)
-			continue;
-		for (t = 0; t < row->target_count && n < cap; t++) {
-			snprintf(lines[n], AFFORD_TEXT, "%s -> (%d,%d)",
-				 afford_moves[i].compass, (int)row->targets[t].x,
-				 (int)row->targets[t].y);
-			n++;
+		if (row != NULL) {
+			for (t = 0; t < row->target_count && n < cap; t++) {
+				snprintf(lines[n], AFFORD_TEXT, "%s -> (%d,%d)",
+					 afford_moves[i].compass, (int)row->targets[t].x,
+					 (int)row->targets[t].y);
+				n++;
+			}
+			if (row->target_count > 0)
+				continue;
 		}
+		if (view != NULL && (view->flags & (uint32_t)PROTO_VIEW_PAUSED) != 0)
+			continue;
+		if (!have || n >= cap || !move_step(afford_moves[i].id, &dx, &dy))
+			continue;
+		if (!belief_cardinal(view->cells, view->cell_count, bx, by, dx, dy, side, wide,
+				     &dest_x, &dest_y))
+			continue;
+		snprintf(lines[n], AFFORD_TEXT, "%s -> (%d,%d)", afford_moves[i].compass,
+			 (int)dest_x, (int)dest_y);
+		n++;
 	}
 	return n;
 }
@@ -3366,14 +3401,15 @@ static int format_gm_affordances(const struct view_image *view, char lines[][AFF
  * Withdraw names an item in another pack and prints that pack's
  * cell. Pause leaves this list when the pause switch is gm.
  */
-static int format_player_affordances(const struct view_image *view, char lines[][AFFORD_TEXT],
-				     int cap)
+static int format_player_affordances(const struct view_image *view, uint64_t account,
+				     const struct belief_cache *belief,
+				     char lines[][AFFORD_TEXT], int cap)
 {
 	int n = 0;
 
 	if (cap < 1)
 		return 0;
-	n = append_moves(view, lines, cap, n);
+	n = append_moves(view, account, belief, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
 				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_WITHDRAW,
@@ -3388,13 +3424,14 @@ static int format_player_affordances(const struct view_image *view, char lines[]
  * game-master rows, then pickup and drop. Pause follows drop,
  * or the game-master rows when the pause switch is gm.
  */
-static int format_affordances(const struct view_image *view, char lines[][AFFORD_TEXT], int cap)
+static int format_affordances(const struct view_image *view, uint64_t account,
+			     const struct belief_cache *belief, char lines[][AFFORD_TEXT], int cap)
 {
 	int n = 0;
 
 	if (cap < 1)
 		return 0;
-	n = append_moves(view, lines, cap, n);
+	n = append_moves(view, account, belief, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
 				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_WITHDRAW,
@@ -3546,14 +3583,39 @@ static int move_in_set(const struct view_image *view, uint16_t id)
 	return 0;
 }
 
-/* A ruleset6 move is sent only when that action has a target.
- * Harvest is sent only when the set names exactly one entity.
- * Deposit is sent when the set names at least one carried item.
+/* A ruleset6 move is sent when that action has a target, or when
+ * the live window cell in that direction is coast, plains, or
+ * forest. The second case is not written into the affordance list.
+ * A paused snapshot does not invent that step. A published target
+ * still sends. Harvest is sent only when the set names exactly one
+ * entity. Deposit is sent when the set names at least one carried
+ * item.
  */
-static int command_allowed(const struct view_image *view, uint16_t id)
+static int command_allowed(const struct view_image *view, uint64_t account,
+			   const struct belief_cache *belief, uint16_t id)
 {
 	const struct view_afford *row;
+	int dx = 0;
+	int dy = 0;
 
+	if (ruleset_rich(view->ruleset_id) && move_step(id, &dx, &dy)) {
+		int32_t bx;
+		int32_t by;
+		int32_t dest_x;
+		int32_t dest_y;
+		uint16_t side;
+		uint16_t wide;
+
+		if (move_in_set(view, id))
+			return 1;
+		if ((view->flags & (uint32_t)PROTO_VIEW_PAUSED) != 0)
+			return 0;
+		if (!player_cell(view, account, &bx, &by))
+			return 0;
+		belief_cache_axes(belief, &side, &wide);
+		return belief_cardinal(view->cells, view->cell_count, bx, by, dx, dy, side, wide,
+				       &dest_x, &dest_y);
+	}
 	if (!afforded(view, id))
 		return 0;
 	if (id == PROTO_ACTION_HARVEST || id == PROTO_ACTION_WITHDRAW)
@@ -3690,7 +3752,6 @@ struct play_state {
 	uint64_t place_value;
 	struct belief_cache *belief;
 	int map_open;
-	int belief_wait;
 	int32_t map_x;
 	int32_t map_y;
 };
@@ -3884,7 +3945,8 @@ enum { AFFORD_WIDTH = 40 };
  * the longer of the title and the indented lines, and never past
  * AFFORD_WIDTH or max_cols.
  */
-static int afford_pane_width(const struct view_image *view, int max_cols)
+static int afford_pane_width(const struct view_image *view, uint64_t account,
+			    const struct belief_cache *belief, int max_cols)
 {
 	char text[AFFORD_CAP][AFFORD_TEXT];
 	int width = (int)strlen(" Affordances");
@@ -3893,7 +3955,7 @@ static int afford_pane_width(const struct view_image *view, int max_cols)
 
 	if (max_cols < 1)
 		return 0;
-	n = format_player_affordances(view, text, AFFORD_CAP);
+	n = format_player_affordances(view, account, belief, text, AFFORD_CAP);
 	if (n == 0) {
 		int line = 1 + (int)strlen("none");
 
@@ -3914,13 +3976,14 @@ static int afford_pane_width(const struct view_image *view, int max_cols)
 	return width;
 }
 
-static void write_affordance_text(const struct view_image *view)
+static void write_affordance_text(const struct view_image *view, uint64_t account,
+				 const struct belief_cache *belief)
 {
 	char lines[AFFORD_CAP][AFFORD_TEXT];
 	int n;
 	int i;
 
-	n = format_affordances(view, lines, AFFORD_CAP);
+	n = format_affordances(view, account, belief, lines, AFFORD_CAP);
 	fputs("affordances\n", stdout);
 	if (n == 0) {
 		fputs("none\n", stdout);
@@ -3933,8 +3996,9 @@ static void write_affordance_text(const struct view_image *view)
 /* Rows used, including the title. 0 when the pane does not fit.
  * Only those rows are cleared, so the map shows under a short list.
  */
-static int paint_affordance_pane(const struct view_image *view, int top, int limit,
-				 int col, int max_cols)
+static int paint_affordance_pane(const struct view_image *view, uint64_t account,
+				 const struct belief_cache *belief, int top, int limit, int col,
+				 int max_cols)
 {
 	char text[AFFORD_CAP][AFFORD_TEXT];
 	int n;
@@ -3946,8 +4010,8 @@ static int paint_affordance_pane(const struct view_image *view, int top, int lim
 
 	if (max_cols < 1 || top >= limit)
 		return 0;
-	width = afford_pane_width(view, max_cols);
-	n = format_player_affordances(view, text, AFFORD_CAP);
+	width = afford_pane_width(view, account, belief, max_cols);
+	n = format_player_affordances(view, account, belief, text, AFFORD_CAP);
 	rows = 1 + (n == 0 ? 1 : n);
 	if (top + rows > limit)
 		rows = limit - top;
@@ -4331,22 +4395,32 @@ static int paint_play_map(const struct play_state *st, const struct view_image *
 		py = self->y;
 		glyph = belief_player_glyph(self->object_id);
 	}
-	/* A standing corpse is still in the object list. Leave that
-	 * camera where it was. Only a missing body uses the window.
-	 */
-	if (have_player || (self == NULL && player_cell(view, st->account, &px, &py)))
-		belief_cache_place(px, py, vw, vh, (uint32_t)player_col, (uint32_t)player_row,
-				   &view_x, &view_y);
-	if (view->have_window && view->ruleset_id == 6u) {
-		have_live = 1;
-		live_x = view->origin_x;
-		live_y = view->origin_y;
-	}
-	if (belief_cache_paint(st->belief, view_x, view_y, vw, vh, have_live, live_x, live_y,
-			       have_player, px, py, glyph, chars, dim) != 0) {
-		free(chars);
-		free(dim);
-		return -1;
+	{
+		int32_t body_x = 0;
+		int32_t body_y = 0;
+		int have_body = player_cell(view, st->account, &body_x, &body_y);
+
+		if (view->have_window && view->ruleset_id == 6u) {
+			have_live = 1;
+			live_x = view->origin_x;
+			live_y = view->origin_y;
+		}
+		/* A standing corpse is still in the object list. Leave that
+		 * camera where it was. Only a missing body uses the window.
+		 */
+		if (have_player || (self == NULL && have_body)) {
+			int32_t place_x = have_player ? px : body_x;
+			int32_t place_y = have_player ? py : body_y;
+
+			belief_cache_place(place_x, place_y, vw, vh, (uint32_t)player_col,
+					   (uint32_t)player_row, &view_x, &view_y);
+		}
+		if (belief_cache_paint(st->belief, view_x, view_y, vw, vh, have_live, live_x,
+				       live_y, have_player, px, py, glyph, chars, dim) != 0) {
+			free(chars);
+			free(dim);
+			return -1;
+		}
 	}
 	for (row = 0; row < vh; row++) {
 		for (col = 0; col < vw; col++) {
@@ -4479,6 +4553,21 @@ static void draw_curses(const struct play_state *st,
 				n += snprintf(top + n, sizeof top - (size_t)n,
 					      "  %s  tick %llu", st->gamename,
 					      (unsigned long long)view->sim_tick);
+			if (n > 0 && (size_t)n < sizeof top) {
+				int32_t bx;
+				int32_t by;
+				uint16_t side;
+				uint16_t wide;
+				char body[64];
+
+				if (player_cell(view, st->account, &bx, &by)) {
+					belief_cache_axes(st->belief, &side, &wide);
+					if (belief_body_text(body, sizeof body, bx, by, side,
+							     wide) == 0)
+						n += snprintf(top + n, sizeof top - (size_t)n,
+							      "  %s", body);
+				}
+			}
 			if (n > 0 && (size_t)n < sizeof top && cursor_live)
 				n += snprintf(top + n, sizeof top - (size_t)n,
 					      "  (%d,%d)", (int)cursor_x, (int)cursor_y);
@@ -4503,14 +4592,18 @@ static void draw_curses(const struct play_state *st,
 
 		play_metrics(lines, cols, &want_col, &want_row, &result_top, &result_h,
 			     &left_max, &gm_min);
-		if (paint_play_map(st, view, cols, lines, want_col, want_row, cursor_live,
-				   cursor_x, cursor_y) != 0 &&
-		    render_view(st->rules, image, sizeof image, view, st->account) == 0) {
-			paint_live_grid(image, view, cols, lines, want_col, want_row, cursor_live,
-					cursor_x, cursor_y);
+		{
+			int painted = paint_play_map(st, view, cols, lines, want_col, want_row,
+						     cursor_live, cursor_x, cursor_y);
+
+			if (render_view(st->rules, image, sizeof image, view, st->account) == 0 &&
+			    (painted != 0 || belief_cache_ready(st->belief)))
+				paint_live_grid(image, view, cols, lines, want_col, want_row,
+						cursor_live, cursor_x, cursor_y);
 		}
 		paint_top_bar(top, st->gm, cols);
-		used = paint_affordance_pane(view, 1, result_top, 0, left_max);
+		used = paint_affordance_pane(view, st->account, st->belief, 1, result_top, 0,
+					     left_max);
 		paint_cargo(view, selected, 1 + used, result_top, 0, left_max);
 		paint_gm_table(view, 1, result_top, cols, gm_min);
 		paint_results(view, result_top, result_h, cols);
@@ -4533,17 +4626,19 @@ static void draw_curses(const struct play_state *st,
 }
 
 /* The rectangle is the terminal, or the map when the map is smaller.
- * view_x and view_y stay the bottom-left world cell.
+ * view_x and view_y stay the bottom-left world cell, wrapped into
+ * the square.
  */
-static void clamp_open_map(struct play_state *st, int32_t *map_x, int32_t *map_y)
+static void clamp_open_map(struct play_state *st, struct belief_cache *map, int32_t *map_x,
+			   int32_t *map_y)
 {
 	uint32_t vw = 0;
 	uint32_t vh = 0;
 
-	if (st->belief == NULL || COLS < 1 || LINES < 1)
+	if (map == NULL || COLS < 1 || LINES < 1)
 		return;
-	belief_cache_span(st->belief, (uint32_t)COLS, (uint32_t)LINES, &vw, &vh);
-	belief_cache_clamp(st->belief, vw, vh, map_x, map_y);
+	belief_cache_span(map, (uint32_t)COLS, (uint32_t)LINES, &vw, &vh);
+	belief_cache_clamp(map, vw, vh, map_x, map_y);
 	pthread_mutex_lock(&st->mu);
 	st->map_x = *map_x;
 	st->map_y = *map_y;
@@ -4553,8 +4648,8 @@ static void clamp_open_map(struct play_state *st, int32_t *map_x, int32_t *map_y
 /* Curses only. The live 9x9 is full intensity. Every other cell is dim.
  * Terrain 0 is a space. A paint that is not ready leaves the screen.
  */
-static void draw_belief(const struct play_state *st, const struct view_image *view,
-			int32_t view_x, int32_t view_y)
+static void draw_belief(const struct play_state *st, struct belief_cache *map,
+			const struct view_image *view, int32_t view_x, int32_t view_y)
 {
 	uint32_t vw = 0;
 	uint32_t vh = 0;
@@ -4571,12 +4666,12 @@ static void draw_belief(const struct play_state *st, const struct view_image *vi
 	uint32_t row;
 	uint32_t col;
 
-	if (st->belief == NULL || COLS < 1 || LINES < 1)
+	if (map == NULL || COLS < 1 || LINES < 1)
 		return;
-	belief_cache_span(st->belief, (uint32_t)COLS, (uint32_t)LINES, &vw, &vh);
+	belief_cache_span(map, (uint32_t)COLS, (uint32_t)LINES, &vw, &vh);
 	if (vw == 0 || vh == 0)
 		return;
-	belief_cache_clamp(st->belief, vw, vh, &view_x, &view_y);
+	belief_cache_clamp(map, vw, vh, &view_x, &view_y);
 	chars = malloc((size_t)vw * (size_t)vh);
 	dim = malloc((size_t)vw * (size_t)vh);
 	if (chars == NULL || dim == NULL) {
@@ -4596,7 +4691,7 @@ static void draw_belief(const struct play_state *st, const struct view_image *vi
 		live_x = view->origin_x;
 		live_y = view->origin_y;
 	}
-	if (belief_cache_paint(st->belief, view_x, view_y, vw, vh, have_live, live_x, live_y,
+	if (belief_cache_paint(map, view_x, view_y, vw, vh, have_live, live_x, live_y,
 			       have_player, px, py, glyph, chars, dim) != 0) {
 		free(chars);
 		free(dim);
@@ -4647,19 +4742,30 @@ static void write_cargo_text(const struct view_image *view, uint64_t selected)
  */
 static int write_ruleset_text(const struct ruleset_client *rules,
 			       const struct view_image *view, uint64_t account,
-			       const char *status, uint64_t selected,
-			       int cursor_live, int32_t cursor_x, int32_t cursor_y)
+			       const struct belief_cache *belief, const char *status,
+			       uint64_t selected, int cursor_live, int32_t cursor_x,
+			       int32_t cursor_y)
 {
 	uint32_t i;
+	int32_t bx;
+	int32_t by;
+	uint16_t side;
+	uint16_t wide;
+	char body[64];
 
 	printf("tick %llu\n", (unsigned long long)view->sim_tick);
+	if (player_cell(view, account, &bx, &by)) {
+		belief_cache_axes(belief, &side, &wide);
+		if (belief_body_text(body, sizeof body, bx, by, side, wide) == 0)
+			printf("%s\n", body);
+	}
 	if (status != NULL && status[0] != '\0')
 		printf("%s\n", status);
 	if (cursor_live)
 		printf("(%d,%d)\n", (int)cursor_x, (int)cursor_y);
 	if (print_map(rules, view, account) != 0)
 		return -1;
-	write_affordance_text(view);
+	write_affordance_text(view, account, belief);
 	fputs("results\n", stdout);
 	for (i = 0; i < view->result_count; i++) {
 		char line[160];
@@ -4673,13 +4779,14 @@ static int write_ruleset_text(const struct ruleset_client *rules,
 
 static void draw_text(const struct ruleset_client *rules,
 		      const struct view_image *view, uint64_t account,
-		      const char *status, uint64_t selected, int *text_first,
-		      int cursor_live, int32_t cursor_x, int32_t cursor_y)
+		      const struct belief_cache *belief, const char *status,
+		      uint64_t selected, int *text_first, int cursor_live,
+		      int32_t cursor_x, int32_t cursor_y)
 {
 	if (ruleset_rich(view->ruleset_id)) {
 		if (!*text_first)
 			printf("\n");
-		write_ruleset_text(rules, view, account, status, selected,
+		write_ruleset_text(rules, view, account, belief, status, selected,
 				    cursor_live, cursor_x, cursor_y);
 	} else if (status != NULL && status[0] != '\0') {
 		printf("%s\n\n", status);
@@ -4768,6 +4875,7 @@ static void *display_main(void *arg)
 	int map_open = 0;
 	int32_t map_x = 0;
 	int32_t map_y = 0;
+	struct belief_cache *drawn = NULL;
 
 	memset(&snap, 0, sizeof snap);
 	memset(status, 0, sizeof status);
@@ -4829,6 +4937,7 @@ static void *display_main(void *arg)
 		map_open = st->map_open;
 		map_x = st->map_x;
 		map_y = st->map_y;
+		drawn = st->belief;
 		if (st->tick != seen) {
 			seen = st->tick;
 			do_draw = 1;
@@ -4846,13 +4955,13 @@ static void *display_main(void *arg)
 		if (resize && curses_up) {
 			fit_window();
 			if (map_open)
-				clamp_open_map(st, &map_x, &map_y);
+				clamp_open_map(st, drawn, &map_x, &map_y);
 		}
 		if (curses_up && (do_draw || resize)) {
 			if (hold)
 				draw_hold(hold_text, hold_len);
 			else if (map_open)
-				draw_belief(st, &snap, map_x, map_y);
+				draw_belief(st, drawn, &snap, map_x, map_y);
 			else
 				draw_curses(st, &snap, status, selected, cursor_live,
 					    saying || gming || arg_action != 0, cursor_x,
@@ -4860,7 +4969,7 @@ static void *display_main(void *arg)
 		} else if (!curses_up && do_draw) {
 			if (hold)
 				print_hold_text(st, hold_text, hold_len, seen);
-			draw_text(st->rules, &snap, st->account, status, selected,
+			draw_text(st->rules, &snap, st->account, st->belief, status, selected,
 				  &text_first, cursor_live, cursor_x, cursor_y);
 		}
 		if (!ready_sent) {
@@ -4897,6 +5006,7 @@ static void *display_main(void *arg)
 		map_open = st->map_open;
 		map_x = st->map_x;
 		map_y = st->map_y;
+		drawn = st->belief;
 		seen = st->tick;
 		pthread_mutex_unlock(&st->mu);
 		format_prompt(prompt, sizeof prompt, arg_action, arg_value, arg_digits,
@@ -4905,7 +5015,7 @@ static void *display_main(void *arg)
 			if (hold)
 				draw_hold(hold_text, hold_len);
 			else if (map_open)
-				draw_belief(st, &snap, map_x, map_y);
+				draw_belief(st, drawn, &snap, map_x, map_y);
 			else
 				draw_curses(st, &snap, status, selected, cursor_live,
 					    saying || gming || arg_action != 0, cursor_x,
@@ -4913,7 +5023,7 @@ static void *display_main(void *arg)
 		} else {
 			if (hold)
 				print_hold_text(st, hold_text, hold_len, seen);
-			draw_text(st->rules, &snap, st->account, status, selected,
+			draw_text(st->rules, &snap, st->account, st->belief, status, selected,
 				  &text_first, cursor_live, cursor_x, cursor_y);
 		}
 	}
@@ -5805,7 +5915,7 @@ static int confirm_aim(struct play_state *st)
 		   id == (uint16_t)PROTO_ACTION_DESTROY ||
 		   id == (uint16_t)PROTO_ACTION_DEATH ||
 		   id == (uint16_t)PROTO_ACTION_SCAN) {
-		if (!command_allowed(&st->shown, id)) {
+		if (!command_allowed(&st->shown, st->account, st->belief, id)) {
 			drop_wait(st);
 			return 0;
 		}
@@ -5858,13 +5968,13 @@ static int start_command(struct play_state *st, uint16_t id)
 		return 0;
 	}
 	if (id == (uint16_t)PROTO_ACTION_DEPOSIT) {
-		if (command_allowed(&st->shown, id) &&
+		if (command_allowed(&st->shown, st->account, st->belief, id) &&
 		    deposit_has(&st->shown, st->selected_id))
 			return queue_action(st, id, 0);
 		return 0;
 	}
 	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW) {
-		if (command_allowed(&st->shown, id))
+		if (command_allowed(&st->shown, st->account, st->belief, id))
 			return queue_action(st, id, 0);
 		row = afford_row(&st->shown, id);
 		if (row != NULL && row->target_count > 1)
@@ -5887,12 +5997,12 @@ static int start_command(struct play_state *st, uint16_t id)
 	}
 	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY ||
 	    id == (uint16_t)PROTO_ACTION_DEATH || id == (uint16_t)PROTO_ACTION_SCAN) {
-		if (!command_allowed(&st->shown, id))
+		if (!command_allowed(&st->shown, st->account, st->belief, id))
 			return 0;
 		raise_cursor(st, id);
 		return 0;
 	}
-	if (command_allowed(&st->shown, id))
+	if (command_allowed(&st->shown, st->account, st->belief, id))
 		return queue_action(st, id, 0);
 	return 0;
 }
@@ -6157,6 +6267,24 @@ static int take_press(struct play_state *st, unsigned char c, unsigned char *byt
  * shows it was not an arrow or a function key, and that byte is
  * then handled on its own.
  */
+/* The caller holds st->mu. The player is placed on the center cell. */
+static void home_map(struct play_state *st, struct belief_cache *map)
+{
+	int32_t px = 0;
+	int32_t py = 0;
+	int have = 0;
+	uint32_t vw = 0;
+	uint32_t vh = 0;
+	int cols = COLS > 0 ? COLS : 1;
+	int lines = LINES > 0 ? LINES : 1;
+
+	if (map == NULL)
+		return;
+	have = player_cell(&st->shown, st->account, &px, &py);
+	belief_cache_span(map, (uint32_t)cols, (uint32_t)lines, &vw, &vh);
+	belief_cache_home(map, vw, vh, have, px, py, &st->map_x, &st->map_y);
+}
+
 static int handle_byte(struct play_state *st, unsigned char c)
 {
 	unsigned char byte = 0;
@@ -6247,8 +6375,7 @@ static int handle_byte(struct play_state *st, unsigned char c)
 			uint32_t vw = 0;
 			uint32_t vh = 0;
 
-			belief_cache_span(st->belief, (uint32_t)COLS, (uint32_t)LINES, &vw,
-					  &vh);
+			belief_cache_span(st->belief, (uint32_t)COLS, (uint32_t)LINES, &vw, &vh);
 			if (vw > 0 && vh > 0)
 				belief_cache_nudge(st->belief, vw, vh, sdx, sdy, &st->map_x,
 						   &st->map_y);
@@ -6381,19 +6508,8 @@ static int handle_byte(struct play_state *st, unsigned char c)
 	}
 	if (code == 0 && byte == 'm') {
 		if (st->belief != NULL && belief_cache_ready(st->belief)) {
-			int32_t px = 0;
-			int32_t py = 0;
-			int have;
-			uint32_t vw = 0;
-			uint32_t vh = 0;
-			int cols = COLS > 0 ? COLS : 1;
-			int lines = LINES > 0 ? LINES : 1;
-
 			drop_wait(st);
-			have = player_cell(&st->shown, st->account, &px, &py);
-			belief_cache_span(st->belief, (uint32_t)cols, (uint32_t)lines, &vw, &vh);
-			belief_cache_home(st->belief, vw, vh, have, px, py, &st->map_x,
-					  &st->map_y);
+			home_map(st, st->belief);
 			st->map_open = 1;
 			st->tick++;
 			pthread_cond_broadcast(&st->cv);
@@ -6643,7 +6759,8 @@ static void close_play_fd(struct play_state *st)
  * Trace mode and trace target keep x and y at 0 and put the
  * typed value in target_id.
  */
-static int aim_command(const struct view_image *live, uint16_t id, uint64_t typed,
+static int aim_command(const struct view_image *live, uint64_t account,
+		      const struct belief_cache *belief, uint16_t id, uint64_t typed,
 		      int32_t cx, int32_t cy, uint64_t selected, int32_t *x, int32_t *y,
 		      uint64_t *target)
 {
@@ -6655,13 +6772,14 @@ static int aim_command(const struct view_image *live, uint16_t id, uint64_t type
 	*y = 0;
 	*target = 0;
 	if (id == (uint16_t)PROTO_ACTION_DEPOSIT) {
-		if (selected == 0 || !command_allowed(live, id) || !deposit_has(live, selected))
+		if (selected == 0 || !command_allowed(live, account, belief, id) ||
+		    !deposit_has(live, selected))
 			return 0;
 		*target = selected;
 		return 1;
 	}
 	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW) {
-		if (one_entity(live, id, &entity) && command_allowed(live, id)) {
+		if (one_entity(live, id, &entity) && command_allowed(live, account, belief, id)) {
 			*target = entity;
 			return 1;
 		}
@@ -6714,26 +6832,26 @@ static int aim_command(const struct view_image *live, uint16_t id, uint64_t type
 		return 1;
 	}
 	if (id == (uint16_t)PROTO_ACTION_PAUSE || id == (uint16_t)PROTO_ACTION_UNPAUSE) {
-		if (!command_allowed(live, id))
+		if (!command_allowed(live, account, belief, id))
 			return 0;
 		return 1;
 	}
 	if (id == (uint16_t)PROTO_ACTION_TRACE_MODE ||
 	    id == (uint16_t)PROTO_ACTION_TRACE_TARGET) {
-		if (!command_allowed(live, id) || !trace_value_ok(id, typed))
+		if (!command_allowed(live, account, belief, id) || !trace_value_ok(id, typed))
 			return 0;
 		*target = typed;
 		return 1;
 	}
 	if (id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY ||
 	    id == (uint16_t)PROTO_ACTION_DEATH || id == (uint16_t)PROTO_ACTION_SCAN) {
-		if (!command_allowed(live, id))
+		if (!command_allowed(live, account, belief, id))
 			return 0;
 		*x = cx;
 		*y = cy;
 		return 1;
 	}
-	if (!command_allowed(live, id))
+	if (!command_allowed(live, account, belief, id))
 		return 0;
 	*target = command_target(live, id);
 	return 1;
@@ -6751,7 +6869,7 @@ static int take_play_frame(struct play_state *st, struct view_image *live,
 	int got;
 
 	memset(&reply, 0, sizeof reply);
-	got = take_frame(st->fd, live, st->account, scan_text, scan_n, &reply, st->belief, 0,
+	got = take_frame(st->fd, live, st->account, scan_text, scan_n, &reply, st->belief,
 			 NULL);
 	if (got >= 0 && reply.op != 0) {
 		pthread_mutex_lock(&st->mu);
@@ -6761,9 +6879,8 @@ static int take_play_frame(struct play_state *st, struct view_image *live,
 	return got;
 }
 
-/* 0 stored, or there was nothing to store. -1 the refresh request
- * could not be sent. A world_gen mismatch asks once. The cache is
- * left as it is until the image or the delta arrives.
+/* 0 stored, or there was nothing to store. -1 the cache rejected
+ * the window. A world_gen mismatch clears the cache inside the merge.
  */
 static int merge_belief(struct belief_cache *map, const struct view_image *live)
 {
@@ -6805,33 +6922,12 @@ static int merge_belief(struct belief_cache *map, const struct view_image *live)
 
 static int absorb_belief(struct play_state *st, const struct view_image *live)
 {
-	int rc;
-	int waiting;
-
 	if (st->belief == NULL || live == NULL)
 		return 0;
 	if (live->ruleset_id != 6u || !live->have_window)
 		return 0;
-	if (!belief_cache_ready(st->belief))
-		return 0;
-	rc = merge_belief(st->belief, live);
-	pthread_mutex_lock(&st->mu);
-	if (rc == 0)
-		st->belief_wait = 0;
-	waiting = st->belief_wait;
-	if (rc < 0 && !waiting)
-		st->belief_wait = 1;
-	pthread_mutex_unlock(&st->mu);
-	if (rc < 0 && !waiting) {
-		struct proto_view_map_request req;
-
-		memset(&req, 0, sizeof req);
-		req.world_gen = belief_cache_world_gen(st->belief);
-		req.watermark = belief_cache_watermark(st->belief);
-		req.have_base = 1;
-		if (send_map_request(st->fd, &req) != 0)
-			return -1;
-	}
+	if (merge_belief(st->belief, live) < 0)
+		return -1;
 	return 0;
 }
 
@@ -6904,8 +7000,8 @@ static void *network_main(void *arg)
 				}
 				continue;
 			}
-			if (aim_command(&live, cmd.id, cmd.typed, cx, cy, sel, &x, &y,
-					&target) &&
+			if (aim_command(&live, st->account, st->belief, cmd.id, cmd.typed, cx, cy,
+					sel, &x, &y, &target) &&
 			    send_command(st->fd, st->account, cmd.id, x, y, target, 0) != 0) {
 				request_stop(st, STOP_FAIL);
 				break;
@@ -7062,6 +7158,11 @@ static void *network_main(void *arg)
 			while (got == 3 || got == 4) {
 				struct pollfd more;
 
+				if (got == 4 && absorb_belief(st, &live) != 0) {
+					request_stop(st, STOP_FAIL);
+					got = -1;
+					break;
+				}
 				if (got == 3)
 					noted = 1;
 				more.fd = st->fd;
@@ -7090,7 +7191,7 @@ static void *network_main(void *arg)
 			}
 			if (got < 0)
 				break;
-			if (got == 1 && absorb_belief(st, &live) != 0) {
+			if ((got == 1 || got == 4) && absorb_belief(st, &live) != 0) {
 				request_stop(st, STOP_FAIL);
 				break;
 			}
@@ -7248,7 +7349,7 @@ static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_un
 
 			if (view->cargo_count > 0)
 				selected = view->cargo[0].object_id;
-			if (write_ruleset_text(rules, view, account, NULL, selected, 0, 0,
+			if (write_ruleset_text(rules, view, account, belief, NULL, selected, 0, 0,
 						0) != 0)
 				text_rc = -1;
 		} else if (print_map(rules, view, account) != 0) {

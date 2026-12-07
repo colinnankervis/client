@@ -163,7 +163,7 @@ missing number, an extra token, or a leading zero is a bad
 command. Trace and target wait for digits
 and leave the highlight down. Enter sends `x` 0, `y` 0, and the
 typed value. Trace accepts 0, 1, or 2. Target accepts a nonzero
-id. A paused snapshot that still lists the action still sends.
+id. A paused snapshot does not invent or send a step. A paused snapshot that still lists the action still sends.
 Esc ends the wait when it is
 not the start of an arrow or function sequence. A snapshot that
 no longer offers the waiting action ends the wait.

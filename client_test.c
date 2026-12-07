@@ -453,17 +453,91 @@ static void plains_row(char *row, int y, int px, int py, int sx)
 	row[10] = '\0';
 }
 
-/* One ruleset6 pipe screen. afford includes its trailing newline.
- * status NULL omits that line. 0 appended the screen.
+/* In-window plains steps from the body. A missing body is the
+ * window center. A step that leaves 0..8 is omitted. 0 wrote
+ * the column, or none when nothing is walkable.
+ */
+static int plains_column(char *dst, size_t cap, int px, int py)
+{
+	static const struct {
+		const char *compass;
+		int dx;
+		int dy;
+	} dirs[4] = {
+		{ "N", 0, 1 },
+		{ "E", 1, 0 },
+		{ "S", 0, -1 },
+		{ "W", -1, 0 },
+	};
+	int bx = px >= 0 ? px : 4;
+	int by = py >= 0 ? py : 4;
+	size_t n = 0;
+	int i;
+
+	if (cap == 0)
+		return -1;
+	dst[0] = '\0';
+	for (i = 0; i < 4; i++) {
+		int x = bx + dirs[i].dx;
+		int y = by + dirs[i].dy;
+		int k;
+
+		if (x < 0 || y < 0 || x > 8 || y > 8)
+			continue;
+		k = snprintf(dst + n, cap - n, "%s -> (%d,%d)\n", dirs[i].compass, x, y);
+		if (k < 0 || n + (size_t)k >= cap)
+			return -1;
+		n += (size_t)k;
+	}
+	if (n == 0) {
+		if (cap < 6)
+			return -1;
+		memcpy(dst, "none\n", 6);
+	}
+	return 0;
+}
+
+/* 1 when afford is none or only published compass lines. The screen
+ * lists every in-window plains step, published or not.
+ */
+static int compass_column(const char *afford)
+{
+	const char *p;
+
+	if (afford == NULL || strcmp(afford, "none\n") == 0)
+		return 1;
+	p = afford;
+	while (*p != '\0') {
+		const char *nl;
+
+		if ((*p != 'N' && *p != 'E' && *p != 'S' && *p != 'W') ||
+		    strncmp(p + 1, " -> (", 5) != 0)
+			return 0;
+		nl = strchr(p, '\n');
+		if (nl == NULL)
+			return 0;
+		p = nl + 1;
+	}
+	return 1;
+}
+
+/* One ruleset6 pipe screen. afford is the published column and
+ * includes its trailing newline. A compass-only column is replaced
+ * by the plains steps. The leaf line follows the tick. status NULL
+ * omits that line. 0 appended the screen.
  */
 static int append_screen(char *dst, size_t cap, size_t *used,
 			 unsigned tick, int px, int py, int sx,
 			 const char *status, const char *afford)
 {
 	char row[16];
+	char moves[96];
+	const char *shown = afford;
 	size_t n = *used;
 	int y;
 	int k;
+	int bx = px >= 0 ? px : 4;
+	int by = py >= 0 ? py : 4;
 
 	if (n >= cap)
 		return -1;
@@ -471,12 +545,66 @@ static int append_screen(char *dst, size_t cap, size_t *used,
 	if (k < 0 || n + (size_t)k >= cap)
 		return -1;
 	n += (size_t)k;
+	k = snprintf(dst + n, cap - n, "leaf 0 (%d,%d)\n", bx, by);
+	if (k < 0 || n + (size_t)k >= cap)
+		return -1;
+	n += (size_t)k;
+	if (compass_column(afford)) {
+		if (plains_column(moves, sizeof moves, px, py) != 0)
+			return -1;
+		shown = moves;
+	}
 	if (status != NULL && status[0] != '\0') {
 		k = snprintf(dst + n, cap - n, "%s\n", status);
 		if (k < 0 || n + (size_t)k >= cap)
 			return -1;
 		n += (size_t)k;
 	}
+	for (y = 8; y >= 0; y--) {
+		plains_row(row, y, px, py, sx);
+		if (n + 10 >= cap)
+			return -1;
+		memcpy(dst + n, row, 10);
+		n += 10;
+	}
+	k = snprintf(dst + n, cap - n,
+		     "affordances\n"
+		     "%s"
+		     "results\n"
+		     "cargo:\n"
+		     "empty\n",
+		     shown);
+	if (k < 0 || n + (size_t)k >= cap)
+		return -1;
+	*used = n + (size_t)k;
+	dst[*used] = '\0';
+	return 0;
+}
+
+/* Same screen as append_screen, with the afford column printed as
+ * given. A paused snapshot's "none" stays none.
+ */
+static int append_fixed_screen(char *dst, size_t cap, size_t *used,
+			       unsigned tick, int px, int py, int sx,
+			       const char *afford)
+{
+	char row[16];
+	size_t n = *used;
+	int y;
+	int k;
+	int bx = px >= 0 ? px : 4;
+	int by = py >= 0 ? py : 4;
+
+	if (n >= cap || afford == NULL)
+		return -1;
+	k = snprintf(dst + n, cap - n, "tick %u\n", tick);
+	if (k < 0 || n + (size_t)k >= cap)
+		return -1;
+	n += (size_t)k;
+	k = snprintf(dst + n, cap - n, "leaf 0 (%d,%d)\n", bx, by);
+	if (k < 0 || n + (size_t)k >= cap)
+		return -1;
+	n += (size_t)k;
 	for (y = 8; y >= 0; y--) {
 		plains_row(row, y, px, py, sx);
 		if (n + 10 >= cap)
@@ -1178,90 +1306,18 @@ static void write_plains(int fd, uint64_t generation, uint64_t sim_tick,
 		       NULL, NULL, 0, NULL, 0, 0);
 }
 
-/* A 9 by 25 plains image. The hall is at (4, 24), one row past a
- * 24-line screen whose camera is still at the origin. The snapshot
- * is centered on that hall and omits the player. The caller has
- * already sent the account frame.
+/* The snapshot is centered on a hall and omits the player. The
+ * caller has already sent the account frame. No leaf image is sent.
  */
 static int write_carried_belief(int fd)
 {
-	struct proto_frame req;
-	struct proto_frame frame;
-	struct proto_view_snapshot snap;
-	struct proto_view6_window win;
-	struct proto_view_names names;
 	struct proto_map_object hall;
-	uint8_t req_buf[sizeof req];
-	uint8_t *payload;
-	size_t got = 0;
-	size_t n = 0;
-	size_t cap;
-	int32_t x;
-	int32_t y;
 	uint32_t terrain[9][9];
 	const int32_t hall_x = 4;
 	const int32_t hall_y = 24;
 
-	if (read_some(fd, req_buf, sizeof req_buf, &got) != 0) {
-		check(0, "carried map request");
-		return -1;
-	}
-	memcpy(&req, req_buf, sizeof req);
-	check(req.magic == PROTO_VIEW_MAGIC &&
-		      req.version == (uint16_t)PROTO_LAYOUT_VERSION &&
-		      req.type == (uint16_t)PROTO_VIEW_MAP_REQUEST && req.nbytes == 0 &&
-		      req.reserved == 0,
-	      "carried map request");
-	if (req.type != (uint16_t)PROTO_VIEW_MAP_REQUEST || req.nbytes != 0)
-		return -1;
-	cap = sizeof snap + sizeof win + (size_t)(9 * 25) * sizeof(struct proto_map6_cell) +
-	      sizeof hall + sizeof names;
-	payload = calloc(1, cap);
-	if (payload == NULL) {
-		check(0, "carried image");
-		return -1;
-	}
-	memset(&snap, 0, sizeof snap);
-	memset(&win, 0, sizeof win);
-	memset(&names, 0, sizeof names);
-	snap.ruleset_id = 6;
-	snap.cell_count = 9u * 25u;
-	snap.object_count = 1;
-	win.world_gen = 1;
-	put_entity(&hall, 20, hall_x, hall_y, 20);
-	memcpy(payload + n, &snap, sizeof snap);
-	n += sizeof snap;
-	memcpy(payload + n, &win, sizeof win);
-	n += sizeof win;
-	for (y = 0; y < 25; y++) {
-		for (x = 0; x < 9; x++) {
-			struct proto_map6_cell cell;
-
-			memset(&cell, 0, sizeof cell);
-			cell.x = x;
-			cell.y = y;
-			cell.terrain_id = PROTO_TERRAIN_PLAINS;
-			memcpy(payload + n, &cell, sizeof cell);
-			n += sizeof cell;
-		}
-	}
-	memcpy(payload + n, &hall, sizeof hall);
-	n += sizeof hall;
-	memcpy(payload + n, &names, sizeof names);
-	n += sizeof names;
-	memset(&frame, 0, sizeof frame);
-	frame.magic = PROTO_VIEW_MAGIC;
-	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
-	frame.type = (uint16_t)PROTO_VIEW_MAP_IMAGE;
-	frame.nbytes = (uint32_t)n;
-	if (n != cap || write_all(fd, &frame, sizeof frame) != 0 ||
-	    write_all(fd, payload, n) != 0) {
-		free(payload);
-		check(0, "carried image");
-		return -1;
-	}
-	free(payload);
 	fill_plains(terrain);
+	put_entity(&hall, 20, hall_x, hall_y, 20);
 	write_ruleset6_at(fd, 1, 1, terrain, &hall, 1, NULL, 0, NULL, NULL, 0, NULL, 0, 0,
 			  hall_x - (int32_t)PROTO_VIEW6_CENTER,
 			  hall_y - (int32_t)PROTO_VIEW6_CENTER, 1);
@@ -3075,7 +3131,8 @@ static void test_web_session(int kind)
 		int y;
 		int k;
 
-		k = snprintf(expect, sizeof expect, "account 8 game 16\ntick 42\n");
+		k = snprintf(expect, sizeof expect,
+			     "account 8 game 16\ntick 42\nleaf 0 (7,1)\n");
 		check(k > 0, "ruleset6 expect head");
 		n = (size_t)k;
 		for (y = 8; y >= 0; y--) {
@@ -3140,19 +3197,23 @@ static void test_web_session(int kind)
 
 		afford = kind == 18
 			? "affordances\n"
+			  "N -> (0,1)\n"
+			  "E -> (1,0)\n"
 			  "l meat (2,3)\n"
 			  "k kick\n"
 			  "p pause\n"
 			  "u unpause\n"
 			  "o meat\n"
 			: "affordances\n"
+			  "N -> (0,1)\n"
+			  "E -> (1,0)\n"
 			  "l meat (2,3)\n"
 			  "k kick\n"
 			  "o meat\n"
 			  "p pause\n"
 			  "u unpause\n";
 		k = snprintf(expect, sizeof expect,
-			     "account 8 game 16\ntick %d\n", kind);
+			     "account 8 game 16\ntick %d\nleaf 0 (0,0)\n", kind);
 		check(k > 0, "pause place expect head");
 		n = (size_t)k;
 		for (y = 8; y >= 0; y--) {
@@ -4216,9 +4277,11 @@ static int take_request_full(int fd, const char *what)
  * wolves. 36 draws curses on the pty. The top bar contains
  * [wolves] after alice. 37 sends team_len 3 in an 8-byte body
  * and no snapshot. The client exits with view failed.
- * 38 is a carried player. The belief image has a hall one row
- * past a 24-line screen. The snapshot omits the player and is
- * centered on that hall. The hall's plains row is on the screen.
+ * 38 is a carried player. The snapshot omits the player and is
+ * centered on a hall. The hall's plains row is on the screen.
+ * 39 is a pipe. The first snapshot is paused, the player is at
+ * (1,0), and no move is listed. d sends nothing and the column
+ * stays none. The next snapshot is not paused. d sends east.
  */
 static void test_play(int kind)
 {
@@ -4542,6 +4605,14 @@ static void test_play(int kind)
 	} else if (kind == 38) {
 		if (write_carried_belief(game_fd) != 0)
 			goto done;
+	} else if (kind == 39) {
+		struct proto_map_object objs[1];
+		uint32_t terrain[9][9];
+
+		fill_plains(terrain);
+		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		write_ruleset6(game_fd, 1, 1, terrain, objs, 1, NULL, 0, NULL, NULL, 0, NULL, 0,
+			       (uint32_t)PROTO_VIEW_PAUSED);
 	} else {
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
@@ -4964,7 +5035,8 @@ static void test_play(int kind)
 		goto done;
 	}
 	if (kind == 0) {
-		if (write_fd_all(master, "wBhj\033[A") != 0 ||
+		/* South leaves the window. North and west are plains. */
+		if (write_fd_all(master, "sBhj\033[A") != 0 ||
 		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play local refuse");
 			goto done;
@@ -5540,7 +5612,8 @@ static void test_play(int kind)
 			check(0, "play ruleset6 redraw");
 			goto done;
 		}
-		if (write_fd_all(master, "wh3") != 0 ||
+		/* South leaves the window. North is plains and would send. */
+		if (write_fd_all(master, "sh3") != 0 ||
 		    !stayed_quiet(game_fd, 120)) {
 			check(0, "play ruleset6 unafforded move");
 			goto done;
@@ -5635,7 +5708,7 @@ static void test_play(int kind)
 			check(0, "play ruleset6 child");
 		finished = 1;
 		if (snprintf(transcript, sizeof transcript,
-			     "tick 7\n%s"
+			     "tick 7\nleaf 0 (1,0)\n%s"
 			     "affordances\n"
 			     "N -> (1,1)\n"
 			     "E -> (2,0)\n"
@@ -5643,7 +5716,7 @@ static void test_play(int kind)
 			     "W -> (0,0)\n"
 			     "h deer (1,0)\n"
 			     "results\ncargo:\nempty\n"
-			     "\ntick 8\n%s"
+			     "\ntick 8\nleaf 0 (1,0)\n%s"
 			     "affordances\n"
 			     "N -> (1,1)\n"
 			     "E -> (2,0)\n"
@@ -5651,24 +5724,27 @@ static void test_play(int kind)
 			     "W -> (0,0)\n"
 			     "h deer (1,0)\n"
 			     "results\nA rejected water\ncargo:\nempty\n"
-			     "\ntick 9\n%s"
+			     "\ntick 9\nleaf 0 (1,0)\n%s"
 			     "affordances\n"
+			     "N -> (1,1)\n"
 			     "b meat (2,0)\n"
 			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
 			     "cargo:\n"
 			     "> meat kind 11 qty 1 id 1000\n"
 			     "  hide kind 12 qty 1 id 1001\n"
-			     "\ntick 9\n%s"
+			     "\ntick 9\nleaf 0 (1,0)\n%s"
 			     "affordances\n"
+			     "N -> (1,1)\n"
 			     "b meat (2,0)\n"
 			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
 			     "cargo:\n"
 			     "  meat kind 11 qty 1 id 1000\n"
 			     "> hide kind 12 qty 1 id 1001\n"
-			     "\ntick 10\n%s"
+			     "\ntick 10\nleaf 0 (1,0)\n%s"
 			     "affordances\n"
+			     "N -> (1,1)\n"
 			     "b meat (2,0)\n"
 			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
@@ -5676,8 +5752,9 @@ static void test_play(int kind)
 			     "cargo:\n"
 			     "  meat kind 11 qty 1 id 1000\n"
 			     "> hide kind 12 qty 1 id 1001\n"
-			     "\ntick 10\n%s"
+			     "\ntick 10\nleaf 0 (1,0)\n%s"
 			     "affordances\n"
+			     "N -> (1,1)\n"
 			     "b meat (2,0)\n"
 			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
@@ -5686,8 +5763,9 @@ static void test_play(int kind)
 			     "cargo:\n"
 			     "  meat kind 11 qty 1 id 1000\n"
 			     "> hide kind 12 qty 1 id 1001\n"
-			     "\ntick 10\n%s"
+			     "\ntick 10\nleaf 0 (1,0)\n%s"
 			     "affordances\n"
+			     "N -> (1,1)\n"
 			     "b meat (2,0)\n"
 			     "b hide (2,0)\n"
 			     "results\nA rejected water\nharvest ok\n"
@@ -5755,6 +5833,61 @@ static void test_play(int kind)
 		check_transcript(&cap, transcript, "play push transcript");
 		check(strstr(cap.err, "client: view failed\n") == NULL,
 		      "play push stays up");
+		goto done;
+	}
+	if (kind == 39) {
+		struct proto_map_object objs[1];
+		uint32_t terrain[9][9];
+		size_t tn = 0;
+		int k = 0;
+		uint8_t sink;
+		ssize_t got;
+
+		if (write_fd_all(master, "d") != 0 || !stayed_quiet(game_fd, 120)) {
+			check(0, "paused step stays quiet");
+			goto done;
+		}
+		fill_plains(terrain);
+		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		write_ruleset6(game_fd, 2, 2, terrain, objs, 1, NULL, 0, NULL, NULL, 0, NULL, 0, 0);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    write_fd_all(master, "d") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "unpaused step");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_D, 1);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "pause step quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "pause step client did not close");
+		else {
+			got = recv(game_fd, &sink, 1, 0);
+			check(got == 0, "pause step closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "pause step child");
+		finished = 1;
+		if (append_fixed_screen(transcript, sizeof transcript, &tn, 1, 1, 0, -1,
+					"none\n") != 0 ||
+		    tn + 1 >= sizeof transcript) {
+			check(0, "paused step screen");
+		} else {
+			transcript[tn++] = '\n';
+			transcript[tn] = '\0';
+			if (append_screen(transcript, sizeof transcript, &tn, 2, 1, 0, -1, NULL,
+					  "none\n") != 0)
+				check(0, "unpaused step screen");
+			else
+				k = snprintf(transcript + tn, sizeof transcript - tn,
+					     "end program\n");
+			if (k < 0 || tn + (size_t)k >= sizeof transcript)
+				check(0, "pause step end");
+		}
+		check(cap.status == 0, "pause step exits 0");
+		check_transcript(&cap, transcript, "pause step transcript");
 		goto done;
 	}
 	if (write_fd_all(master, "d") != 0 ||
@@ -6373,7 +6506,8 @@ static void test_gm_session(int kind)
 			drain_out(child.out_fd, screen, sizeof screen, &screen_n);
 			check(strstr(screen, "birth harvest-1 ambiguous\n") != NULL,
 			      "spawn ambiguous");
-			check(strstr(screen, "(1,0)\n") == NULL, "spawn ambiguous has no cursor");
+			check(strstr(screen, "\n(1,0)\n") == NULL,
+			      "spawn ambiguous has no cursor");
 		} else {
 			const char *typed = kind == 6 ? ":birth haul-2 50\n"
 						      : ":birth harvest-1 40\n";
@@ -6386,7 +6520,7 @@ static void test_gm_session(int kind)
 				goto done;
 			}
 			drain_out(child.out_fd, screen, sizeof screen, &screen_n);
-			check(strstr(screen, "(1,0)\n") != NULL, "spawn cursor");
+			check(strstr(screen, "\n(1,0)\n") != NULL, "spawn cursor");
 			if (kind == 3) {
 				held = screen_n;
 				write_plains(game_fd, 2, 2, 1, 0, -1, east_only, 1);
@@ -6396,7 +6530,7 @@ static void test_gm_session(int kind)
 					goto done;
 				}
 				drain_out(child.out_fd, screen, sizeof screen, &screen_n);
-				check(held < screen_n && strstr(screen + held, "(1,0)\n") != NULL,
+				check(held < screen_n && strstr(screen + held, "\n(1,0)\n") != NULL,
 				      "spawn cursor held");
 			}
 			if (write_fd_all(master, "\n") != 0 ||
@@ -6635,6 +6769,7 @@ int main(int argc, char **argv)
 	test_play(36);
 	test_play(37);
 	test_play(38);
+	test_play(39);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);
