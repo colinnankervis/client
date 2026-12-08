@@ -26,9 +26,14 @@ uint64_t belief_cache_watermark(const struct belief_cache *map);
 
 /* Copy one ruleset-6 viewport by world coordinate. Coordinates wrap
  * into 0..799. The first stamp records world_gen, and 0 is a valid
- * generation. A later mismatch clears the cache and stamps this
- * window. Cells outside the window stay. Names may be NULL.
- * 0 the window was stored. -1 map is NULL, or cells are missing.
+ * generation. Once a non-zero generation is known, world_gen 0
+ * returns without clearing or writing. A different non-zero
+ * generation clears the cache and stamps this window. Terrain 0
+ * does not replace a stored non-zero terrain or drop its objects.
+ * An empty cell may be stored as terrain 0. Cells outside the
+ * window stay. Names may be NULL.
+ * 0 the window was stored, or a generation-0 window was ignored.
+ * -1 map is NULL, or cells are missing.
  */
 int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origin_y,
 		       uint64_t world_gen, const struct proto_map6_cell *cells,
@@ -36,10 +41,14 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
 		       const char *const *names);
 
 /* Apply one MAP_DELTA. Coordinates wrap into 0..799. The first
- * stamp records world_gen, and 0 is a valid generation. A later
- * mismatch clears the cache and applies these ops. A cell replace
- * drops objects on that cell that this payload has not replaced.
- * 0 applied. -1 the payload is unusable.
+ * stamp records world_gen, and 0 is a valid generation. Once a
+ * non-zero generation is known, world_gen 0 returns without
+ * clearing or writing. A different non-zero generation clears the
+ * cache and applies these ops. Terrain 0 does not replace a stored
+ * non-zero terrain or drop its objects. A cell replace drops
+ * objects on that cell that this payload has not replaced.
+ * 0 applied, or a generation-0 window was ignored.
+ * -1 the payload is unusable.
  */
 int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t nbytes);
 

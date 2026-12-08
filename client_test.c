@@ -389,10 +389,10 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 	check(write_all(fd, msg, sizeof frame + n) == 0, "write view");
 }
 
-/* belief_map 0 or 1. name NULL sends team_len 0. short_body keeps
+/* team_map 0 or 1. name NULL sends team_len 0. short_body keeps
  * team_len and sends only the 8-byte struct.
  */
-static void write_account(int fd, uint8_t belief_map, const char *name, int short_body)
+static void write_account(int fd, uint8_t team_map, const char *name, int short_body)
 {
 	struct proto_view_account body;
 	uint8_t raw[sizeof body + PROTO_TEAM_NAME_MAX];
@@ -401,7 +401,7 @@ static void write_account(int fd, uint8_t belief_map, const char *name, int shor
 
 	memset(&body, 0, sizeof body);
 	memset(raw, 0, sizeof raw);
-	body.belief_map = belief_map;
+	body.team_map = team_map;
 	if (name != NULL) {
 		nlen = strlen(name);
 		if (nlen > PROTO_TEAM_NAME_MAX)
@@ -4283,7 +4283,7 @@ static int take_request_full(int fd, const char *what)
  * 34 is a game master. :inspect with kind 9 notes
  * "bad gm command" and sends nothing. :inspect 1001 0 token1
  * sends PROTO_VIEW_INSPECT_REQUEST for actor 1001.
- * 35 is a pipe. An account frame with belief_map 0 and the name
+ * 35 is a pipe. An account frame with team_map 0 and the name
  * wolves is accepted. Stdout has results and does not contain
  * wolves. 36 draws curses on the pty. The top bar contains
  * [wolves] after alice. 37 sends team_len 3 in an 8-byte body

@@ -447,8 +447,11 @@ name is 1 to 20 letters or digits. A longer name, or a name
 with an underscore, sends the typed username instead. The
 account name stays in the logs.
 
-The map is the belief cache, drawn across the terminal with the
-player on the center cell. A carried player is left out of the
+The map is the ephemeral belief cache, drawn across the terminal with the
+player on the center cell. team_map allocates that square. There is no
+MAP_IMAGE. The client skips LEAF_GRID. A generation-0 window is ignored
+once a non-zero generation is known, and terrain 0 does not wipe a stored
+terrain. A carried player is left out of the
 object list. The window center is the holder, and that cell keeps
 the holder's glyph. Cells in the live 9×9 are full
 intensity. Every other cell is dim. The picture for a pipe is

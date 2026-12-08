@@ -44,8 +44,8 @@
  * digits and leave the highlight down.
  * An id with no linked
  * presentation
- * fails the view. A belief-map account frame before that snapshot
- * loads an in-memory cache and prints progress before ncurses
+ * fails the view. A team_map account frame before that snapshot
+ * loads an ephemeral in-memory cache and prints progress before ncurses
  * starts. Play draws that cache with the player centered.
  * Key m opens the whole map. Movement keys scroll it. Any
  * other key returns to the centered view and is not sent.
@@ -2478,8 +2478,8 @@ static int take_account(int fd, uint32_t nbytes, struct belief_cache *belief,
 	memcpy(&body, raw, sizeof body);
 	extra = nbytes - (uint32_t)sizeof body;
 	if (body.reserved1 != 0 || body.reserved2 != 0 || body.team_len != extra ||
-	    (body.belief_map != 0 && body.belief_map != 1) ||
-	    (body.belief_map == 0 && body.team_len == 0))
+	    (body.team_map != 0 && body.team_map != 1) ||
+	    (body.team_map == 0 && body.team_len == 0))
 		return -1;
 	if (body.team_len != 0 &&
 	    !proto_team_name_ok(raw + sizeof body, body.team_len))
@@ -2489,14 +2489,13 @@ static int take_account(int fd, uint32_t nbytes, struct belief_cache *belief,
 			memcpy(team_name, raw + sizeof body, body.team_len);
 		team_name[body.team_len] = '\0';
 	}
-	if (body.belief_map == 0)
+	if (body.team_map == 0)
 		return 6;
 	return belief == NULL ? 5 : 3;
 }
 
-/* MAP_IMAGE and LEAF_GRID are discarded. A MAP_DELTA is a teammate
- * window and is stamped onto the cache. A flag-clear session drops
- * that payload too.
+/* A MAP_DELTA is a teammate window and is stamped onto the cache.
+ * A flag-clear session drops that payload too.
  */
 static int take_map_delta(int fd, uint32_t nbytes, struct belief_cache *belief)
 {
@@ -2539,8 +2538,7 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 		return -1;
 	if (frame.type == (uint16_t)PROTO_VIEW_ACCOUNT)
 		return take_account(fd, frame.nbytes, belief, team_name);
-	if (frame.type == (uint16_t)PROTO_VIEW_MAP_IMAGE ||
-	    frame.type == (uint16_t)PROTO_VIEW_LEAF_GRID) {
+	if (frame.type == (uint16_t)PROTO_VIEW_LEAF_GRID) {
 		if (discard_payload(fd, frame.nbytes) != 0)
 			return -1;
 		return 3;
@@ -2697,11 +2695,11 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 }
 
 /* 0 the first snapshot is stored. -1 the view failed. -2 the
- * belief-map allocation failed and the line is already on stderr.
- * A clear flag does not allocate a cache and does not send a
- * request. A set flag allocates the 800 square and stamps the
- * first observation. team_name, when set, holds a team name from
- * the account frame. It is PROTO_TEAM_NAME_MAX + 1 bytes.
+ * cache allocation failed and the line is already on stderr.
+ * A clear team_map does not allocate a cache. A set flag allocates
+ * the ephemeral 800 square and stamps the first observation.
+ * team_name, when set, holds a team name from the account frame.
+ * It is PROTO_TEAM_NAME_MAX + 1 bytes.
  */
 static int player_cell(const struct view_image *view, uint64_t account, int32_t *x, int32_t *y);
 static int merge_belief(struct belief_cache *map, const struct view_image *live);
@@ -7014,7 +7012,8 @@ static int take_play_frame(struct play_state *st, struct view_image *live,
 }
 
 /* 0 stored, or there was nothing to store. -1 the cache rejected
- * the window. A world_gen mismatch clears the cache inside the merge.
+ * the window. A different non-zero world_gen clears the cache
+ * inside the merge. Generation 0 does not clear a known one.
  */
 static int merge_belief(struct belief_cache *map, const struct view_image *live)
 {

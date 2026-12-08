@@ -61,6 +61,79 @@ static int stamp(struct belief_cache *map, int32_t ox, int32_t oy, uint64_t worl
 				  obj != NULL ? 1u : 0u, obj != NULL ? names : NULL);
 }
 
+static uint32_t begin_delta(uint8_t *payload, uint64_t world_gen, uint32_t op_count, int32_t ox,
+			    int32_t oy)
+{
+	struct proto_view_map_delta hdr;
+	struct proto_view6_window win;
+	uint32_t at = 0;
+
+	memset(&hdr, 0, sizeof hdr);
+	memset(&win, 0, sizeof win);
+	hdr.world_gen = world_gen;
+	hdr.op_count = op_count;
+	hdr.ruleset_id = 6u;
+	win.world_gen = world_gen;
+	win.origin_x = ox;
+	win.origin_y = oy;
+	memcpy(payload + at, &hdr, sizeof hdr);
+	at += (uint32_t)sizeof hdr;
+	memcpy(payload + at, &win, sizeof win);
+	at += (uint32_t)sizeof win;
+	return at;
+}
+
+static uint32_t add_cell_op(uint8_t *payload, uint32_t at, int32_t x, int32_t y, uint32_t terrain,
+			    uint64_t watermark)
+{
+	struct proto_delta_op op;
+	struct proto_map6_cell cell;
+
+	memset(&op, 0, sizeof op);
+	memset(&cell, 0, sizeof cell);
+	op.code = (uint16_t)PROTO_DELTA_CELL_REPLACE;
+	op.nbytes = (uint32_t)sizeof cell;
+	cell.x = x;
+	cell.y = y;
+	cell.terrain_id = terrain;
+	cell.watermark = watermark;
+	memcpy(payload + at, &op, sizeof op);
+	at += (uint32_t)sizeof op;
+	memcpy(payload + at, &cell, sizeof cell);
+	at += (uint32_t)sizeof cell;
+	return at;
+}
+
+static uint32_t add_object_op(uint8_t *payload, uint32_t at, const struct proto_map_object *obj)
+{
+	struct proto_delta_op op;
+
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+	op.nbytes = (uint32_t)sizeof *obj + 4u;
+	memcpy(payload + at, &op, sizeof op);
+	at += (uint32_t)sizeof op;
+	memcpy(payload + at, obj, sizeof *obj);
+	at += (uint32_t)sizeof *obj;
+	memset(payload + at, 0, 4);
+	at += 4;
+	return at;
+}
+
+static uint32_t add_cargo_remove(uint8_t *payload, uint32_t at)
+{
+	struct proto_delta_op op;
+
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_CARGO_REMOVE;
+	op.nbytes = 16u;
+	memcpy(payload + at, &op, sizeof op);
+	at += (uint32_t)sizeof op;
+	memset(payload + at, 0, 16);
+	at += 16u;
+	return at;
+}
+
 int main(void)
 {
 	struct belief_cache *map;
@@ -396,6 +469,142 @@ int main(void)
 	expect(vx == 396 && vy == 196, "place origin");
 	belief_cache_place(0, 0, 9, 9, 4, 4, &vx, &vy);
 	expect(vx == -4 && vy == -4, "place off the map");
+
+	{
+		struct belief_cache *fresh;
+		struct proto_map6_cell blank[PROTO_VIEW6_CELLS];
+
+		fresh = belief_cache_new();
+		expect(fresh != NULL, "fresh cache");
+		fill_window(blank, 0, 0, 0);
+		blank[0].watermark = 4;
+		expect(stamp(fresh, 0, 0, 0, blank, NULL) == 0, "first zero stamp");
+		expect(belief_cache_world_gen(fresh) == 0, "first gen is 0");
+		expect(belief_cache_watermark(fresh) == 4, "terrain 0 was stored");
+		expect(belief_cache_paint(fresh, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "zero paint");
+		expect(chars[0] == ' ', "stored terrain 0 draws a space");
+		fill_window(blank, 0, 0, PROTO_TERRAIN_PLAINS);
+		expect(stamp(fresh, 0, 0, 0, blank, NULL) == 0, "gen 0 stamps plains over empty");
+		expect(belief_cache_world_gen(fresh) == 0, "gen stays 0");
+		expect(belief_cache_paint(fresh, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "plains over empty paint");
+		expect(chars[0] == ',', "empty terrain 0 accepts a later stamp");
+		belief_cache_free(fresh);
+	}
+
+	fill_window(cells, 406, spawn_y, PROTO_TERRAIN_FOREST);
+	memset(&deer, 0, sizeof deer);
+	deer.object_id = 40;
+	deer.x = 410;
+	deer.y = 200;
+	deer.designation_id = 51;
+	expect(stamp(map, 406, spawn_y, 9, cells, &deer) == 0, "known forest");
+	expect(belief_cache_world_gen(map) == 9, "known gen stays 9");
+
+	fill_window(cells, 406, spawn_y, 0);
+	memset(&body, 0, sizeof body);
+	body.object_id = PROTO_PLAYER_OBJECT_BASE + 3u;
+	body.x = 410;
+	body.y = 200;
+	body.designation_id = 30;
+	expect(stamp(map, 406, spawn_y, 0, cells, &body) == 0, "gen 0 merge ignored");
+	expect(belief_cache_world_gen(map) == 9, "gen 0 merge keeps the generation");
+	expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "gen 0 merge paint");
+	expect(chars[0] == 'd', "gen 0 merge keeps the deer");
+	expect(belief_cache_paint(map, 406, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "gen 0 merge cell paint");
+	expect(chars[0] == ';', "gen 0 merge writes no cell");
+	expect(belief_cache_paint(map, 400, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "gen 0 merge far paint");
+	expect(chars[0] == ',', "gen 0 merge does not clear");
+
+	{
+		uint8_t payload[1024];
+		uint32_t at;
+		struct proto_map_object hall;
+
+		at = begin_delta(payload, 0, 2, 406, spawn_y);
+		at = add_cell_op(payload, at, 410, 200, 0, 30);
+		at = add_object_op(payload, at, &body);
+		expect(belief_cache_delta(map, payload, at) == 0, "gen 0 delta ignored");
+		expect(belief_cache_world_gen(map) == 9, "gen 0 delta keeps the generation");
+		expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "gen 0 delta paint");
+		expect(chars[0] == 'd', "gen 0 delta keeps the deer");
+		expect(belief_cache_paint(map, 400, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "gen 0 delta far paint");
+		expect(chars[0] == ',', "gen 0 delta does not clear");
+
+		fill_window(cells, 406, spawn_y, 0);
+		set_cell(cells, 406, 200, PROTO_TERRAIN_WATER);
+		expect(stamp(map, 406, spawn_y, 9, cells, NULL) == 0, "terrain 0 merge");
+		expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "terrain 0 deer paint");
+		expect(chars[0] == 'd', "terrain 0 keeps the deer");
+		expect(belief_cache_paint(map, 411, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "terrain 0 forest paint");
+		expect(chars[0] == ';', "terrain 0 keeps stored forest");
+		expect(belief_cache_paint(map, 406, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "real cell paint");
+		expect(chars[0] == '~', "a non-zero cell in that window is stored");
+
+		memset(&hall, 0, sizeof hall);
+		hall.object_id = 80;
+		hall.x = 412;
+		hall.y = 200;
+		hall.designation_id = 20;
+		at = begin_delta(payload, 9, 3, 406, spawn_y);
+		at = add_cell_op(payload, at, 410, 200, 0, 40);
+		at = add_object_op(payload, at, &hall);
+		at = add_cargo_remove(payload, at);
+		expect(belief_cache_delta(map, payload, at) == 0, "terrain 0 delta");
+		expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "terrain 0 delta deer paint");
+		expect(chars[0] == 'd', "terrain 0 delta keeps the deer");
+		expect(belief_cache_paint(map, 411, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "terrain 0 delta forest paint");
+		expect(chars[0] == ';', "terrain 0 delta keeps stored forest");
+		expect(belief_cache_paint(map, 412, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "hall paint");
+		expect(chars[0] == '#', "a real-generation object op still applies");
+
+		fill_window(cells, 96, 96, 0);
+		memset(&body, 0, sizeof body);
+		body.object_id = 77;
+		body.x = 100;
+		body.y = 100;
+		body.designation_id = 51;
+		expect(stamp(map, 96, 96, 9, cells, &body) == 0, "object on empty terrain");
+		expect(belief_cache_paint(map, 100, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "empty terrain object paint");
+		expect(chars[0] == 'd', "object stored on terrain 0");
+		expect(stamp(map, 96, 96, 9, cells, NULL) == 0, "terrain 0 rewrites an empty cell");
+		expect(belief_cache_paint(map, 100, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "empty terrain rewrite paint");
+		expect(chars[0] == ' ', "empty terrain 0 drops the object");
+		expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "deer after empty rewrite");
+		expect(chars[0] == 'd', "a skipped cell's object stays");
+
+		body.x = 120;
+		body.y = 120;
+		body.object_id = 78;
+		at = begin_delta(payload, 9, 1, 120, 120);
+		at = add_object_op(payload, at, &body);
+		expect(belief_cache_delta(map, payload, at) == 0, "object on an empty delta cell");
+		expect(belief_cache_paint(map, 120, 120, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "empty delta object paint");
+		expect(chars[0] == 'd', "delta object stored on terrain 0");
+		at = begin_delta(payload, 9, 1, 120, 120);
+		at = add_cell_op(payload, at, 120, 120, 0, 20);
+		expect(belief_cache_delta(map, payload, at) == 0, "terrain 0 writes an empty cell");
+		expect(belief_cache_watermark(map) == 20, "empty terrain 0 updates the watermark");
+		expect(belief_cache_paint(map, 120, 120, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "empty delta rewrite paint");
+		expect(chars[0] == ' ', "empty terrain 0 drops the delta object");
+	}
 
 	belief_cache_free(map);
 	if (failed)
