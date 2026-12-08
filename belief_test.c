@@ -1,7 +1,12 @@
 #include "belief.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int failed;
 
@@ -132,6 +137,183 @@ static uint32_t add_cargo_remove(uint8_t *payload, uint32_t at)
 	memset(payload + at, 0, 16);
 	at += 16u;
 	return at;
+}
+
+static int header_known(const char *path, uint32_t *known)
+{
+	int fd;
+	uint32_t value;
+	unsigned char magic[4];
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	if (read(fd, magic, 4) != 4 || memcmp(magic, "MC01", 4) != 0) {
+		close(fd);
+		return -1;
+	}
+	if (lseek(fd, 12, SEEK_SET) < 0 || read(fd, &value, sizeof value) != (ssize_t)sizeof value) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	*known = value;
+	return 0;
+}
+
+static int file_name(const char *path, char *name, size_t n)
+{
+	off_t at = (off_t)36 + (off_t)800 * 800 * 24 + 44;
+	int fd;
+	ssize_t got;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	if (lseek(fd, at, SEEK_SET) < 0) {
+		close(fd);
+		return -1;
+	}
+	got = read(fd, name, n);
+	close(fd);
+	return got == (ssize_t)n ? 0 : -1;
+}
+
+static void remove_cache(const char *root, const char *game)
+{
+	char path[4096];
+
+	if (map_cache_file(path, sizeof path, root, game) != 0)
+		return;
+	unlink(path);
+	memcpy(path + strlen(path), ".tmp", 5);
+	unlink(path);
+	if (map_cache_file(path, sizeof path, root, game) != 0)
+		return;
+	path[strlen(path) - strlen("/store.str")] = '\0';
+	rmdir(path);
+	path[strlen(path) - strlen("/store")] = '\0';
+	rmdir(path);
+	path[strlen(path) - strlen("/map_cache")] = '\0';
+	rmdir(path);
+}
+
+static void test_map_cache(void)
+{
+	char dir[] = "/tmp/mapcacheXXXXXX";
+	char path[4096];
+	char bad[4096];
+	char name[4];
+	struct belief_cache *map;
+	struct belief_cache *fresh;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct proto_map_object deer;
+	const char *names[1];
+	char chars[8];
+	uint8_t dim[8];
+	struct stat st;
+	uint32_t known = 99;
+	int fd;
+
+	if (mkdtemp(dir) == NULL) {
+		expect(0, "mkdtemp");
+		return;
+	}
+	expect(map_cache_file(path, sizeof path, NULL, "alpha") == 0 &&
+		       strcmp(path, "./alpha/map_cache/store/store.str") == 0,
+	       "default root");
+	expect(map_cache_file(path, sizeof path, dir, "") != 0, "empty game");
+	expect(map_cache_file(path, sizeof path, dir, "a/b") != 0, "slash game");
+	expect(map_cache_file(path, sizeof path, dir, "alpha") == 0, "cache path");
+
+	map = belief_cache_new();
+	expect(map != NULL, "empty cache");
+	expect(belief_cache_save(map, path) == 0, "save empty");
+	expect(header_known(path, &known) == 0 && known == 0, "empty known_gen");
+	expect(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600, "file mode");
+	path[strlen(path) - strlen("/store.str")] = '\0';
+	expect(stat(path, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700,
+	       "directory mode");
+	expect(map_cache_file(path, sizeof path, dir, "alpha") == 0, "path again");
+	fresh = belief_cache_new();
+	expect(fresh != NULL && belief_cache_load(fresh, path) == 0, "load empty");
+	expect(belief_cache_world_gen(fresh) == 0, "empty gen");
+	fill_window(cells, 0, 0, 0);
+	expect(belief_cache_merge(fresh, 0, 0, 0, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL) == 0,
+	       "first stamp after empty load");
+	expect(belief_cache_world_gen(fresh) == 0, "first stamp records generation 0");
+	belief_cache_free(fresh);
+	belief_cache_free(map);
+
+	map = belief_cache_new();
+	fill_window(cells, 406, 196, PROTO_TERRAIN_FOREST);
+	memset(&deer, 0, sizeof deer);
+	deer.object_id = 40;
+	deer.x = 410;
+	deer.y = 200;
+	deer.designation_id = 51;
+	names[0] = "deer";
+	expect(belief_cache_merge(map, 406, 196, 9, cells, PROTO_VIEW6_CELLS, &deer, 1, names) == 0,
+	       "generation 9 stamp");
+	expect(belief_cache_save(map, path) == 0, "save generation 9");
+	expect(header_known(path, &known) == 0 && known == 1, "known generation");
+	expect(file_name(path, name, sizeof name) == 0 && memcmp(name, "deer", 4) == 0,
+	       "stored name");
+	fresh = belief_cache_new();
+	expect(belief_cache_load(fresh, path) == 0, "load generation 9");
+	expect(belief_cache_world_gen(fresh) == 9, "loaded generation");
+	expect(belief_cache_paint(fresh, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "loaded deer paint");
+	expect(chars[0] == 'd', "loaded deer");
+	expect(belief_cache_paint(fresh, 406, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "loaded forest paint");
+	expect(chars[0] == ';', "loaded forest");
+	fill_window(cells, 406, 196, 0);
+	expect(belief_cache_merge(fresh, 406, 196, 0, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL) == 0,
+	       "generation 0 after load");
+	expect(belief_cache_world_gen(fresh) == 9, "generation 0 does not clear");
+	expect(belief_cache_paint(fresh, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "deer after generation 0");
+	expect(chars[0] == 'd', "deer stays");
+	belief_cache_free(fresh);
+	belief_cache_free(map);
+
+	fd = open(path, O_WRONLY | O_APPEND);
+	expect(fd >= 0 && write(fd, "x", 1) == 1, "append byte");
+	if (fd >= 0)
+		close(fd);
+	fresh = belief_cache_new();
+	expect(belief_cache_load(fresh, path) == -1, "trailing byte");
+	belief_cache_free(fresh);
+
+	snprintf(bad, sizeof bad, "%s/missing", dir);
+	fresh = belief_cache_new();
+	expect(belief_cache_load(fresh, bad) == 1, "missing file");
+	snprintf(bad, sizeof bad, "%s/short", dir);
+	fd = open(bad, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	expect(fd >= 0 && write(fd, "XXXX", 4) == 4, "short file");
+	if (fd >= 0)
+		close(fd);
+	expect(belief_cache_load(fresh, bad) == -1, "short file rejected");
+	snprintf(bad, sizeof bad, "%s/bad", dir);
+	fd = open(bad, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	expect(fd >= 0 && write(fd, "XXXX", 4) == 4, "bad magic file");
+	if (fd >= 0) {
+		char pad[32];
+
+		memset(pad, 'X', sizeof pad);
+		expect(write(fd, pad, sizeof pad) == (ssize_t)sizeof pad, "bad magic pad");
+		close(fd);
+	}
+	expect(belief_cache_load(fresh, bad) == -1, "bad magic");
+	belief_cache_free(fresh);
+
+	snprintf(bad, sizeof bad, "%s/short", dir);
+	unlink(bad);
+	snprintf(bad, sizeof bad, "%s/bad", dir);
+	unlink(bad);
+	remove_cache(dir, "alpha");
+	rmdir(dir);
 }
 
 int main(void)
@@ -607,6 +789,7 @@ int main(void)
 	}
 
 	belief_cache_free(map);
+	test_map_cache();
 	if (failed)
 		return 1;
 	return 0;

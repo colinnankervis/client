@@ -1,9 +1,14 @@
 #include "belief.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 _Static_assert(BELIEF_WORLD_SIDE == 800u, "belief world side");
 
@@ -101,6 +106,339 @@ void belief_cache_free(struct belief_cache *map)
 	pthread_mutex_destroy(&map->mu);
 	free(map->cells);
 	free(map);
+}
+
+/* 36 bytes, little-endian, no padding. Not a MAP6 file. */
+struct __attribute__((packed)) map_cache_hdr {
+	char magic[4];
+	uint32_t width;
+	uint32_t height;
+	uint32_t known_gen;
+	uint32_t object_count;
+	uint64_t world_gen;
+	uint64_t watermark;
+};
+
+/* 40-byte object, name_len, zero, 32 name bytes. */
+struct __attribute__((packed)) map_cache_obj {
+	struct proto_map_object obj;
+	uint16_t name_len;
+	uint16_t reserved;
+	char name[PROTO_VIEW_NAME_MAX];
+};
+
+_Static_assert(sizeof(struct map_cache_hdr) == 36u, "map cache header");
+_Static_assert(sizeof(struct map_cache_obj) == 76u, "map cache object");
+_Static_assert(PROTO_VIEW_NAME_MAX == 32u, "map cache name");
+
+static int read_full(int fd, void *dst, size_t n)
+{
+	uint8_t *p = dst;
+
+	while (n > 0) {
+		ssize_t got = read(fd, p, n);
+
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (got == 0)
+			return -1;
+		p += got;
+		n -= (size_t)got;
+	}
+	return 0;
+}
+
+static int write_full(int fd, const void *src, size_t n)
+{
+	const uint8_t *p = src;
+
+	while (n > 0) {
+		ssize_t put = write(fd, p, n);
+
+		if (put < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (put == 0)
+			return -1;
+		p += put;
+		n -= (size_t)put;
+	}
+	return 0;
+}
+
+static int bytes_zero(const void *src, size_t n)
+{
+	const uint8_t *p = src;
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (p[i] != 0)
+			return 0;
+	}
+	return 1;
+}
+
+static void load_reset(struct belief_cache *map)
+{
+	size_t n = (size_t)BELIEF_WORLD_SIDE * (size_t)BELIEF_WORLD_SIDE * sizeof *map->cells;
+
+	memset(map->cells, 0, n);
+	wipe_objects(map);
+	map->world_gen = 0;
+	map->watermark = 0;
+	map->known_gen = 0;
+}
+
+int map_cache_file(char *dst, size_t cap, const char *root, const char *game)
+{
+	int n;
+
+	if (dst == NULL || cap == 0 || game == NULL || game[0] == '\0' ||
+	    strchr(game, '/') != NULL)
+		return -1;
+	if (root == NULL || root[0] == '\0')
+		root = ".";
+	n = snprintf(dst, cap, "%s/%s/map_cache/store/store.str", root, game);
+	if (n < 0 || (size_t)n >= cap)
+		return -1;
+	return 0;
+}
+
+int belief_cache_load(struct belief_cache *map, const char *path)
+{
+	struct map_cache_hdr hdr;
+	struct stat st;
+	size_t cells_n;
+	size_t expect;
+	uint32_t i;
+	int fd;
+
+	if (map == NULL || path == NULL || path[0] == '\0')
+		return -1;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return errno == ENOENT ? 1 : -1;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return -1;
+	}
+	if (read_full(fd, &hdr, sizeof hdr) != 0) {
+		close(fd);
+		return -1;
+	}
+	if (memcmp(hdr.magic, "MC01", 4) != 0 || hdr.width != BELIEF_WORLD_SIDE ||
+	    hdr.height != BELIEF_WORLD_SIDE || (hdr.known_gen != 0 && hdr.known_gen != 1) ||
+	    hdr.object_count > PROTO_MAP6_OBJECT_CAP) {
+		close(fd);
+		return -1;
+	}
+	cells_n = (size_t)BELIEF_WORLD_SIDE * (size_t)BELIEF_WORLD_SIDE * sizeof(struct proto_map6_cell);
+	expect = sizeof hdr + cells_n + (size_t)hdr.object_count * sizeof(struct map_cache_obj);
+	if (st.st_size < 0 || (uint64_t)st.st_size != (uint64_t)expect) {
+		close(fd);
+		return -1;
+	}
+	if (hdr.known_gen == 0 &&
+	    (hdr.world_gen != 0 || hdr.watermark != 0 || hdr.object_count != 0)) {
+		close(fd);
+		return -1;
+	}
+	pthread_mutex_lock(&map->mu);
+	if (read_full(fd, map->cells, cells_n) != 0) {
+		load_reset(map);
+		pthread_mutex_unlock(&map->mu);
+		close(fd);
+		return -1;
+	}
+	if (hdr.known_gen == 0 && !bytes_zero(map->cells, cells_n)) {
+		load_reset(map);
+		pthread_mutex_unlock(&map->mu);
+		close(fd);
+		return -1;
+	}
+	for (i = 0; i < hdr.object_count; i++) {
+		struct map_cache_obj rec;
+
+		if (read_full(fd, &rec, sizeof rec) != 0 || rec.reserved != 0 ||
+		    rec.name_len > PROTO_VIEW_NAME_MAX || rec.obj.x < 0 || rec.obj.y < 0 ||
+		    rec.obj.x >= (int32_t)BELIEF_WORLD_SIDE ||
+		    rec.obj.y >= (int32_t)BELIEF_WORLD_SIDE) {
+			load_reset(map);
+			pthread_mutex_unlock(&map->mu);
+			close(fd);
+			return -1;
+		}
+		map->objects[i] = rec.obj;
+		map->name_len[i] = rec.name_len;
+		memset(map->name[i], 0, sizeof map->name[i]);
+		if (rec.name_len != 0)
+			memcpy(map->name[i], rec.name, rec.name_len);
+	}
+	map->object_count = hdr.object_count;
+	map->world_gen = hdr.world_gen;
+	map->watermark = hdr.watermark;
+	map->known_gen = hdr.known_gen != 0;
+	pthread_mutex_unlock(&map->mu);
+	close(fd);
+	return 0;
+}
+
+static int mkdir_one(char *path)
+{
+	struct stat st;
+
+	if (mkdir(path, 0700) == 0) {
+		if (chmod(path, 0700) != 0)
+			return -1;
+		return 0;
+	}
+	if (errno != EEXIST)
+		return -1;
+	if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode))
+		return -1;
+	return 0;
+}
+
+/* Create every directory in path. Existing directories stay as they are. */
+static int mkdir_p(char *path)
+{
+	size_t n;
+	size_t i;
+
+	if (path == NULL || path[0] == '\0')
+		return -1;
+	n = strlen(path);
+	for (i = 1; i < n; i++) {
+		if (path[i] != '/')
+			continue;
+		path[i] = '\0';
+		if (path[0] != '\0' && mkdir_one(path) != 0) {
+			path[i] = '/';
+			return -1;
+		}
+		path[i] = '/';
+	}
+	return mkdir_one(path);
+}
+
+static int parent_dir(char *dir, size_t cap, const char *path)
+{
+	const char *slash;
+	size_t n;
+
+	slash = strrchr(path, '/');
+	if (slash == NULL) {
+		if (cap < 2)
+			return -1;
+		dir[0] = '.';
+		dir[1] = '\0';
+		return 0;
+	}
+	if (slash == path) {
+		if (cap < 2)
+			return -1;
+		dir[0] = '/';
+		dir[1] = '\0';
+		return 0;
+	}
+	n = (size_t)(slash - path);
+	if (n + 1 > cap)
+		return -1;
+	memcpy(dir, path, n);
+	dir[n] = '\0';
+	return 0;
+}
+
+int belief_cache_save(const struct belief_cache *map, const char *path)
+{
+	struct map_cache_hdr hdr;
+	char dir[PATH_MAX];
+	char tmp[PATH_MAX];
+	struct belief_cache *live;
+	size_t cells_n;
+	uint32_t count;
+	uint32_t i;
+	int fd = -1;
+	int dfd = -1;
+	int rc = -1;
+
+	if (map == NULL || path == NULL || path[0] == '\0')
+		return -1;
+	if (strlen(path) + 4 >= sizeof tmp)
+		return -1;
+	if (parent_dir(dir, sizeof dir, path) != 0 || mkdir_p(dir) != 0)
+		return -1;
+	memcpy(tmp, path, strlen(path) + 1);
+	memcpy(tmp + strlen(path), ".tmp", 5);
+	live = (struct belief_cache *)map;
+	pthread_mutex_lock(&live->mu);
+	memset(&hdr, 0, sizeof hdr);
+	memcpy(hdr.magic, "MC01", 4);
+	hdr.width = live->width;
+	hdr.height = live->height;
+	hdr.known_gen = live->known_gen ? 1u : 0u;
+	hdr.object_count = live->object_count;
+	hdr.world_gen = live->world_gen;
+	hdr.watermark = live->watermark;
+	if (hdr.width != BELIEF_WORLD_SIDE || hdr.height != BELIEF_WORLD_SIDE ||
+	    hdr.object_count > PROTO_MAP6_OBJECT_CAP) {
+		pthread_mutex_unlock(&live->mu);
+		return -1;
+	}
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		pthread_mutex_unlock(&live->mu);
+		return -1;
+	}
+	if (fchmod(fd, 0600) != 0)
+		goto out;
+	cells_n = (size_t)BELIEF_WORLD_SIDE * (size_t)BELIEF_WORLD_SIDE *
+		  sizeof(struct proto_map6_cell);
+	count = hdr.object_count;
+	if (write_full(fd, &hdr, sizeof hdr) != 0 || write_full(fd, live->cells, cells_n) != 0)
+		goto out;
+	for (i = 0; i < count; i++) {
+		struct map_cache_obj rec;
+
+		memset(&rec, 0, sizeof rec);
+		rec.obj = live->objects[i];
+		rec.name_len = live->name_len[i];
+		if (rec.name_len > PROTO_VIEW_NAME_MAX)
+			goto out;
+		if (rec.name_len != 0)
+			memcpy(rec.name, live->name[i], rec.name_len);
+		if (write_full(fd, &rec, sizeof rec) != 0)
+			goto out;
+	}
+	if (fsync(fd) != 0)
+		goto out;
+	rc = 0;
+out:
+	if (fd >= 0)
+		close(fd);
+	pthread_mutex_unlock(&live->mu);
+	if (rc != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dfd < 0)
+		return -1;
+	if (fsync(dfd) != 0) {
+		close(dfd);
+		return -1;
+	}
+	close(dfd);
+	return 0;
 }
 
 int belief_cache_ready(const struct belief_cache *map)

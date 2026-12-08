@@ -1,6 +1,6 @@
 /* In-memory belief map. One 800 by 800 world cache.
- * This process never opens a path.
- * docs/architecture/ruleset6.md
+ * belief_cache_load and belief_cache_save are the map cache file
+ * <root>/<game>/map_cache/store/store.str. docs/architecture/ruleset6.md
  */
 #ifndef CLIENT_BELIEF_H
 #define CLIENT_BELIEF_H
@@ -17,6 +17,23 @@ struct belief_cache;
 
 struct belief_cache *belief_cache_new(void);
 void belief_cache_free(struct belief_cache *map);
+
+/* <root>/<game>/map_cache/store/store.str. A NULL or empty root is ".".
+ * 0 the path fits. -1 game is empty, contains '/', or the path does not fit.
+ */
+int map_cache_file(char *dst, size_t cap, const char *root, const char *game);
+
+/* 0 the file replaced the square and known_gen came from the file.
+ * 1 the file is missing. -1 the path is unusable or the file is present
+ * and rejected. A rejected load leaves the square empty.
+ */
+int belief_cache_load(struct belief_cache *map, const char *path);
+
+/* Write the square to a temporary file, fsync it, and rename it onto path.
+ * Creates missing parent directories mode 0700. The file is mode 0600.
+ * 0 written. -1 not written. An existing file stays when the rename does not run.
+ */
+int belief_cache_save(const struct belief_cache *map, const char *path);
 
 int belief_cache_ready(const struct belief_cache *map);
 uint32_t belief_cache_width(const struct belief_cache *map);
