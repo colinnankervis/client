@@ -192,6 +192,32 @@ static int upsert_object(struct belief_cache *map, const struct proto_map_object
 	return 0;
 }
 
+/* 1 when the last incoming cell here is terrain 0 and the stored
+ * terrain is not. That stamp was skipped, so the objects stay.
+ */
+static int terrain_kept(const struct belief_cache *map, const struct proto_map6_cell *cells,
+			uint32_t ncells, int32_t x, int32_t y)
+{
+	int saw = 0;
+	uint32_t terrain = 0;
+	uint32_t i;
+
+	if (cells == NULL)
+		return 0;
+	for (i = 0; i < ncells; i++) {
+		int32_t cx = wrap_axis(cells[i].x, (int32_t)BELIEF_WORLD_SIDE);
+		int32_t cy = wrap_axis(cells[i].y, (int32_t)BELIEF_WORLD_SIDE);
+
+		if (cx != x || cy != y)
+			continue;
+		saw = 1;
+		terrain = cells[i].terrain_id;
+	}
+	if (!saw || terrain != 0 || !on_map(map, x, y))
+		return 0;
+	return map->cells[(size_t)y * map->width + (uint32_t)x].terrain_id != 0;
+}
+
 int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origin_y,
 		       uint64_t world_gen, const struct proto_map6_cell *cells, uint32_t ncells,
 		       const struct proto_map_object *objs, uint32_t nobjs,
@@ -205,17 +231,24 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
 	if (!map->known_gen) {
 		map->world_gen = world_gen;
 		map->known_gen = 1;
+	} else if (map->world_gen != 0 && world_gen == 0) {
+		pthread_mutex_unlock(&map->mu);
+		return 0;
 	} else if (world_gen != map->world_gen) {
 		clear_cells(map, world_gen);
 	}
 	for (i = 0; i < ncells; i++) {
 		struct proto_map6_cell cell = cells[i];
+		struct proto_map6_cell *slot;
 
 		cell.x = wrap_axis(cell.x, (int32_t)BELIEF_WORLD_SIDE);
 		cell.y = wrap_axis(cell.y, (int32_t)BELIEF_WORLD_SIDE);
 		if (!on_map(map, cell.x, cell.y))
 			continue;
-		*cell_at(map, (uint32_t)cell.x, (uint32_t)cell.y) = cell;
+		slot = cell_at(map, (uint32_t)cell.x, (uint32_t)cell.y);
+		if (cell.terrain_id == 0 && slot->terrain_id != 0)
+			continue;
+		*slot = cell;
 		if (cell.watermark > map->watermark)
 			map->watermark = cell.watermark;
 	}
@@ -225,6 +258,10 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
 		int seen = 0;
 
 		if (!in_window(map->objects[i].x, map->objects[i].y, origin_x, origin_y)) {
+			i++;
+			continue;
+		}
+		if (terrain_kept(map, cells, ncells, map->objects[i].x, map->objects[i].y)) {
 			i++;
 			continue;
 		}
@@ -335,6 +372,8 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 	if (!map->known_gen) {
 		map->world_gen = hdr.world_gen;
 		map->known_gen = 1;
+	} else if (map->world_gen != 0 && hdr.world_gen == 0) {
+		goto out;
 	} else if (hdr.world_gen != map->world_gen) {
 		clear_cells(map, hdr.world_gen);
 	}
@@ -351,6 +390,7 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 		p += op.nbytes;
 		if (op.code == (uint16_t)PROTO_DELTA_CELL_REPLACE) {
 			struct proto_map6_cell cell;
+			struct proto_map6_cell *slot;
 
 			if (op.nbytes != sizeof cell) {
 				rc = -1;
@@ -363,7 +403,11 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 				rc = -1;
 				goto out;
 			}
-			*cell_at(map, (uint32_t)cell.x, (uint32_t)cell.y) = cell;
+			slot = cell_at(map, (uint32_t)cell.x, (uint32_t)cell.y);
+			/* Terrain 0 does not wipe a stored terrain or its objects. */
+			if (cell.terrain_id == 0 && slot->terrain_id != 0)
+				continue;
+			*slot = cell;
 			if (cell.watermark > map->watermark)
 				map->watermark = cell.watermark;
 			drop_at(map, cell.x, cell.y, replaced, nreplaced);

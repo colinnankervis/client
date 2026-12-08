@@ -8,11 +8,11 @@ The client’s perception of the ruleset is called the presentation. For Ruleset
 
 ## Merge
 
-The live view is still one window. That window carries origin, publisher, and `world_gen`. There is no geometry-id field. Cells and objects in the sent window stay in world coordinates. The curses view keeps the viewpoint fixed at the center and slides the map underneath. A carried player is centered on the holder, and the center cell shows that holder. Live cells are full intensity. When the account flag is set, those same cells are also merged into the in-memory cache by world coordinate. Play draws the remembered cells around that center. Key `m` scrolls the whole cache.
+The live view is still one window. That window carries origin, publisher, and `world_gen`. There is no geometry-id field. Cells and objects in the sent window stay in world coordinates. The curses view keeps the viewpoint fixed at the center and slides the map underneath. A carried player is centered on the holder, and the center cell shows that holder. Live cells are full intensity. When team_map is set, those same cells are also merged into the ephemeral in-memory square by world coordinate. A generation-0 window is ignored once a non-zero generation is known. Terrain 0 does not wipe a stored terrain. There is no MAP_IMAGE. The client skips LEAF_GRID. Play draws the remembered cells around that center. Key `m` scrolls the whole cache.
 
 ## Persistence
 
-The client does not write a map cache, and `flush` does not start a thread here. A flag-set session keeps the image in memory until the process exits. A flag-clear session keeps none.
+The client does not write a map cache, and `flush` does not start a thread here. The square is ephemeral. A flag-set session keeps the image in memory until the process exits. A flag-clear session keeps none.
 
 ## Chunking and deltas
 
