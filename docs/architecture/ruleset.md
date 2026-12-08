@@ -71,8 +71,9 @@ ruleset6
 The curses picture is the belief map. The player body stays at the
 center and the map slides under it. Live cells are full intensity.
 A remembered cell outside the live 9×9 is dim. Key `m` still scrolls
-the whole cache. That view is `ruleset6.md` in this directory. The square
-is ephemeral. team_map allocates it. There is no MAP_IMAGE. The client
+the whole cache. That view is `ruleset6.md` in this directory. team_map
+allocates the square and the client keeps it in
+`<root>/<gamename>/map_cache/store/store.str`. There is no MAP_IMAGE. The client
 skips LEAF_GRID. A generation-0 window is ignored once a non-zero
 generation is known, and terrain 0 does not wipe a stored terrain. The library is
 `build/libruleset6.a`, built from `rulesets/ruleset6/ruleset6.c`.

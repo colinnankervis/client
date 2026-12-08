@@ -1725,7 +1725,9 @@ static void test_flags(void)
 		     "   or: game --web ORIGIN --username NAME --password PASS "
 		     "--game NAME\n"
 		     "Key file: --config FILE, else CLIENT_CONFIG, else "
-		     "./client.conf.\n") == 0,
+		     "./client.conf.\n"
+		     "Map cache: --map-cache DIR, else MAP_CACHE, else "
+		     "./<game>/map_cache/store/store.str.\n") == 0,
 	      "--help usage");
 	check(cap.err_n == 0, "--help stderr empty");
 

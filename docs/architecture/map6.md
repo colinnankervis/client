@@ -4,7 +4,7 @@ Companion to protocol docs/architecture/map6.md.
 
 ## Presentation
 
-The client’s perception of the ruleset is called the presentation. For Ruleset 6 the curses screen fills with the belief map. The player body stays at the center of the terminal. The live 9×9 is full intensity and every other cell is dim. A Ruleset 6 `OBJECT_REPLACE` of an id this window does not have is an appearance. No belief-map file is loaded, and this client does not flush one. The session cache and the `m` view are `docs/architecture/ruleset6.md`. The next server-side file is `communication/docs/architecture/map6.md`. It is not the source of truth for this program.
+The client’s perception of the ruleset is called the presentation. For Ruleset 6 the curses screen fills with the belief map. The player body stays at the center of the terminal. The live 9×9 is full intensity and every other cell is dim. A Ruleset 6 `OBJECT_REPLACE` of an id this window does not have is an appearance. The map cache file is `<root>/<gamename>/map_cache/store/store.str`. A missing file starts empty. A bad file exits without writing. The session cache and the `m` view are `docs/architecture/ruleset6.md`. The next server-side file is `communication/docs/architecture/map6.md`. It is not the source of truth for this program.
 
 ## Merge
 
@@ -12,7 +12,7 @@ The live view is still one window. That window carries origin, publisher, and `w
 
 ## Persistence
 
-The client does not write a map cache, and `flush` does not start a thread here. The square is ephemeral. A flag-set session keeps the image in memory until the process exits. A flag-clear session keeps none.
+A flag-set session loads `<root>/<gamename>/map_cache/store/store.str` before the first snapshot and writes it on exit, including `client: view failed`. A missing file is created by that exit write. A present file that cannot be read exits without writing. `flush` does not start a thread here. A flag-clear session keeps none and does not open the path.
 
 ## Chunking and deltas
 
