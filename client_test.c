@@ -1727,7 +1727,7 @@ static void test_flags(void)
 		     "Key file: --config FILE, else CLIENT_CONFIG, else "
 		     "./client.conf.\n"
 		     "Map cache: --map-cache DIR, else MAP_CACHE, else "
-		     "./<game>/map_cache/store/store.str.\n") == 0,
+		     "./<game>/map_cache/<store>/leaf/<n>.str.\n") == 0,
 	      "--help usage");
 	check(cap.err_n == 0, "--help stderr empty");
 

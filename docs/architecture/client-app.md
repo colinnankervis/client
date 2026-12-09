@@ -448,8 +448,9 @@ with an underscore, sends the typed username instead. The
 account name stays in the logs.
 
 The map is the ephemeral belief cache, drawn across the terminal with the
-player on the center cell. team_map allocates that square. There is no
-MAP_IMAGE. The client skips LEAF_GRID. A generation-0 window is ignored
+player on the center cell. team_map allocates the cache shell. `LEAF_GRID`
+names the store and loads one slot per leaf. There is no
+MAP_IMAGE. A generation-0 window is ignored
 once a non-zero generation is known, and terrain 0 does not wipe a stored
 terrain. A carried player is left out of the
 object list. The window center is the holder, and that cell keeps
