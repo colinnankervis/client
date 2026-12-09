@@ -103,7 +103,7 @@ static const char usage_text[] =
 	"   or: game --web ORIGIN --username NAME --game NAME\n"
 	"   or: game --web ORIGIN --username NAME --password PASS --game NAME\n"
 	"Key file: --config FILE, else CLIENT_CONFIG, else ./client.conf.\n"
-	"Map cache: --map-cache DIR, else MAP_CACHE, else ./<game>/map_cache/store/store.str.\n";
+	"Map cache: --map-cache DIR, else MAP_CACHE, else ./<game>/map_cache/<store>/leaf/<n>.str.\n";
 
 static void write_usage(FILE *fp)
 {
@@ -2521,6 +2521,47 @@ static int take_map_delta(int fd, uint32_t nbytes, struct belief_cache *belief)
 		return -1;
 	return 3;
 }
+/* 3 the grid was consumed. -1 the frame is bad. -2 a leaf file
+ * was rejected, or the slot table could not be allocated, and the
+ * line is already on stderr. A flag-clear session has no cache:
+ * a good frame is consumed and no directory is opened.
+ */
+static int take_leaf_grid(int fd, uint32_t nbytes, struct belief_cache *belief)
+{
+	uint8_t raw[sizeof(struct proto_view_leaf_grid) + 1u + PROTO_TEAM_NAME_MAX];
+	struct proto_view_leaf_grid grid;
+	char bad[PATH_MAX];
+	uint8_t name_len;
+	int rc;
+
+	if (nbytes < sizeof grid + 1u || nbytes > sizeof raw) {
+		if (discard_payload(fd, nbytes) != 0)
+			return -1;
+		return -1;
+	}
+	if (view_read(fd, raw, nbytes) != 0)
+		return -1;
+	memcpy(&grid, raw, sizeof grid);
+	name_len = raw[sizeof grid];
+	if ((uint32_t)sizeof grid + 1u + (uint32_t)name_len != nbytes)
+		return -1;
+	bad[0] = '\0';
+	rc = belief_cache_open_grid(belief, grid.leaves_wide, grid.side, grid.leaf_count,
+				    grid.reserved, grid.world_gen, raw + sizeof grid + 1u, name_len,
+				    bad, sizeof bad);
+	if (rc == -2) {
+		fprintf(stderr, "client: cannot read map cache %s\n", bad);
+		return -2;
+	}
+	if (rc == -3) {
+		fprintf(stderr, "belief map load failed\n");
+		return -2;
+	}
+	if (rc != 0)
+		return -1;
+	return 3;
+}
+
 static int take_frame(int fd, struct view_image *view, uint64_t account,
 		      char *hold, uint32_t *hold_n, struct proto_gm_reply *gm_out,
 		      struct belief_cache *belief, char *team_name)
@@ -2539,11 +2580,8 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 		return -1;
 	if (frame.type == (uint16_t)PROTO_VIEW_ACCOUNT)
 		return take_account(fd, frame.nbytes, belief, team_name);
-	if (frame.type == (uint16_t)PROTO_VIEW_LEAF_GRID) {
-		if (discard_payload(fd, frame.nbytes) != 0)
-			return -1;
-		return 3;
-	}
+	if (frame.type == (uint16_t)PROTO_VIEW_LEAF_GRID)
+		return take_leaf_grid(fd, frame.nbytes, belief);
 	if (frame.type == (uint16_t)PROTO_VIEW_MAP_DELTA)
 		return take_map_delta(fd, frame.nbytes, belief);
 	if (frame.type == PROTO_VIEW_RESULT && frame.nbytes == sizeof result) {
@@ -2696,20 +2734,18 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 }
 
 /* 0 the first snapshot is stored. -1 the view failed. -2 the
- * cache allocation failed, or the map cache file was rejected,
- * and the line is already on stderr.
+ * cache allocation failed, or a leaf file was rejected, and the
+ * line is already on stderr.
  * A clear team_map does not allocate a cache. A set flag allocates
- * the 800 square, loads store.str when that file exists, and stamps
- * the first observation. A missing file leaves the square empty.
- * team_name, when set, holds a team name from the account frame.
- * It is PROTO_TEAM_NAME_MAX + 1 bytes.
+ * the shell. The leaf directory is named by LEAF_GRID, which is
+ * loaded before the snapshot that follows it. A missing directory
+ * leaves every slot empty. team_name, when set, holds a team name
+ * from the account frame. It is PROTO_TEAM_NAME_MAX + 1 bytes.
  */
-static void release_cache(struct belief_cache *map, const char *path, int save)
+static void release_cache(struct belief_cache *map, int save)
 {
-	if (save && map != NULL && path != NULL && path[0] != '\0') {
-		if (belief_cache_save(map, path) != 0)
-			fprintf(stderr, "client: map cache %s was not written\n", path);
-	}
+	if (save && map != NULL)
+		(void)belief_cache_save(map);
 	belief_cache_free(map);
 }
 static int player_cell(const struct view_image *view, uint64_t account, int32_t *x, int32_t *y);
@@ -2717,7 +2753,7 @@ static int merge_belief(struct belief_cache *map, const struct view_image *live)
 
 static int read_opening(int fd, struct view_image *view, uint64_t account,
 			struct belief_cache **belief_out, char *team_name,
-			const char *cache_path)
+			const char *cache_root, const char *game)
 {
 	struct belief_cache *map = NULL;
 	int accepted = 0;
@@ -2730,24 +2766,24 @@ static int read_opening(int fd, struct view_image *view, uint64_t account,
 
 		if (got == 6)
 			continue;
+		if (got == -2) {
+			release_cache(map, 0);
+			return -2;
+		}
 		if (got == 5) {
-			int loaded;
-
 			if (map != NULL)
 				continue;
+			if (game == NULL || game[0] == '\0') {
+				fprintf(stderr, "client: cannot read map cache\n");
+				return -2;
+			}
 			map = belief_cache_new();
 			if (map == NULL) {
 				fprintf(stderr, "belief map load failed\n");
 				return -2;
 			}
-			if (cache_path == NULL || cache_path[0] == '\0') {
+			if (belief_cache_prepare(map, cache_root, game) != 0) {
 				fprintf(stderr, "client: cannot read map cache\n");
-				belief_cache_free(map);
-				return -2;
-			}
-			loaded = belief_cache_load(map, cache_path);
-			if (loaded < 0) {
-				fprintf(stderr, "client: cannot read map cache %s\n", cache_path);
 				belief_cache_free(map);
 				return -2;
 			}
@@ -2762,19 +2798,19 @@ static int read_opening(int fd, struct view_image *view, uint64_t account,
 			return 0;
 		}
 		if (got < 0 || got == 2) {
-			release_cache(map, cache_path, accepted);
+			release_cache(map, accepted);
 			return -1;
 		}
 		if (got == 1) {
 			if (merge_belief(map, view) < 0) {
 				fprintf(stderr, "belief map load failed\n");
-				release_cache(map, cache_path, accepted);
+				release_cache(map, accepted);
 				return -2;
 			}
 			if (belief_out != NULL)
 				*belief_out = map;
 			else
-				release_cache(map, cache_path, accepted);
+				release_cache(map, accepted);
 			return 0;
 		}
 	}
@@ -3847,7 +3883,6 @@ struct play_state {
 	uint16_t place_action;
 	uint64_t place_value;
 	struct belief_cache *belief;
-	const char *cache_path;
 	int map_open;
 	int32_t map_x;
 	int32_t map_y;
@@ -7465,7 +7500,7 @@ static void play_state_finish(struct play_state *st)
 		pthread_cond_destroy(&st->cv);
 	if (st->mu_ok)
 		pthread_mutex_destroy(&st->mu);
-	release_cache(st->belief, st->cache_path, 1);
+	release_cache(st->belief, 1);
 	st->belief = NULL;
 	free(st);
 }
@@ -7479,8 +7514,7 @@ static void play_state_finish(struct play_state *st)
 static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_unix,
 		const struct view_image *view, const char *username,
 		const char *display_name, const char *gamename,
-		struct belief_cache *belief, const char *team_name,
-		const char *cache_path)
+		struct belief_cache *belief, const char *team_name)
 {
 	const struct ruleset_client *rules;
 	struct play_state *st;
@@ -7500,7 +7534,7 @@ static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_un
 
 	rules = ruleset_for_id(view->ruleset_id);
 	if (rules == NULL || rules->draw == NULL || rules->map_key == NULL) {
-		release_cache(belief, cache_path, 1);
+		release_cache(belief, 1);
 		return -1;
 	}
 	if (!isatty(STDIN_FILENO)) {
@@ -7519,18 +7553,17 @@ static int play(int *fd_io, uint64_t account, uint16_t kind, uint64_t expires_un
 		}
 		if (text_rc == 0)
 			fflush(stdout);
-		release_cache(belief, cache_path, 1);
+		release_cache(belief, 1);
 		return text_rc;
 	}
 	st = calloc(1, sizeof *st);
 	if (st == NULL) {
-		release_cache(belief, cache_path, 1);
+		release_cache(belief, 1);
 		return -1;
 	}
 	st->wake_r = -1;
 	st->wake_w = -1;
 	st->belief = belief;
-	st->cache_path = cache_path;
 	st->fd = *fd_io;
 	st->fd_owner = fd_io;
 	st->account = account;
@@ -8229,17 +8262,12 @@ int main(int argc, char **argv)
 	{
 		struct belief_cache *belief = NULL;
 		char team_name[PROTO_TEAM_NAME_MAX + 1u];
-		char cache_path[PATH_MAX];
-		const char *cache_use = NULL;
 		int opened;
 
 		team_name[0] = '\0';
-		cache_path[0] = '\0';
-		if (shown_game[0] != '\0' &&
-		    map_cache_file(cache_path, sizeof cache_path, cache_root, shown_game) == 0)
-			cache_use = cache_path;
 		opened = read_opening(session.fd, &view, session.account_id, &belief,
-				      team_name, cache_use);
+				      team_name, cache_root,
+				      shown_game[0] != '\0' ? shown_game : NULL);
 
 		if (opened == -2) {
 			client_session_close(&session);
@@ -8253,7 +8281,7 @@ int main(int argc, char **argv)
 		}
 		if (play(&session.fd, session.account_id, session.kind, session.expires_unix,
 			 &view, shown_user, session.display_name, shown_game, belief,
-			 team_name, cache_use) != 0) {
+			 team_name) != 0) {
 			fprintf(stderr, "client: view failed\n");
 			client_session_close(&session);
 			return 1;

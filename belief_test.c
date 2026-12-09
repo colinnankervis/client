@@ -139,185 +139,629 @@ static uint32_t add_cargo_remove(uint8_t *payload, uint32_t at)
 	return at;
 }
 
-static int header_known(const char *path, uint32_t *known)
+struct __attribute__((packed)) synth_hdr {
+	char magic[4];
+	uint32_t index;
+	uint32_t side;
+	uint32_t leaves_wide;
+	uint32_t object_count;
+	uint64_t world_gen;
+};
+
+static int make_temp(char *dir, size_t n)
+{
+	if (n < 20)
+		return -1;
+	memcpy(dir, "/tmp/mapcacheXXXXXX", 20);
+	return mkdtemp(dir) == NULL ? -1 : 0;
+}
+
+static int open_named(struct belief_cache *map, const char *root, const char *store,
+		      uint16_t wide, uint16_t side, uint16_t count, uint64_t gen, char *bad,
+		      size_t bad_n)
+{
+	if (belief_cache_prepare(map, root, "alpha") != 0)
+		return -1;
+	return belief_cache_open_grid(map, wide, side, count, 0, gen, (const uint8_t *)store,
+				     (uint8_t)strlen(store), bad, bad_n);
+}
+
+static void leaf_file(char *dst, size_t cap, const char *root, const char *store, unsigned index)
+{
+	snprintf(dst, cap, "%s/alpha/map_cache/%s/leaf/%u.str", root, store, index);
+}
+
+static int read_at(const char *path, off_t at, void *dst, size_t n)
 {
 	int fd;
-	uint32_t value;
-	unsigned char magic[4];
 
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return -1;
-	if (read(fd, magic, 4) != 4 || memcmp(magic, "MC01", 4) != 0) {
-		close(fd);
-		return -1;
-	}
-	if (lseek(fd, 12, SEEK_SET) < 0 || read(fd, &value, sizeof value) != (ssize_t)sizeof value) {
+	if (lseek(fd, at, SEEK_SET) < 0 || read(fd, dst, n) != (ssize_t)n) {
 		close(fd);
 		return -1;
 	}
 	close(fd);
-	*known = value;
 	return 0;
 }
 
-static int file_name(const char *path, char *name, size_t n)
+static int ensure_dir(const char *path)
 {
-	off_t at = (off_t)36 + (off_t)800 * 800 * 24 + 44;
-	int fd;
-	ssize_t got;
+	if (mkdir(path, 0700) == 0 || errno == EEXIST)
+		return 0;
+	return -1;
+}
 
-	fd = open(path, O_RDONLY);
+static int ensure_leaf_dir(const char *root, const char *store)
+{
+	char path[4096];
+
+	snprintf(path, sizeof path, "%s/alpha", root);
+	if (ensure_dir(path) != 0)
+		return -1;
+	snprintf(path, sizeof path, "%s/alpha/map_cache", root);
+	if (ensure_dir(path) != 0)
+		return -1;
+	snprintf(path, sizeof path, "%s/alpha/map_cache/%s", root, store);
+	if (ensure_dir(path) != 0)
+		return -1;
+	snprintf(path, sizeof path, "%s/alpha/map_cache/%s/leaf", root, store);
+	return ensure_dir(path);
+}
+
+static int write_empty_leaf(const char *path, uint32_t index, uint32_t side, uint32_t wide,
+			    uint64_t gen, const char *magic)
+{
+	struct synth_hdr hdr;
+	int fd;
+	off_t n;
+
+	memset(&hdr, 0, sizeof hdr);
+	memcpy(hdr.magic, magic, 4);
+	hdr.index = index;
+	hdr.side = side;
+	hdr.leaves_wide = wide;
+	hdr.object_count = 0;
+	hdr.world_gen = gen;
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	if (fd < 0)
 		return -1;
-	if (lseek(fd, at, SEEK_SET) < 0) {
+	if (write(fd, &hdr, sizeof hdr) != (ssize_t)sizeof hdr) {
 		close(fd);
 		return -1;
 	}
-	got = read(fd, name, n);
+	n = (off_t)sizeof hdr + (off_t)side * (off_t)side * 24;
+	if (ftruncate(fd, n) != 0) {
+		close(fd);
+		return -1;
+	}
 	close(fd);
-	return got == (ssize_t)n ? 0 : -1;
+	return 0;
 }
 
-static void remove_cache(const char *root, const char *game)
+static void remove_tree(const char *root, const char *store)
 {
 	char path[4096];
+	unsigned i;
+	static const char *extra[] = { "03.str", "store.str", "1.str" };
 
-	if (map_cache_file(path, sizeof path, root, game) != 0)
-		return;
-	unlink(path);
-	memcpy(path + strlen(path), ".tmp", 5);
-	unlink(path);
-	if (map_cache_file(path, sizeof path, root, game) != 0)
-		return;
-	path[strlen(path) - strlen("/store.str")] = '\0';
+	for (i = 0; i < 16; i++) {
+		leaf_file(path, sizeof path, root, store, i);
+		unlink(path);
+		snprintf(path, sizeof path, "%s/alpha/map_cache/%s/leaf/%u.str.tmp", root, store, i);
+		unlink(path);
+	}
+	for (i = 0; i < 3; i++) {
+		snprintf(path, sizeof path, "%s/alpha/map_cache/%s/leaf/%s", root, store, extra[i]);
+		unlink(path);
+	}
+	snprintf(path, sizeof path, "%s/alpha/map_cache/%s/leaf", root, store);
 	rmdir(path);
-	path[strlen(path) - strlen("/store")] = '\0';
+	snprintf(path, sizeof path, "%s/alpha/map_cache/%s", root, store);
 	rmdir(path);
-	path[strlen(path) - strlen("/map_cache")] = '\0';
+	snprintf(path, sizeof path, "%s/alpha/map_cache", root);
+	rmdir(path);
+	snprintf(path, sizeof path, "%s/alpha", root);
 	rmdir(path);
 }
 
-static void test_map_cache(void)
+static void test_fields(void)
 {
+	struct belief_cache *map;
 	char dir[] = "/tmp/mapcacheXXXXXX";
+	const uint8_t name[] = { 'a', 'l', 'p', 'h', 'a' };
+	const uint8_t dotdot[] = { '.', '.' };
+
+	expect(belief_cache_prepare(NULL, ".", "alpha") == -1, "prepare NULL");
+	expect(belief_cache_open_grid(NULL, 4, 200, 16, 0, 9, name, 5, NULL, 0) == 0,
+	       "fields ok");
+	expect(belief_cache_open_grid(NULL, 4, 200, 16, 1, 9, name, 5, NULL, 0) == -1,
+	       "reserved");
+	expect(belief_cache_open_grid(NULL, 4, 200, 15, 0, 9, name, 5, NULL, 0) == -1,
+	       "leaf count");
+	expect(belief_cache_open_grid(NULL, 4, 0, 16, 0, 9, name, 5, NULL, 0) == -1, "side 0");
+	expect(belief_cache_open_grid(NULL, 4, 201, 16, 0, 9, name, 5, NULL, 0) == -1,
+	       "side above max");
+	expect(belief_cache_open_grid(NULL, 4, 200, 16, 0, 9, dotdot, 2, NULL, 0) == -1,
+	       "dotdot name");
+	expect(belief_cache_open_grid(NULL, 4, 200, 16, 0, 9, name, 0, NULL, 0) == -1,
+	       "empty name");
+	expect(belief_cache_open_grid(NULL, 17, 1, 289, 0, 1, name, 5, NULL, 0) == 0,
+	       "leaf count above 16");
+
+	map = belief_cache_new();
+	expect(map != NULL, "prepare cache");
+	expect(belief_cache_prepare(map, dir, "") == -1, "empty game");
+	expect(belief_cache_prepare(map, dir, "a/b") == -1, "slash game");
+	expect(belief_cache_prepare(map, dir, ".") == -1, "dot game");
+	expect(belief_cache_prepare(map, dir, "..") == -1, "dotdot game");
+	expect(belief_cache_prepare(map, NULL, "alpha") == 0, "NULL root");
+	belief_cache_free(map);
+
+	if (mkdtemp(dir) == NULL) {
+		expect(0, "fields temp");
+		return;
+	}
+	map = belief_cache_new();
+	expect(belief_cache_open_grid(map, 4, 200, 16, 0, 9, name, 5, NULL, 0) == -1,
+	       "grid before prepare");
+	belief_cache_free(map);
+	rmdir(dir);
+}
+
+static void test_round_trip(void)
+{
+	char dir[64];
 	char path[4096];
 	char bad[4096];
 	char name[4];
+	char chars[4];
+	uint8_t dim[4];
 	struct belief_cache *map;
 	struct belief_cache *fresh;
 	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
 	struct proto_map_object deer;
-	const char *names[1];
-	char chars[8];
-	uint8_t dim[8];
 	struct stat st;
-	uint32_t known = 99;
-	int fd;
+	const char *names[1];
+	uint64_t gen = 0;
+	uint32_t objects = 99;
+	ino_t ino;
 
-	if (mkdtemp(dir) == NULL) {
-		expect(0, "mkdtemp");
+	if (make_temp(dir, sizeof dir) != 0) {
+		expect(0, "round temp");
 		return;
 	}
-	expect(map_cache_file(path, sizeof path, NULL, "alpha") == 0 &&
-		       strcmp(path, "./alpha/map_cache/store/store.str") == 0,
-	       "default root");
-	expect(map_cache_file(path, sizeof path, dir, "") != 0, "empty game");
-	expect(map_cache_file(path, sizeof path, dir, "a/b") != 0, "slash game");
-	expect(map_cache_file(path, sizeof path, dir, "alpha") == 0, "cache path");
-
 	map = belief_cache_new();
-	expect(map != NULL, "empty cache");
-	expect(belief_cache_save(map, path) == 0, "save empty");
-	expect(header_known(path, &known) == 0 && known == 0, "empty known_gen");
-	expect(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600, "file mode");
-	path[strlen(path) - strlen("/store.str")] = '\0';
-	expect(stat(path, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700,
-	       "directory mode");
-	expect(map_cache_file(path, sizeof path, dir, "alpha") == 0, "path again");
-	fresh = belief_cache_new();
-	expect(fresh != NULL && belief_cache_load(fresh, path) == 0, "load empty");
-	expect(belief_cache_world_gen(fresh) == 0, "empty gen");
-	fill_window(cells, 0, 0, 0);
-	expect(belief_cache_merge(fresh, 0, 0, 0, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL) == 0,
-	       "first stamp after empty load");
-	expect(belief_cache_world_gen(fresh) == 0, "first stamp records generation 0");
-	belief_cache_free(fresh);
-	belief_cache_free(map);
-
-	map = belief_cache_new();
-	fill_window(cells, 406, 196, PROTO_TERRAIN_FOREST);
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "open grid");
+	fill_window(cells, 400, 200, PROTO_TERRAIN_FOREST);
 	memset(&deer, 0, sizeof deer);
 	deer.object_id = 40;
-	deer.x = 410;
-	deer.y = 200;
+	deer.x = 404;
+	deer.y = 204;
 	deer.designation_id = 51;
 	names[0] = "deer";
-	expect(belief_cache_merge(map, 406, 196, 9, cells, PROTO_VIEW6_CELLS, &deer, 1, names) == 0,
-	       "generation 9 stamp");
-	expect(belief_cache_save(map, path) == 0, "save generation 9");
-	expect(header_known(path, &known) == 0 && known == 1, "known generation");
-	expect(file_name(path, name, sizeof name) == 0 && memcmp(name, "deer", 4) == 0,
+	expect(belief_cache_merge(map, 400, 200, 9, cells, PROTO_VIEW6_CELLS, &deer, 1, names) == 0,
+	       "leaf 6 stamp");
+	expect(belief_cache_save(map) == 0, "save leaf 6");
+	leaf_file(path, sizeof path, dir, "alpha", 6);
+	expect(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600, "file mode");
+	ino = st.st_ino;
+	path[strlen(path) - strlen("/6.str")] = '\0';
+	expect(stat(path, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700,
+	       "directory mode");
+	leaf_file(path, sizeof path, dir, "alpha", 6);
+	expect(read_at(path, 20, &gen, sizeof gen) == 0 && gen == 9, "file generation");
+	expect(read_at(path, 16, &objects, sizeof objects) == 0 && objects == 1, "one object");
+	expect(read_at(path, (off_t)28 + (off_t)200 * 200 * 24 + 44, name, sizeof name) == 0 &&
+		       memcmp(name, "deer", 4) == 0,
 	       "stored name");
+
 	fresh = belief_cache_new();
-	expect(belief_cache_load(fresh, path) == 0, "load generation 9");
+	expect(open_named(fresh, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "reload");
 	expect(belief_cache_world_gen(fresh) == 9, "loaded generation");
-	expect(belief_cache_paint(fresh, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	expect(belief_cache_paint(fresh, 404, 204, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
 	       "loaded deer paint");
 	expect(chars[0] == 'd', "loaded deer");
-	expect(belief_cache_paint(fresh, 406, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	expect(belief_cache_paint(fresh, 400, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
 	       "loaded forest paint");
 	expect(chars[0] == ';', "loaded forest");
-	fill_window(cells, 406, 196, 0);
-	expect(belief_cache_merge(fresh, 406, 196, 0, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL) == 0,
-	       "generation 0 after load");
+	expect(belief_cache_save(fresh) == 0, "save a clean leaf");
+	expect(stat(path, &st) == 0 && st.st_ino == ino, "clean leaf is not rewritten");
+	fill_window(cells, 400, 200, 0);
+	expect(stamp(fresh, 400, 200, 0, cells, NULL) == 0, "generation 0 after load");
 	expect(belief_cache_world_gen(fresh) == 9, "generation 0 does not clear");
-	expect(belief_cache_paint(fresh, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	expect(belief_cache_save(fresh) == 0, "generation 0 saves nothing");
+	expect(stat(path, &st) == 0 && st.st_ino == ino, "generation 0 leaves the file");
+	expect(belief_cache_paint(fresh, 404, 204, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
 	       "deer after generation 0");
 	expect(chars[0] == 'd', "deer stays");
+	expect(stamp(fresh, 400, 200, 9, cells, NULL) == 0, "terrain 0 over forest");
+	expect(belief_cache_paint(fresh, 400, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "forest after terrain 0");
+	expect(chars[0] == ';', "terrain 0 keeps stored forest");
+	expect(belief_cache_paint(fresh, 404, 204, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "deer after terrain 0");
+	expect(chars[0] == 'd', "terrain 0 keeps the deer");
+	expect(belief_cache_save(fresh) == 0, "skipped terrain 0 saves nothing");
+	expect(stat(path, &st) == 0 && st.st_ino == ino, "skipped terrain 0 is not rewritten");
 	belief_cache_free(fresh);
 	belief_cache_free(map);
-
-	fd = open(path, O_WRONLY | O_APPEND);
-	expect(fd >= 0 && write(fd, "x", 1) == 1, "append byte");
-	if (fd >= 0)
-		close(fd);
-	fresh = belief_cache_new();
-	expect(belief_cache_load(fresh, path) == -1, "trailing byte");
-	belief_cache_free(fresh);
-
-	snprintf(bad, sizeof bad, "%s/missing", dir);
-	fresh = belief_cache_new();
-	expect(belief_cache_load(fresh, bad) == 1, "missing file");
-	snprintf(bad, sizeof bad, "%s/short", dir);
-	fd = open(bad, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	expect(fd >= 0 && write(fd, "XXXX", 4) == 4, "short file");
-	if (fd >= 0)
-		close(fd);
-	expect(belief_cache_load(fresh, bad) == -1, "short file rejected");
-	snprintf(bad, sizeof bad, "%s/bad", dir);
-	fd = open(bad, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	expect(fd >= 0 && write(fd, "XXXX", 4) == 4, "bad magic file");
-	if (fd >= 0) {
-		char pad[32];
-
-		memset(pad, 'X', sizeof pad);
-		expect(write(fd, pad, sizeof pad) == (ssize_t)sizeof pad, "bad magic pad");
-		close(fd);
-	}
-	expect(belief_cache_load(fresh, bad) == -1, "bad magic");
-	belief_cache_free(fresh);
-
-	snprintf(bad, sizeof bad, "%s/short", dir);
-	unlink(bad);
-	snprintf(bad, sizeof bad, "%s/bad", dir);
-	unlink(bad);
-	remove_cache(dir, "alpha");
+	remove_tree(dir, "alpha");
 	rmdir(dir);
+}
+
+static void test_no_file(void)
+{
+	char dir[64];
+	char path[4096];
+	char bad[64];
+	char chars[4];
+	uint8_t dim[4];
+	struct belief_cache *map;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	int32_t vx = 10;
+	int32_t vy = 10;
+	struct stat st;
+
+	if (make_temp(dir, sizeof dir) != 0) {
+		expect(0, "empty temp");
+		return;
+	}
+	map = belief_cache_new();
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "empty grid");
+	fill_window(cells, 0, 0, 0);
+	cells[0].watermark = 4;
+	expect(stamp(map, 0, 0, 9, cells, NULL) == 0, "terrain 0 window");
+	expect(belief_cache_watermark(map) == 0, "terrain 0 allocates nothing");
+	expect(belief_cache_paint(map, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "missing leaf paint");
+	expect(chars[0] == ' ', "missing leaf is a space");
+	expect(belief_cache_nudge(map, 6, 4, -1000, 0, &vx, &vy) == 1, "scroll");
+	expect(belief_cache_save(map) == 0, "save allocates nothing");
+	snprintf(path, sizeof path, "%s/alpha/map_cache/alpha/leaf", dir);
+	expect(stat(path, &st) != 0 && errno == ENOENT, "no leaf directory");
+	belief_cache_free(map);
+	remove_tree(dir, "alpha");
+	rmdir(dir);
+}
+
+static void test_four_leaves(void)
+{
+	char dir[64];
+	char path[4096];
+	char bad[64];
+	char chars[4];
+	uint8_t dim[4];
+	struct belief_cache *map;
+	struct belief_cache *fresh;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct stat st;
+	unsigned i;
+	static const unsigned want[] = { 0, 3, 12, 15 };
+	static const unsigned skip[] = { 1, 6 };
+
+	if (make_temp(dir, sizeof dir) != 0) {
+		expect(0, "wrap temp");
+		return;
+	}
+	map = belief_cache_new();
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "wrap grid");
+	fill_window(cells, -4, -4, PROTO_TERRAIN_WATER);
+	expect(stamp(map, -4, -4, 9, cells, NULL) == 0, "wrap stamp");
+	expect(belief_cache_save(map) == 0, "save four leaves");
+	for (i = 0; i < 4; i++) {
+		leaf_file(path, sizeof path, dir, "alpha", want[i]);
+		expect(stat(path, &st) == 0, "wrapped leaf file");
+	}
+	for (i = 0; i < 2; i++) {
+		leaf_file(path, sizeof path, dir, "alpha", skip[i]);
+		expect(stat(path, &st) != 0 && errno == ENOENT, "untouched leaf");
+	}
+	fresh = belief_cache_new();
+	expect(open_named(fresh, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "reload wrap");
+	expect(belief_cache_paint(fresh, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == '~',
+	       "leaf 0");
+	expect(belief_cache_paint(fresh, 799, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == '~',
+	       "leaf 3");
+	expect(belief_cache_paint(fresh, 0, 799, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == '~',
+	       "leaf 12");
+	expect(belief_cache_paint(fresh, 799, 799, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == '~',
+	       "leaf 15");
+	belief_cache_free(fresh);
+	belief_cache_free(map);
+	remove_tree(dir, "alpha");
+	rmdir(dir);
+}
+
+static void test_generation_change(void)
+{
+	char dir[64];
+	char path[4096];
+	char bad[64];
+	char chars[4];
+	uint8_t dim[4];
+	struct belief_cache *map;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct stat st;
+	uint16_t side = 0;
+	uint16_t wide = 0;
+	uint64_t gen = 0;
+	ino_t ino;
+
+	if (make_temp(dir, sizeof dir) != 0) {
+		expect(0, "gen temp");
+		return;
+	}
+	map = belief_cache_new();
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "gen grid");
+	fill_window(cells, 400, 200, PROTO_TERRAIN_FOREST);
+	expect(stamp(map, 400, 200, 9, cells, NULL) == 0, "stamp leaf 6");
+	expect(belief_cache_save(map) == 0, "save generation 9");
+	leaf_file(path, sizeof path, dir, "alpha", 6);
+	expect(stat(path, &st) == 0, "leaf 6 exists");
+	ino = st.st_ino;
+	expect(read_at(path, 20, &gen, sizeof gen) == 0 && gen == 9, "leaf 6 generation 9");
+	fill_window(cells, 0, 0, PROTO_TERRAIN_PLAINS);
+	expect(stamp(map, 0, 0, 11, cells, NULL) == 0, "new generation");
+	expect(belief_cache_world_gen(map) == 11, "generation replaced");
+	expect(belief_cache_width(map) == 800 && belief_cache_height(map) == 800, "shape stays");
+	belief_cache_axes(map, &side, &wide);
+	expect(side == 200 && wide == 4, "axes stay");
+	expect(belief_cache_paint(map, 400, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == ' ',
+	       "old leaf freed");
+	expect(belief_cache_paint(map, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == ',',
+	       "new window stored");
+	expect(belief_cache_save(map) == 0, "save generation 11");
+	expect(stat(path, &st) == 0 && st.st_ino == ino, "old leaf file stays");
+	expect(read_at(path, 20, &gen, sizeof gen) == 0 && gen == 9, "old file keeps generation 9");
+	leaf_file(path, sizeof path, dir, "alpha", 0);
+	expect(read_at(path, 20, &gen, sizeof gen) == 0 && gen == 11, "new leaf generation");
+	belief_cache_free(map);
+	remove_tree(dir, "alpha");
+	rmdir(dir);
+}
+
+static void test_unlink_blank(void)
+{
+	char dir[64];
+	char path[4096];
+	char bad[64];
+	char chars[4];
+	uint8_t dim[4];
+	struct belief_cache *map;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct proto_map_object deer;
+	struct stat st;
+
+	if (make_temp(dir, sizeof dir) != 0) {
+		expect(0, "unlink temp");
+		return;
+	}
+	map = belief_cache_new();
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "unlink grid");
+	fill_window(cells, 0, 0, 0);
+	memset(&deer, 0, sizeof deer);
+	deer.object_id = 40;
+	deer.x = 4;
+	deer.y = 4;
+	deer.designation_id = 51;
+	expect(stamp(map, 0, 0, 9, cells, &deer) == 0, "object on terrain 0");
+	expect(belief_cache_paint(map, 4, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == 'd',
+	       "object stored");
+	expect(belief_cache_save(map) == 0, "save object leaf");
+	leaf_file(path, sizeof path, dir, "alpha", 0);
+	expect(stat(path, &st) == 0, "object file");
+	expect(stamp(map, 0, 0, 9, cells, NULL) == 0, "drop the object");
+	expect(belief_cache_paint(map, 4, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == ' ',
+	       "blank leaf dropped");
+	expect(belief_cache_save(map) == 0, "unlink blank leaf");
+	expect(stat(path, &st) != 0 && errno == ENOENT, "same-generation file unlinked");
+	belief_cache_free(map);
+	remove_tree(dir, "alpha");
+	rmdir(dir);
+}
+
+static void test_other_generation(void)
+{
+	char dir[64];
+	char path[4096];
+	char bad[64];
+	char chars[4];
+	uint8_t dim[4];
+	struct belief_cache *map;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct stat before;
+	struct stat after;
+	uint64_t gen = 0;
+	int fd;
+
+	if (make_temp(dir, sizeof dir) != 0) {
+		expect(0, "other temp");
+		return;
+	}
+	expect(ensure_leaf_dir(dir, "alpha") == 0, "other directory");
+	leaf_file(path, sizeof path, dir, "alpha", 6);
+	expect(write_empty_leaf(path, 6, 200, 4, 3, "MC02") == 0, "other generation file");
+	expect(stat(path, &before) == 0, "other file size");
+	snprintf(path, sizeof path, "%s/alpha/map_cache/alpha/leaf/03.str", dir);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	expect(fd >= 0 && write(fd, "nope", 4) == 4, "03.str");
+	if (fd >= 0)
+		close(fd);
+	snprintf(path, sizeof path, "%s/alpha/map_cache/alpha/leaf/store.str", dir);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	expect(fd >= 0 && write(fd, "nope", 4) == 4, "store.str");
+	if (fd >= 0)
+		close(fd);
+
+	map = belief_cache_new();
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0,
+	       "skip other generation");
+	expect(belief_cache_paint(map, 400, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == ' ',
+	       "skipped leaf is empty");
+	fill_window(cells, 0, 0, PROTO_TERRAIN_PLAINS);
+	expect(stamp(map, 0, 0, 9, cells, NULL) == 0, "stamp leaf 0");
+	expect(belief_cache_save(map) == 0, "save beside the old file");
+	leaf_file(path, sizeof path, dir, "alpha", 6);
+	expect(stat(path, &after) == 0 && after.st_ino == before.st_ino &&
+		       after.st_size == before.st_size,
+	       "other generation stays");
+	expect(read_at(path, 20, &gen, sizeof gen) == 0 && gen == 3, "other generation bytes");
+	snprintf(path, sizeof path, "%s/alpha/map_cache/alpha/leaf/03.str", dir);
+	expect(stat(path, &after) == 0, "03.str ignored");
+	snprintf(path, sizeof path, "%s/alpha/map_cache/alpha/leaf/store.str", dir);
+	expect(stat(path, &after) == 0, "store.str ignored");
+	belief_cache_free(map);
+	remove_tree(dir, "alpha");
+	rmdir(dir);
+}
+
+static void test_bad_file(const char *what, int kind)
+{
+	char dir[64];
+	char path[4096];
+	char bad[4096];
+	char magic[4];
+	struct belief_cache *map;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct stat before;
+	struct stat after;
+	ino_t good_ino = 0;
+	int fd;
+
+	if (make_temp(dir, sizeof dir) != 0) {
+		expect(0, "bad temp");
+		return;
+	}
+	map = belief_cache_new();
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "bad grid");
+	fill_window(cells, 0, 0, PROTO_TERRAIN_PLAINS);
+	expect(stamp(map, 0, 0, 9, cells, NULL) == 0, "stamp before a bad file");
+	expect(belief_cache_save(map) == 0, "save before a bad file");
+	belief_cache_free(map);
+	leaf_file(path, sizeof path, dir, "alpha", 0);
+	expect(stat(path, &before) == 0, "good leaf before");
+	good_ino = before.st_ino;
+
+	if (kind == 0) {
+		leaf_file(path, sizeof path, dir, "alpha", 1);
+		expect(write_empty_leaf(path, 1, 200, 4, 9, "XXXX") == 0, "wrong magic");
+	} else if (kind == 1) {
+		leaf_file(path, sizeof path, dir, "alpha", 1);
+		fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		expect(fd >= 0 && write(fd, "XXXX", 4) == 4, "short file");
+		if (fd >= 0)
+			close(fd);
+	} else {
+		leaf_file(path, sizeof path, dir, "alpha", 0);
+		fd = open(path, O_WRONLY | O_APPEND);
+		expect(fd >= 0 && write(fd, "x", 1) == 1, "trailing byte");
+		if (fd >= 0)
+			close(fd);
+		expect(stat(path, &before) == 0, "size after the extra byte");
+	}
+	expect(stat(path, &before) == 0, "bad file before load");
+
+	map = belief_cache_new();
+	bad[0] = '\0';
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == -2, what);
+	expect(strstr(bad, strrchr(path, '/') != NULL ? strrchr(path, '/') + 1 : path) != NULL,
+	       "bad path names the leaf");
+	expect(belief_cache_save(map) == 0, "failed load writes nothing");
+	expect(stat(path, &after) == 0 && after.st_ino == before.st_ino &&
+		       after.st_size == before.st_size,
+	       "bad file unchanged");
+	if (kind == 0) {
+		expect(read_at(path, 0, magic, sizeof magic) == 0 && memcmp(magic, "XXXX", 4) == 0,
+		       "magic stays");
+	}
+	leaf_file(path, sizeof path, dir, "alpha", 0);
+	expect(stat(path, &after) == 0 && after.st_ino == good_ino, "good leaf is not rewritten");
+	belief_cache_free(map);
+	remove_tree(dir, "alpha");
+	rmdir(dir);
+}
+
+static void test_second_grid(void)
+{
+	char dir[64];
+	char bad[64];
+	char chars[4];
+	uint8_t dim[4];
+	struct belief_cache *map;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	uint16_t side = 0;
+	uint16_t wide = 0;
+	const uint8_t name[] = { 'a', 'l', 'p', 'h', 'a' };
+	const uint8_t other[] = { 'b', 'e', 't', 'a' };
+
+	if (make_temp(dir, sizeof dir) != 0) {
+		expect(0, "second temp");
+		return;
+	}
+	map = belief_cache_new();
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "first grid");
+	fill_window(cells, 0, 0, PROTO_TERRAIN_PLAINS);
+	expect(stamp(map, 0, 0, 9, cells, NULL) == 0, "first stamp");
+	expect(belief_cache_open_grid(map, 4, 200, 16, 1, 9, name, 5, bad, sizeof bad) == -1,
+	       "bad second grid");
+	expect(belief_cache_open_grid(map, 2, 100, 4, 0, 3, other, 4, bad, sizeof bad) == -1,
+	       "second grid");
+	expect(belief_cache_world_gen(map) == 9, "first generation stays");
+	expect(belief_cache_width(map) == 800, "first width stays");
+	belief_cache_axes(map, &side, &wide);
+	expect(side == 200 && wide == 4, "first axes stay");
+	expect(belief_cache_paint(map, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == ',',
+	       "first grid stays");
+	belief_cache_free(map);
+
+	map = belief_cache_new();
+	expect(open_named(map, dir, "wide", 2, 100, 4, 3, bad, sizeof bad) == 0, "small grid");
+	expect(belief_cache_width(map) == 200 && belief_cache_height(map) == 200, "width 200");
+	belief_cache_axes(map, &side, &wide);
+	expect(side == 100 && wide == 2, "frame axes");
+	expect(belief_cache_world_gen(map) == 3, "small generation");
+	fill_window(cells, 0, 0, PROTO_TERRAIN_PLAINS);
+	expect(stamp(map, 0, 0, 3, cells, NULL) == 0, "small stamp");
+	expect(belief_cache_paint(map, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == ',',
+	       "small paint");
+	belief_cache_free(map);
+	remove_tree(dir, "alpha");
+	remove_tree(dir, "wide");
+	rmdir(dir);
+}
+
+static void test_map_cache(void)
+{
+	test_fields();
+	test_round_trip();
+	test_no_file();
+	test_four_leaves();
+	test_generation_change();
+	test_unlink_blank();
+	test_other_generation();
+	test_bad_file("wrong magic", 0);
+	test_bad_file("short file", 1);
+	test_bad_file("trailing byte", 2);
+	test_second_grid();
 }
 
 int main(void)
 {
+	char dir[] = "/tmp/beliefmainXXXXXX";
+	char bad[64];
 	struct belief_cache *map;
 	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
 	struct proto_map_object body;
@@ -365,15 +809,32 @@ int main(void)
 	expect(belief_cardinal(step, 4, 399, 200, -1, 0, 200, 4, &dest_x, &dest_y) == 0,
 	       "terrain 0 is not a step");
 
+	if (mkdtemp(dir) == NULL) {
+		expect(0, "main temp");
+		return 1;
+	}
 	map = belief_cache_new();
 	expect(map != NULL, "allocate");
-	expect(belief_cache_ready(map), "ready at create");
+	expect(!belief_cache_ready(map), "not ready at create");
+	expect(belief_cache_width(map) == 0 && belief_cache_height(map) == 0, "no square yet");
+	expect(belief_cache_world_gen(map) == 0, "gen unknown is 0");
+	belief_cache_axes(map, &side, &wide);
+	expect(side == 200 && wide == 4, "axes before a grid");
+	expect(belief_cache_paint(map, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == -1,
+	       "paint before the grid");
+	expect(belief_cache_merge(map, 0, 0, 9, NULL, 0, NULL, 0, NULL) == 0, "merge before the grid");
+	expect(belief_cache_delta(map, NULL, 0) == 0, "delta before the grid");
+	expect(open_named(map, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0, "open grid");
+	expect(belief_cache_ready(map), "ready after the grid");
 	expect(belief_cache_width(map) == BELIEF_WORLD_SIDE &&
 		       belief_cache_height(map) == BELIEF_WORLD_SIDE,
 	       "800 square");
-	expect(belief_cache_world_gen(map) == 0, "gen unknown is 0");
+	expect(belief_cache_world_gen(map) == 9, "grid generation");
 	belief_cache_axes(map, &side, &wide);
-	expect(side == 200 && wide == 4, "cache axes");
+	expect(side == 200 && wide == 4, "grid axes");
+	expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+	       "missing leaf paint");
+	expect(chars[0] == ' ', "missing leaf is a space");
 
 	fill_window(cells, 406, spawn_y, PROTO_TERRAIN_FOREST);
 	expect(stamp(map, 406, spawn_y, 7, cells, NULL) == 0, "east stamp");
@@ -658,20 +1119,22 @@ int main(void)
 
 		fresh = belief_cache_new();
 		expect(fresh != NULL, "fresh cache");
+		expect(open_named(fresh, dir, "alpha", 4, 200, 16, 9, bad, sizeof bad) == 0,
+		       "fresh grid");
 		fill_window(blank, 0, 0, 0);
 		blank[0].watermark = 4;
-		expect(stamp(fresh, 0, 0, 0, blank, NULL) == 0, "first zero stamp");
-		expect(belief_cache_world_gen(fresh) == 0, "first gen is 0");
-		expect(belief_cache_watermark(fresh) == 4, "terrain 0 was stored");
+		expect(stamp(fresh, 0, 0, 9, blank, NULL) == 0, "terrain 0 stamp");
+		expect(belief_cache_world_gen(fresh) == 9, "generation stays 9");
+		expect(belief_cache_watermark(fresh) == 0, "terrain 0 allocates nothing");
 		expect(belief_cache_paint(fresh, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
 		       "zero paint");
-		expect(chars[0] == ' ', "stored terrain 0 draws a space");
+		expect(chars[0] == ' ', "missing terrain 0 draws a space");
 		fill_window(blank, 0, 0, PROTO_TERRAIN_PLAINS);
-		expect(stamp(fresh, 0, 0, 0, blank, NULL) == 0, "gen 0 stamps plains over empty");
-		expect(belief_cache_world_gen(fresh) == 0, "gen stays 0");
+		expect(stamp(fresh, 0, 0, 9, blank, NULL) == 0, "plains over an empty leaf");
+		expect(belief_cache_world_gen(fresh) == 9, "gen stays 9");
 		expect(belief_cache_paint(fresh, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
 		       "plains over empty paint");
-		expect(chars[0] == ',', "empty terrain 0 accepts a later stamp");
+		expect(chars[0] == ',', "an empty leaf accepts a later stamp");
 		belief_cache_free(fresh);
 	}
 
@@ -789,6 +1252,7 @@ int main(void)
 	}
 
 	belief_cache_free(map);
+	rmdir(dir);
 	test_map_cache();
 	if (failed)
 		return 1;

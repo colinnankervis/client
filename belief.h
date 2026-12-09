@@ -1,12 +1,13 @@
-/* In-memory belief map. One 800 by 800 world cache.
- * belief_cache_load and belief_cache_save are the map cache file
- * <root>/<game>/map_cache/store/store.str. docs/architecture/ruleset6.md
+/* In-memory belief map. One slot per scaffold leaf.
+ * Files are <root>/<game>/map_cache/<store>/leaf/<n>.str.
+ * docs/architecture/ruleset6.md
  */
 #ifndef CLIENT_BELIEF_H
 #define CLIENT_BELIEF_H
 
 #include "view/view.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define BELIEF_LEAF_SIDE 200u
@@ -18,22 +19,30 @@ struct belief_cache;
 struct belief_cache *belief_cache_new(void);
 void belief_cache_free(struct belief_cache *map);
 
-/* <root>/<game>/map_cache/store/store.str. A NULL or empty root is ".".
- * 0 the path fits. -1 game is empty, contains '/', or the path does not fit.
+/* Store the cache root and the game name. A NULL or empty root is ".".
+ * 0 stored. -1 game is empty, ".", "..", contains '/', or does not fit.
  */
-int map_cache_file(char *dst, size_t cap, const char *root, const char *game);
+int belief_cache_prepare(struct belief_cache *map, const char *root, const char *game);
 
-/* 0 the file replaced the square and known_gen came from the file.
- * 1 the file is missing. -1 the path is unusable or the file is present
- * and rejected. A rejected load leaves the square empty.
+/* Apply one grid and load the leaf directory.
+ * map NULL checks the fields only and opens nothing.
+ * 0 the grid is stored, or the fields are usable when map is NULL.
+ * -1 the fields are bad, the cache was not prepared, or this cache
+ *    already has a grid. An existing grid is left in place.
+ * -2 a leaf file is unusable. bad_path receives that path.
+ * -3 the slot table could not be allocated.
+ * A missing leaf directory is an empty grid. ready does not require a leaf.
  */
-int belief_cache_load(struct belief_cache *map, const char *path);
+int belief_cache_open_grid(struct belief_cache *map, uint16_t leaves_wide, uint16_t side,
+			   uint16_t leaf_count, uint16_t reserved, uint64_t world_gen,
+			   const uint8_t *name, uint8_t name_len, char *bad_path, size_t bad_cap);
 
-/* Write the square to a temporary file, fsync it, and rename it onto path.
- * Creates missing parent directories mode 0700. The file is mode 0600.
- * 0 written. -1 not written. An existing file stays when the rename does not run.
+/* Write dirty leaves, then unlink same-generation drops.
+ * Prints client: map cache <path> was not written and leaves the
+ * previous file. 0 written, or there was nothing to write.
+ * -1 a write or unlink failed. No grid writes nothing.
  */
-int belief_cache_save(const struct belief_cache *map, const char *path);
+int belief_cache_save(struct belief_cache *map);
 
 int belief_cache_ready(const struct belief_cache *map);
 uint32_t belief_cache_width(const struct belief_cache *map);
@@ -42,42 +51,42 @@ uint64_t belief_cache_world_gen(const struct belief_cache *map);
 uint64_t belief_cache_watermark(const struct belief_cache *map);
 
 /* Copy one ruleset-6 viewport by world coordinate. Coordinates wrap
- * into 0..799. The first stamp records world_gen, and 0 is a valid
- * generation. Once a non-zero generation is known, world_gen 0
- * returns without clearing or writing. A different non-zero
- * generation clears the cache and stamps this window. Terrain 0
- * does not replace a stored non-zero terrain or drop its objects.
- * An empty cell may be stored as terrain 0. Cells outside the
- * window stay. Names may be NULL.
- * 0 the window was stored, or a generation-0 window was ignored.
- * -1 map is NULL, or cells are missing.
+ * into the grid. Before a grid this returns 0 and writes nothing.
+ * The grid's generation is already known. Once that generation is
+ * non-zero, world_gen 0 returns without clearing or writing. A
+ * different non-zero generation frees every leaf, keeps the shape,
+ * and stamps this window. A leaf is allocated only when the piece
+ * has non-zero terrain or an object. Terrain 0 does not replace a
+ * stored non-zero terrain or drop objects on that cell. A leaf that
+ * is left with only terrain 0 and no objects is dropped.
+ * 0 the window was stored, ignored, or there is no grid yet.
+ * -1 map is NULL, cells are missing, or a leaf could not be allocated.
  */
 int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origin_y,
 		       uint64_t world_gen, const struct proto_map6_cell *cells,
 		       uint32_t ncells, const struct proto_map_object *objs, uint32_t nobjs,
 		       const char *const *names);
 
-/* Apply one MAP_DELTA. Coordinates wrap into 0..799. The first
- * stamp records world_gen, and 0 is a valid generation. Once a
- * non-zero generation is known, world_gen 0 returns without
- * clearing or writing. A different non-zero generation clears the
- * cache and applies these ops. Terrain 0 does not replace a stored
- * non-zero terrain or drop its objects. A cell replace drops
- * objects on that cell that this payload has not replaced.
- * 0 applied, or a generation-0 window was ignored.
+/* Apply one MAP_DELTA. Before a grid this returns 0 and writes nothing.
+ * Generation and terrain rules match belief_cache_merge. A cell replace
+ * drops objects on that cell that this payload has not replaced, except
+ * on a skipped terrain-0 cell. Cargo ops are checked and ignored.
+ * 0 applied, ignored, or there is no grid yet.
  * -1 the payload is unusable.
  */
 int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t nbytes);
 
-/* The rectangle is the smaller of the map and the terminal. */
+/* The rectangle is the smaller of the map and the terminal.
+ * Before a grid the span is zero.
+ */
 void belief_cache_span(const struct belief_cache *map, uint32_t term_cols, uint32_t term_rows,
 		       uint32_t *view_w, uint32_t *view_h);
 
 /* view_x and view_y are the world cell at the left column and the
  * bottom row. The player is placed on the center cell when
  * have_player is set. Otherwise the window opens on seen terrain
- * and objects. The origin then wraps into the square, so a window
- * may draw 799 beside 0. An empty map stays at (0, 0).
+ * and objects. The origin then wraps into the grid. An empty map
+ * stays at (0, 0).
  */
 void belief_cache_home(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 		       int have_player, int32_t player_x, int32_t player_y, int32_t *view_x,
@@ -91,24 +100,24 @@ void belief_cache_place(int32_t player_x, int32_t player_y, uint32_t view_w, uin
 			uint32_t player_col, uint32_t player_row, int32_t *view_x,
 			int32_t *view_y);
 
-/* Fold the origin into 0..width-1 and 0..height-1. The window may
- * cross an edge. An unusable size stays at (0, 0).
+/* Fold the origin into the grid. The window may cross an edge.
+ * An unusable size stays at (0, 0).
  */
 void belief_cache_clamp(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 			int32_t *view_x, int32_t *view_y);
 
-/* Scroll by one step and wrap the origin the same way. 1 when the
- * origin moved.
+/* Scroll by one step and wrap the origin the same way. Scrolling
+ * does not allocate a leaf. 1 when the origin moved.
  */
 int belief_cache_nudge(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 		       int dx, int dy, int32_t *view_x, int32_t *view_y);
 
 /* Row 0 is the top of the screen, which is the highest world y.
  * dim is 0 inside the live 9x9 and 1 for every other drawn cell.
- * The view origin may sit outside 0..799. Each sample wraps into
- * that square, so 799 is drawn beside 0. Terrain 0 with no object
- * is a space. chars and dim are view_h by view_w. A player glyph
- * replaces the wrapped world cell.
+ * Each sample wraps into the grid. A missing leaf is a space.
+ * Terrain 0 with no object is a space. chars and dim are view_h
+ * by view_w. A player glyph replaces the wrapped world cell.
+ * -1 when the cache has no grid.
  */
 int belief_cache_paint(const struct belief_cache *map, int32_t view_x, int32_t view_y,
 		       uint32_t view_w, uint32_t view_h, int have_live, int32_t live_x,
@@ -117,7 +126,9 @@ int belief_cache_paint(const struct belief_cache *map, int32_t view_x, int32_t v
 
 char belief_player_glyph(uint64_t object_id);
 
-/* side 200 and width 4. map may be NULL. */
+/* Before a grid, side 200 and width 4. After a grid, the frame's
+ * side and leaves_wide. map may be NULL.
+ */
 void belief_cache_axes(const struct belief_cache *map, uint16_t *side, uint16_t *wide);
 
 /* Coast, plains, and forest. */
