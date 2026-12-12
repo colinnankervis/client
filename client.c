@@ -14,10 +14,13 @@
  * is full intensity, and the movement affordances sit on the left. Key characters come from the config file. The sample
  * binds w a s d h f b, and q quits. f attacks. k, x, and i are edit keys.
  * i scans the cursor cell. g picks up and o drops. p pauses and
- * u unpauses when the server offers them. Create and terrain are
- * not keys. A game master types create or terrain and a number
- * on the : line. Enter opens the cursor on the player. Enter
- * again sends that cell.
+ * u unpauses when the server offers them. Create, spawn, and terrain
+ * are not keys. A game master types the verb and a number on the
+ * : line. Two tokens open the cursor on the player, and Enter sends
+ * that cell. Four tokens send the two world coordinates and do not
+ * open the cursor. Kick, destroy, death, and scan are one token
+ * for the cursor, or the verb and two world coordinates. Birth is
+ * a caste token and a designation, with the same optional pair.
  * F1 sets the trace mode and F2 sets the trace target.
  * Pause and unpause stay in the Affordances pane unless the snapshot
  * sets PROTO_VIEW_PAUSE_GM, which puts them on the game-master list.
@@ -39,9 +42,10 @@
  * this account's object when agent_mark is 1.
  * A bind is one byte or a word: UP, DOWN, LEFT, RIGHT, ENTER, or
  * F1 through F12. The highlight comes up after a command that
- * needs a cell, and it starts on the player. Create and terrain
- * do that after the GM line. Trace mode and trace target collect
- * digits and leave the highlight down.
+ * needs a cell, and it starts on the player. A colon line with
+ * no coordinates does that. A colon line that names a world cell
+ * sends that cell and leaves the highlight down. Trace mode and
+ * trace target collect digits and leave the highlight down.
  * An id with no linked
  * presentation
  * fails the view. The account frame before that snapshot
@@ -1702,14 +1706,37 @@ static void push_result(struct view_image *view, const struct view_result *kept)
 	view->results[view->result_count++] = *kept;
 }
 
+/* Last two resume-token bytes, little-endian. Birth stores the
+ * designation there. Length 2 is only the designation.
+ */
+static int result_birth_type(const struct proto_view_result *row, uint16_t *kind)
+{
+	uint16_t n;
+	unsigned lo;
+	unsigned hi;
+
+	if (row->token_len < 2 || row->token_len > PROTO_RESUME_TOKEN_MAX)
+		return 0;
+	n = row->token_len;
+	lo = row->resume_token[n - 2u];
+	hi = row->resume_token[n - 1u];
+	*kind = (uint16_t)(lo | (hi << 8));
+	return *kind != 0;
+}
+
 static void note_result(struct view_image *view, const struct proto_view_result *row)
 {
 	struct view_result kept;
+	uint16_t birth_type = 0;
 
 	memset(&kept, 0, sizeof kept);
 	kept.action_id = row->action_id;
 	kept.result_code = row->result_code;
 	kept.detail = row->detail;
+	kept.target_id = row->target_id;
+	if (row->action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT &&
+	    result_birth_type(row, &birth_type))
+		kept.birth_type = birth_type;
 	push_result(view, &kept);
 }
 
@@ -3994,6 +4021,8 @@ static const char *action_label(uint16_t id, char *tmp, size_t n)
 		return "spawn";
 	if (id == PROTO_ACTION_MODIFY_TERRAIN)
 		return "terrain";
+	if (id == PROTO_ACTION_SPAWNUNIT)
+		return "birth";
 	if (id == PROTO_ACTION_PICKUP)
 		return "pickup";
 	if (id == PROTO_ACTION_DROP)
@@ -4025,6 +4054,19 @@ static const char *result_label(uint16_t code)
 	if (code == PROTO_RESULT_NOT_AFFORDED)
 		return "not afforded";
 	return NULL;
+}
+
+/* A success id is the minted object, the body that died, or the
+ * account already stored for kick and destroy. Create and spawn
+ * print the kind in front of that id. Birth prints the designation,
+ * then the caste, then the id. Other verbs keep a target on the
+ * row and do not print it. A refusal prints no number.
+ */
+static int result_names_body(uint16_t id)
+{
+	return id == (uint16_t)PROTO_ACTION_CREATE || id == (uint16_t)PROTO_ACTION_SPAWN ||
+	       id == (uint16_t)PROTO_ACTION_SPAWNUNIT || id == (uint16_t)PROTO_ACTION_DEATH ||
+	       id == (uint16_t)PROTO_ACTION_KICK || id == (uint16_t)PROTO_ACTION_DESTROY;
 }
 
 static void format_result(char *dst, size_t cap, const struct view_result *row)
@@ -4069,8 +4111,26 @@ static void format_result(char *dst, size_t cap, const struct view_result *row)
 		n = snprintf(dst, cap, "%s %s", action, word);
 	else
 		n = snprintf(dst, cap, "%s code %u", action, (unsigned)row->result_code);
-	if (n < 0)
+	if (n < 0 || (size_t)n >= cap)
 		dst[0] = '\0';
+	else if (row->result_code == (uint16_t)PROTO_RESULT_OK && row->target_id != 0 &&
+		 result_names_body(row->action_id)) {
+		int m;
+
+		if (row->action_id == (uint16_t)PROTO_ACTION_CREATE ||
+		    row->action_id == (uint16_t)PROTO_ACTION_SPAWN)
+			m = snprintf(dst + n, cap - (size_t)n, " %u %llu", row->detail,
+				     (unsigned long long)row->target_id);
+		else if (row->action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT)
+			m = snprintf(dst + n, cap - (size_t)n, " %u %u %llu",
+				     (unsigned)row->birth_type, row->detail,
+				     (unsigned long long)row->target_id);
+		else
+			m = snprintf(dst + n, cap - (size_t)n, " %llu",
+				     (unsigned long long)row->target_id);
+		if (m < 0)
+			dst[0] = '\0';
+	}
 }
 
 enum { RESULT_ROWS = 4 };
@@ -5282,22 +5342,31 @@ static int queue_action(struct play_state *st, uint16_t id, uint64_t typed)
 	return 1;
 }
 
-/* Birth keeps opcode 20. kind is the living designation. A wrapped
- * slot must not keep a previous designation.
+/* have_cell freezes x and y. The network thread does not read the
+ * live cursor. kind is the birth designation and is 0 otherwise.
  */
-static int queue_birth(struct play_state *st, uint64_t caste, uint16_t kind, int32_t x, int32_t y)
+static int queue_frozen(struct play_state *st, uint16_t id, uint64_t typed, uint16_t kind,
+			int32_t x, int32_t y)
 {
 	if (st->qn >= PLAY_QCAP)
 		return 0;
-	st->q[st->qt].id = (uint16_t)PROTO_ACTION_SPAWNUNIT;
+	st->q[st->qt].id = id;
 	st->q[st->qt].kind = kind;
-	st->q[st->qt].typed = caste;
+	st->q[st->qt].typed = typed;
 	st->q[st->qt].x = x;
 	st->q[st->qt].y = y;
 	st->q[st->qt].have_cell = 1;
 	st->qt = (st->qt + 1) % PLAY_QCAP;
 	st->qn++;
 	return 1;
+}
+
+/* Birth keeps opcode 20. kind is the living designation. A wrapped
+ * slot must not keep a previous designation.
+ */
+static int queue_birth(struct play_state *st, uint64_t caste, uint16_t kind, int32_t x, int32_t y)
+{
+	return queue_frozen(st, (uint16_t)PROTO_ACTION_SPAWNUNIT, caste, kind, x, y);
 }
 
 /* 1 when line is /team, /world, or /whisper. *rest is the
@@ -5439,21 +5508,47 @@ static int parse_designation(const char *text, uint16_t *kind_out)
 	return 0;
 }
 
-/* birth <caste_id> <designation> <x> <y>. A view command, not a host command. */
-static int parse_birth_line(const char *line, uint64_t *caste, uint16_t *kind, int32_t *x,
-			    int32_t *y)
+/* Full int32, including 0 and a leading minus. split_world wraps it. */
+static int parse_world_xy(const char *xs, const char *ys, int32_t *x, int32_t *y)
+{
+	char *end = NULL;
+	long cx;
+	long cy;
+
+	if (xs == NULL || ys == NULL || x == NULL || y == NULL)
+		return -1;
+	errno = 0;
+	cx = strtol(xs, &end, 10);
+	if (errno != 0 || end == xs || *end != '\0' || cx < (-2147483647L - 1) ||
+	    cx > 2147483647L)
+		return -1;
+	errno = 0;
+	cy = strtol(ys, &end, 10);
+	if (errno != 0 || end == ys || *end != '\0' || cy < (-2147483647L - 1) ||
+	    cy > 2147483647L)
+		return -1;
+	*x = (int32_t)cx;
+	*y = (int32_t)cy;
+	return 0;
+}
+
+/* 0 is birth <caste> <designation>, which opens the cursor.
+ * 2 is the same line plus world x y, sent at once.
+ * 1 is the word birth with any other shape.
+ * -1 is some other line. caste_text is the raw second token.
+ * The caller resolves a display name, then a decimal caste id.
+ */
+static int parse_birth_line(const char *line, char *caste_text, size_t cap, uint16_t *kind,
+			    int32_t *x, int32_t *y)
 {
 	char buf[PROTO_SAY_MAX + 1];
 	char *tok[6];
 	char *p;
-	char *end = NULL;
 	int nt = 0;
-	unsigned long id;
-	long cx;
-	long cy;
 	uint16_t designation = 0;
+	size_t n;
 
-	if (line == NULL || kind == NULL)
+	if (line == NULL || caste_text == NULL || cap < 2 || kind == NULL)
 		return -1;
 	snprintf(buf, sizeof buf, "%s", line);
 	p = buf;
@@ -5469,35 +5564,27 @@ static int parse_birth_line(const char *line, uint64_t *caste, uint16_t *kind, i
 				p++;
 		}
 	}
-	if (*p != '\0' || nt != 5 || strcmp(tok[0], "birth") != 0)
+	if (nt == 0 || strcmp(tok[0], "birth") != 0)
 		return -1;
-	if (tok[1][0] < '1' || tok[1][0] > '9')
-		return -1;
-	errno = 0;
-	id = strtoul(tok[1], &end, 10);
-	if (errno != 0 || end == tok[1] || *end != '\0' || id < 1ul ||
-	    id > (unsigned long)INT32_MAX)
-		return -1;
+	if (*p != '\0' || (nt != 3 && nt != 5))
+		return 1;
 	if (parse_designation(tok[2], &designation) != 0)
-		return -1;
-	errno = 0;
-	cx = strtol(tok[3], &end, 10);
-	if (errno != 0 || end == tok[3] || *end != '\0' || cx < (-2147483647L - 1) ||
-	    cx > 2147483647L)
-		return -1;
-	errno = 0;
-	cy = strtol(tok[4], &end, 10);
-	if (errno != 0 || end == tok[4] || *end != '\0' || cy < (-2147483647L - 1) ||
-	    cy > 2147483647L)
-		return -1;
-	*caste = (uint64_t)id;
+		return 1;
+	n = strlen(tok[1]);
+	if (n == 0 || n >= cap)
+		return 1;
+	memcpy(caste_text, tok[1], n);
+	caste_text[n] = '\0';
 	*kind = designation;
-	*x = (int32_t)cx;
-	*y = (int32_t)cy;
-	return 0;
+	if (nt == 3)
+		return 0;
+	if (parse_world_xy(tok[3], tok[4], x, y) != 0)
+		return 1;
+	return 2;
 }
 
 static void drop_wait(struct play_state *st);
+static void raise_cursor(struct play_state *st, uint16_t id);
 
 /* A decimal integer >= 1 with no leading zero, at most INT32_MAX. */
 static int parse_caste_id(const char *text, uint32_t *id_out)
@@ -5656,59 +5743,17 @@ static void remember_castes(struct play_state *st, const uint8_t *text, uint16_t
 	}
 }
 
-/* birth <display> <designation>. The display is one stored name. */
-static int parse_birth_name(const char *line, char *display, size_t cap, uint16_t *kind)
-{
-	char buf[PROTO_SAY_MAX + 1];
-	char *tok[4];
-	char *p;
-	int nt = 0;
-	uint8_t script[32];
-	uint8_t script_len = 0;
-	uint32_t ordinal = 0;
-	uint16_t designation = 0;
-	size_t n;
-
-	if (line == NULL || display == NULL || cap < 2 || kind == NULL)
-		return -1;
-	snprintf(buf, sizeof buf, "%s", line);
-	p = buf;
-	while (*p == ' ')
-		p++;
-	while (*p != '\0' && nt < 4) {
-		tok[nt++] = p;
-		while (*p != '\0' && *p != ' ')
-			p++;
-		if (*p == ' ') {
-			*p++ = '\0';
-			while (*p == ' ')
-				p++;
-		}
-	}
-	if (*p != '\0' || nt != 3 || strcmp(tok[0], "birth") != 0)
-		return -1;
-	if (gm_display_token(tok[1], script, &script_len, &ordinal) != 0)
-		return -1;
-	if (parse_designation(tok[2], &designation) != 0)
-		return -1;
-	n = strlen(tok[1]);
-	if (n == 0 || n >= cap)
-		return -1;
-	memcpy(display, tok[1], n);
-	display[n] = '\0';
-	*kind = designation;
-	return 0;
-}
-
-/* 0 is create <number>, spawn <number>, or terrain <number>. 1 is
- * that verb with a bad shape: no number, an extra token, or a
- * leading zero. -1 is some other line. The number is a decimal
- * >= 1 with no leading zero.
+/* 0 is create, spawn, or terrain and one ordinal. The cursor opens.
+ * 2 is that line plus world x y, sent at once. 1 is that verb with
+ * a bad shape: no number, a leading zero, or any other count.
+ * -1 is some other line. The ordinal stays a decimal >= 1 with no
+ * leading zero.
  */
-static int parse_place_line(const char *line, uint16_t *action, uint64_t *value)
+static int parse_place_line(const char *line, uint16_t *action, uint64_t *value, int32_t *x,
+			    int32_t *y)
 {
 	char buf[PROTO_SAY_MAX + 1];
-	char *tok[3];
+	char *tok[5];
 	char *p;
 	int nt = 0;
 	uint32_t n = 0;
@@ -5719,7 +5764,7 @@ static int parse_place_line(const char *line, uint16_t *action, uint64_t *value)
 	p = buf;
 	while (*p == ' ')
 		p++;
-	while (*p != '\0' && nt < 3) {
+	while (*p != '\0' && nt < 5) {
 		tok[nt++] = p;
 		while (*p != '\0' && *p != ' ')
 			p++;
@@ -5739,10 +5784,62 @@ static int parse_place_line(const char *line, uint16_t *action, uint64_t *value)
 		*action = (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
 	else
 		return -1;
-	if (*p != '\0' || nt != 2 || gm_ordinal_token(tok[1], &n) != 0)
+	if (*p != '\0' || (nt != 2 && nt != 4) || gm_ordinal_token(tok[1], &n) != 0)
 		return 1;
 	*value = n;
-	return 0;
+	if (nt == 2)
+		return 0;
+	if (parse_world_xy(tok[2], tok[3], x, y) != 0)
+		return 1;
+	return 2;
+}
+
+/* 0 is kick, destroy, death, or scan. The cursor opens. 2 is that
+ * verb plus world x y, sent at once. 1 is that verb with any other
+ * count. -1 is some other line.
+ */
+static int parse_aim_line(const char *line, uint16_t *action, int32_t *x, int32_t *y)
+{
+	char buf[PROTO_SAY_MAX + 1];
+	char *tok[4];
+	char *p;
+	int nt = 0;
+
+	if (line == NULL || action == NULL)
+		return -1;
+	snprintf(buf, sizeof buf, "%s", line);
+	p = buf;
+	while (*p == ' ')
+		p++;
+	while (*p != '\0' && nt < 4) {
+		tok[nt++] = p;
+		while (*p != '\0' && *p != ' ')
+			p++;
+		if (*p == ' ') {
+			*p++ = '\0';
+			while (*p == ' ')
+				p++;
+		}
+	}
+	if (nt == 0)
+		return -1;
+	if (strcmp(tok[0], "kick") == 0)
+		*action = (uint16_t)PROTO_ACTION_KICK;
+	else if (strcmp(tok[0], "destroy") == 0)
+		*action = (uint16_t)PROTO_ACTION_DESTROY;
+	else if (strcmp(tok[0], "death") == 0)
+		*action = (uint16_t)PROTO_ACTION_DEATH;
+	else if (strcmp(tok[0], "scan") == 0)
+		*action = (uint16_t)PROTO_ACTION_SCAN;
+	else
+		return -1;
+	if (*p != '\0' || (nt != 1 && nt != 3))
+		return 1;
+	if (nt == 1)
+		return 0;
+	if (parse_world_xy(tok[1], tok[2], x, y) != 0)
+		return 1;
+	return 2;
 }
 
 /* The caller holds st->mu. The highlight starts on the player.
@@ -5959,39 +6056,62 @@ static int parse_inspect_request_line(const char *line, uint64_t from, uint8_t *
 static int queue_gm(struct play_state *st)
 {
 	struct proto_gm_admin body;
-	uint64_t caste = 0;
 	uint64_t place_value = 0;
 	int32_t sx = 0;
 	int32_t sy = 0;
 	char display[64];
 	char note[96];
+	uint8_t script[32];
+	uint8_t script_len = 0;
+	uint32_t ordinal = 0;
 	uint32_t found = 0;
+	uint32_t caste_id = 0;
 	uint16_t place_action = 0;
+	uint16_t aim_action = 0;
 	uint16_t kind = 0;
 	int matches;
+	int birth;
 	int place;
+	int aim;
 
-	if (st->say_len > 0 && parse_birth_line(st->say_text, &caste, &kind, &sx, &sy) == 0)
-		return queue_birth(st, caste, kind, sx, sy);
-	if (st->say_len > 0 &&
-	    parse_birth_name(st->say_text, display, sizeof display, &kind) == 0) {
-		matches = known_find(st, display, &found);
-		if (matches == 1) {
-			open_spawn(st, found, kind);
+	if (st->say_len > 0) {
+		birth = parse_birth_line(st->say_text, display, sizeof display, &kind, &sx, &sy);
+		if (birth == 0 || birth == 2) {
+			note[0] = '\0';
+			matches = known_find(st, display, &found);
+			if (matches == 2)
+				snprintf(note, sizeof note, "birth %s ambiguous", display);
+			else if (matches == 1)
+				caste_id = found;
+			else if (parse_caste_id(display, &caste_id) == 0)
+				matches = 1;
+			else if (gm_display_token(display, script, &script_len, &ordinal) == 0)
+				snprintf(note, sizeof note, "birth %s unknown", display);
+			else
+				matches = -1;
+			if (matches != 1) {
+				note_gm_line(&st->shown, matches < 0 ? "bad gm command" : note);
+				st->tick++;
+				pthread_cond_broadcast(&st->cv);
+				return 0;
+			}
+			if (birth == 2) {
+				drop_wait(st);
+				return queue_birth(st, caste_id, kind, sx, sy);
+			}
+			open_spawn(st, caste_id, kind);
 			return 0;
 		}
-		if (matches == 0)
-			snprintf(note, sizeof note, "birth %s unknown", display);
-		else
-			snprintf(note, sizeof note, "birth %s ambiguous", display);
-		note_gm_line(&st->shown, note);
-		st->tick++;
-		pthread_cond_broadcast(&st->cv);
-		return 0;
+		if (birth == 1) {
+			note_gm_line(&st->shown, "bad gm command");
+			st->tick++;
+			pthread_cond_broadcast(&st->cv);
+			return 0;
+		}
 	}
 	if (st->say_len > 0) {
-		place = parse_place_line(st->say_text, &place_action, &place_value);
-		if (place == 0) {
+		place = parse_place_line(st->say_text, &place_action, &place_value, &sx, &sy);
+		if (place == 0 || place == 2) {
 			const char *word;
 
 			if (place_action != (uint16_t)PROTO_ACTION_CREATE &&
@@ -6005,10 +6125,36 @@ static int queue_gm(struct play_state *st)
 				pthread_cond_broadcast(&st->cv);
 				return 0;
 			}
+			if (place == 2) {
+				drop_wait(st);
+				return queue_frozen(st, place_action, place_value, 0, sx, sy);
+			}
 			open_place(st, place_action, place_value);
 			return 0;
 		}
 		if (place == 1) {
+			note_gm_line(&st->shown, "bad gm command");
+			st->tick++;
+			pthread_cond_broadcast(&st->cv);
+			return 0;
+		}
+	}
+	if (st->say_len > 0) {
+		aim = parse_aim_line(st->say_text, &aim_action, &sx, &sy);
+		if (aim == 0 || aim == 2) {
+			if (!command_allowed(&st->shown, st->account, st->belief, aim_action)) {
+				drop_wait(st);
+				return 0;
+			}
+			if (aim == 2) {
+				drop_wait(st);
+				return queue_frozen(st, aim_action, 0, 0, sx, sy);
+			}
+			drop_wait(st);
+			raise_cursor(st, aim_action);
+			return 0;
+		}
+		if (aim == 1) {
 			note_gm_line(&st->shown, "bad gm command");
 			st->tick++;
 			pthread_cond_broadcast(&st->cv);
