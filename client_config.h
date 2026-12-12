@@ -1,8 +1,9 @@
 /* Key bindings loaded from the client config.
  *
  * by_action is indexed by the PROTO_ACTION_* value. Its length is
- * one past PROTO_ACTION_WITHDRAW. A zero byte and a zero code means
- * that action has no key. Capability, birth, and claim stay zero.
+ * one past PROTO_ACTION_ATTACK. Spawn is action 26 and has no
+ * slot. A zero byte and a zero code means that action has no key.
+ * Capability, birth, and claim stay zero.
  * Each bind is one byte or one named key, not both. Codes are UP,
  * DOWN, LEFT, RIGHT, ENTER, and F1 through F12. CLIENT_KEY_F12 is
  * that last function-key code. quit, say, and gm are the client's
@@ -10,7 +11,8 @@
  * are optional. A file that leaves one unset still uses that arrow
  * when the word is not already bound. An omitted gm bind uses ':'
  * when that byte is not already bound. An omitted scan bind uses
- * 'i' when that byte is not already bound.
+ * 'i' when that byte is not already bound. An omitted attack bind
+ * uses 'f' when that byte is not already bound.
  */
 
 #ifndef GAME_CLIENT_CONFIG_H
@@ -27,7 +29,7 @@ enum {
 	CLIENT_KEY_F12 = 17
 };
 
-enum { CLIENT_BIND_COUNT = 25 };
+enum { CLIENT_BIND_COUNT = 26 };
 
 struct client_key {
 	unsigned char byte;

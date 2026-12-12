@@ -108,7 +108,8 @@ and `PROTO_ACTION_DROP` to
 omitted. `PROTO_ACTION_SCAN` is `i` in the sample and may be
 omitted; an omitted scan name uses `i`. `PROTO_ACTION_WITHDRAW`
 is `l` in the sample and may be omitted; an omitted withdraw
-name uses `l`. Create and terrain are
+name uses `l`. `PROTO_ACTION_ATTACK` is `f` in the sample and
+may be omitted; an omitted attack name uses `f`. Create, spawn, and terrain are
 not keys. `SAY` is `ENTER`. It is the
 client's own key, like `QUIT`, and it may be omitted. That key
 edits a line on the bottom row. The `>` is drawn when that line
@@ -154,9 +155,11 @@ command key. The first press does not send. Enter or the same
 key sends the cursor cell. Kick and destroy use `target_id` 0.
 Drop sends the selected cargo id with that cell. Pause and
 unpause send `x` 0, `y` 0, and `target_id` 0, and do not raise
-the highlight. Create and terrain are not keys. A game master
-types `create <number>` or `terrain <number>` on the GM line.
-Enter on that line does not send. Create opens the cursor on
+the highlight. Create, spawn, and terrain are not keys. A game master
+types `create <number>`, `spawn <number>`, or `terrain <number>` on the GM line.
+Enter on that line does not send. `spawn <number>` opens the cursor on
+the player. Enter then sends action 26
+with that kind as the target. Kind 50 is the deer. A missing number, an extra token, or a leading zero is a bad command. Create opens the cursor on
 the player for any number at least 1. Terrain opens it when
 the number is in that action's row. Enter then
 sends the cursor cell. The create number is the designation.
@@ -202,7 +205,7 @@ cell is the hall or bag, for display. There can be more than one
 deposit line. Kick, destroy, death, and scan are one word each. Trace and target are one
 word each. With the sample file those lines are `F1 trace` and
 `F2 target`. A result for those ids reads `trace` or `target`
-and the result word. Create and terrain are not listed.
+and the result word. Create, spawn, and terrain are not listed.
 Pickup keeps the cell. Drop names the carried item. An empty set reads `none`. A movement key with no
 target in that set is not sent. A result of
 `PROTO_RESULT_NOT_AFFORDED` reads `not afforded`. A pipe prints

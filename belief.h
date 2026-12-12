@@ -56,8 +56,9 @@ uint64_t belief_cache_watermark(const struct belief_cache *map);
  * non-zero, world_gen 0 returns without clearing or writing. A
  * different non-zero generation frees every leaf, keeps the shape,
  * and stamps this window. A leaf is allocated only when the piece
- * has non-zero terrain or an object. Terrain 0 does not replace a
- * stored non-zero terrain or drop objects on that cell. A leaf that
+ * has non-zero terrain or an object. Terrain 0 is not stored and
+ * does not drop objects. An object stays until a stamp views its
+ * cell with non-zero terrain and omits it. A leaf that
  * is left with only terrain 0 and no objects is dropped.
  * 0 the window was stored, ignored, or there is no grid yet.
  * -1 map is NULL, cells are missing, or a leaf could not be allocated.
@@ -68,9 +69,9 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
 		       const char *const *names);
 
 /* Apply one MAP_DELTA. Before a grid this returns 0 and writes nothing.
- * Generation and terrain rules match belief_cache_merge. A cell replace
- * drops objects on that cell that this payload has not replaced, except
- * on a skipped terrain-0 cell. Cargo ops are checked and ignored.
+ * Generation and terrain rules match belief_cache_merge. A non-zero
+ * terrain replace drops objects on that cell that this payload has
+ * not replaced. Terrain 0 does not. Cargo ops are checked and ignored.
  * 0 applied, ignored, or there is no grid yet.
  * -1 the payload is unusable.
  */

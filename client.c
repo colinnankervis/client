@@ -12,7 +12,7 @@
  * the belief map fills the terminal, the player stays centered,
  * a carried player stays centered on the holder, the live 9 by 9
  * is full intensity, and the movement affordances sit on the left. Key characters come from the config file. The sample
- * binds w a s d h b, and q quits. k, x, and i are edit keys.
+ * binds w a s d h f b, and q quits. f attacks. k, x, and i are edit keys.
  * i scans the cursor cell. g picks up and o drops. p pauses and
  * u unpauses when the server offers them. Create and terrain are
  * not keys. A game master types create or terrain and a number
@@ -44,7 +44,7 @@
  * digits and leave the highlight down.
  * An id with no linked
  * presentation
- * fails the view. A team_map account frame before that snapshot
+ * fails the view. The account frame before that snapshot
  * loads an ephemeral in-memory cache and prints progress before ncurses
  * starts. Play draws that cache with the player centered.
  * Key m opens the whole map. Movement keys scroll it. Any
@@ -90,8 +90,8 @@ struct client_binds client_binds;
 
 _Static_assert(PROTO_TOKEN_BYTES == 32, "raw key is 32 bytes");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "wire is little-endian");
-_Static_assert(PROTO_ACTION_WITHDRAW + 1u == CLIENT_BIND_COUNT,
-	       "bind table covers every action id");
+_Static_assert(PROTO_ACTION_ATTACK + 1u == CLIENT_BIND_COUNT,
+	       "bind table covers actions through attack");
 _Static_assert(CLIENT_KEY_F1 + 11 == CLIENT_KEY_F12,
 	       "F1 through F12 are contiguous");
 
@@ -2461,10 +2461,11 @@ static int discard_payload(int fd, uint32_t nbytes)
 	return 0;
 }
 
-/* 5 open a cache. 6 a team name and no cache. 3 a cache is already
- * open. -1 the frame is not an account record. team_name, when
- * set, receives the name and a trailing NUL. A play-loop account
- * passes NULL and leaves the stored name alone.
+/* 5 open a cache. 3 a cache is already open. -1 the frame is not
+ * an account record. team_map 0 with team_len 0 is rejected. Any
+ * other well-formed frame allocates. team_name, when set, receives
+ * the name and a trailing NUL. A play-loop account passes NULL and
+ * leaves the stored name alone.
  */
 static int take_account(int fd, uint32_t nbytes, struct belief_cache *belief,
 			char *team_name)
@@ -2490,13 +2491,11 @@ static int take_account(int fd, uint32_t nbytes, struct belief_cache *belief,
 			memcpy(team_name, raw + sizeof body, body.team_len);
 		team_name[body.team_len] = '\0';
 	}
-	if (body.team_map == 0)
-		return 6;
 	return belief == NULL ? 5 : 3;
 }
 
 /* A MAP_DELTA is a teammate window and is stamped onto the cache.
- * A flag-clear session drops that payload too.
+ * A session with no cache yet drops that payload.
  */
 static int take_map_delta(int fd, uint32_t nbytes, struct belief_cache *belief)
 {
@@ -2523,8 +2522,8 @@ static int take_map_delta(int fd, uint32_t nbytes, struct belief_cache *belief)
 }
 /* 3 the grid was consumed. -1 the frame is bad. -2 a leaf file
  * was rejected, or the slot table could not be allocated, and the
- * line is already on stderr. A flag-clear session has no cache:
- * a good frame is consumed and no directory is opened.
+ * line is already on stderr. A session with no cache yet consumes
+ * a good frame and opens no directory.
  */
 static int take_leaf_grid(int fd, uint32_t nbytes, struct belief_cache *belief)
 {
@@ -2736,11 +2735,12 @@ static int take_frame(int fd, struct view_image *view, uint64_t account,
 /* 0 the first snapshot is stored. -1 the view failed. -2 the
  * cache allocation failed, or a leaf file was rejected, and the
  * line is already on stderr.
- * A clear team_map does not allocate a cache. A set flag allocates
- * the shell. The leaf directory is named by LEAF_GRID, which is
- * loaded before the snapshot that follows it. A missing directory
- * leaves every slot empty. team_name, when set, holds a team name
- * from the account frame. It is PROTO_TEAM_NAME_MAX + 1 bytes.
+ * Every account frame allocates the shell. The leaf directory is
+ * named by LEAF_GRID, which is loaded before the snapshot that
+ * follows it. A missing directory leaves every slot empty.
+ * team_name, when set, holds a team name from the account frame.
+ * It is PROTO_TEAM_NAME_MAX + 1 bytes. A missing game name fails
+ * the session.
  */
 static void release_cache(struct belief_cache *map, int save)
 {
@@ -2764,8 +2764,6 @@ static int read_opening(int fd, struct view_image *view, uint64_t account,
 	for (;;) {
 		int got = take_frame(fd, view, account, NULL, NULL, NULL, map, team_name);
 
-		if (got == 6)
-			continue;
 		if (got == -2) {
 			release_cache(map, 0);
 			return -2;
@@ -2816,9 +2814,9 @@ static int read_opening(int fd, struct view_image *view, uint64_t account,
 	}
 }
 
-/* Movement keeps target 1. Harvest uses the one published
- * entity. Deposit's target is the selected cargo id, chosen
- * when the command is sent.
+/* Movement keeps target 1. Harvest, withdraw, and attack use
+ * the one published entity. Deposit's target is the selected
+ * cargo id, chosen when the command is sent.
  */
 static int one_entity(const struct view_image *view, uint16_t id, uint64_t *entity)
 {
@@ -2841,7 +2839,7 @@ static uint64_t command_target(const struct view_image *view, uint16_t action_id
 	uint64_t entity = 0;
 
 	if (action_id != PROTO_ACTION_HARVEST && action_id != PROTO_ACTION_DEPOSIT &&
-	    action_id != PROTO_ACTION_WITHDRAW)
+	    action_id != PROTO_ACTION_WITHDRAW && action_id != PROTO_ACTION_ATTACK)
 		return 1;
 	if (!one_entity(view, action_id, &entity))
 		return 0;
@@ -3529,9 +3527,10 @@ static int format_gm_affordances(const struct view_image *view, char lines[][AFF
 	return n;
 }
 
-/* Movement, harvest, withdraw, deposit, pickup, drop, and pause.
- * Withdraw names an item in another pack and prints that pack's
- * cell. Pause leaves this list when the pause switch is gm.
+/* Movement, harvest, attack, withdraw, deposit, pickup, drop,
+ * and pause. Attack names another living body and prints that
+ * cell. Withdraw names an item in another pack and prints that
+ * pack's cell. Pause leaves this list when the pause switch is gm.
  */
 static int format_player_affordances(const struct view_image *view, uint64_t account,
 				     const struct belief_cache *belief,
@@ -3544,6 +3543,8 @@ static int format_player_affordances(const struct view_image *view, uint64_t acc
 	n = append_moves(view, account, belief, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
 				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_ATTACK,
+				 client_binds.by_action[PROTO_ACTION_ATTACK], 0, 1, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_WITHDRAW,
 				 client_binds.by_action[PROTO_ACTION_WITHDRAW], 0, 1, lines, cap,
 				 n);
@@ -3552,7 +3553,7 @@ static int format_player_affordances(const struct view_image *view, uint64_t acc
 	return append_field_lines(view, lines, cap, n);
 }
 
-/* Pipe order. Movement, harvest, withdraw, deposit, the
+/* Pipe order. Movement, harvest, attack, withdraw, deposit, the
  * game-master rows, then pickup and drop. Pause follows drop,
  * or the game-master rows when the pause switch is gm.
  */
@@ -3566,6 +3567,8 @@ static int format_affordances(const struct view_image *view, uint64_t account,
 	n = append_moves(view, account, belief, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_HARVEST,
 				 client_binds.by_action[PROTO_ACTION_HARVEST], 0, 1, lines, cap, n);
+	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_ATTACK,
+				 client_binds.by_action[PROTO_ACTION_ATTACK], 0, 1, lines, cap, n);
 	n = append_labeled_lines(view, (uint16_t)PROTO_ACTION_WITHDRAW,
 				 client_binds.by_action[PROTO_ACTION_WITHDRAW], 0, 1, lines, cap,
 				 n);
@@ -3621,11 +3624,12 @@ static int player_cell(const struct view_image *view, uint64_t account, int32_t 
 	return 0;
 }
 
-/* Harvest and pickup stay live only while several targets are
- * published. Kick, destroy, death, drop, trace, and target stay live
- * while the action id is still offered. command_allowed is the
- * wrong test for harvest: it is true only for one target.
- * Create and terrain keep their cursor on place_wait.
+/* Harvest, attack, and pickup stay live only while several
+ * targets are published. Kick, destroy, death, drop, trace, and
+ * target stay live while the action id is still offered.
+ * command_allowed is the wrong test for harvest and attack: it
+ * is true only for one target.
+ * Create, spawn, and terrain keep their cursor on place_wait.
  */
 static int aim_still(const struct view_image *view, uint16_t id)
 {
@@ -3634,7 +3638,7 @@ static int aim_still(const struct view_image *view, uint16_t id)
 	if (!afforded(view, id))
 		return 0;
 	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW ||
-	    id == (uint16_t)PROTO_ACTION_PICKUP) {
+	    id == (uint16_t)PROTO_ACTION_ATTACK || id == (uint16_t)PROTO_ACTION_PICKUP) {
 		row = afford_row(view, id);
 		return row != NULL && row->target_count > 1;
 	}
@@ -3719,9 +3723,9 @@ static int move_in_set(const struct view_image *view, uint16_t id)
  * the live window cell in that direction is coast, plains, or
  * forest. The second case is not written into the affordance list.
  * A paused snapshot does not invent that step. A published target
- * still sends. Harvest is sent only when the set names exactly one
- * entity. Deposit is sent when the set names at least one carried
- * item.
+ * still sends. Harvest and attack are sent only when the set
+ * names exactly one entity. Deposit is sent when the set names
+ * at least one carried item.
  */
 static int command_allowed(const struct view_image *view, uint64_t account,
 			   const struct belief_cache *belief, uint16_t id)
@@ -3750,7 +3754,8 @@ static int command_allowed(const struct view_image *view, uint64_t account,
 	}
 	if (!afforded(view, id))
 		return 0;
-	if (id == PROTO_ACTION_HARVEST || id == PROTO_ACTION_WITHDRAW)
+	if (id == PROTO_ACTION_HARVEST || id == PROTO_ACTION_WITHDRAW ||
+	    id == PROTO_ACTION_ATTACK)
 		return one_entity(view, id, NULL);
 	if (id == PROTO_ACTION_DEPOSIT) {
 		row = afford_row(view, id);
@@ -3969,6 +3974,8 @@ static const char *action_label(uint16_t id, char *tmp, size_t n)
 		return "D";
 	if (id == PROTO_ACTION_HARVEST)
 		return "harvest";
+	if (id == PROTO_ACTION_ATTACK)
+		return "attack";
 	if (id == PROTO_ACTION_DEPOSIT)
 		return "deposit";
 	if (id == PROTO_ACTION_WITHDRAW)
@@ -3983,6 +3990,8 @@ static const char *action_label(uint16_t id, char *tmp, size_t n)
 		return "scan";
 	if (id == PROTO_ACTION_CREATE)
 		return "create";
+	if (id == PROTO_ACTION_SPAWN)
+		return "spawn";
 	if (id == PROTO_ACTION_MODIFY_TERRAIN)
 		return "terrain";
 	if (id == PROTO_ACTION_PICKUP)
@@ -4534,9 +4543,25 @@ static void paint_results(const struct view_image *view, int top, int rows, int 
  * (player_col, player_row) and its glyph replaces that cell.
  * A carried body is absent. The window center, the holder, is
  * placed on that same screen cell and the holder glyph stays.
- * Cells in the live 9x9 are full intensity. Every other drawn
- * cell is dim. 0 painted. -1 there is no ready cache.
+ * Cells in the live 9x9 are full intensity, except a fogged cell
+ * whose remembered glyph is dim. Every other drawn cell is dim.
+ * 0 painted. -1 there is no ready cache.
  */
+static int live_material(const struct view_image *view, int32_t x, int32_t y, uint32_t *out)
+{
+	uint32_t i;
+
+	if (view == NULL || !view->have_window)
+		return 0;
+	for (i = 0; i < view->cell_count && i < PROTO_VIEW_MAX_CELLS; i++) {
+		if (view->cells[i].x != x || view->cells[i].y != y)
+			continue;
+		if (out != NULL)
+			*out = view->cells[i].material_id;
+		return 1;
+	}
+	return 0;
+}
 static int paint_play_map(const struct play_state *st, const struct view_image *view,
 			  int cols, int lines, int player_col, int player_row,
 			  int cursor_live, int32_t cursor_x, int32_t cursor_y)
@@ -4611,6 +4636,14 @@ static int paint_play_map(const struct play_state *st, const struct view_image *
 
 			if (chars[at] == ' ')
 				continue;
+			if (have_live) {
+				int32_t wx = view_x + (int32_t)col;
+				int32_t wy = view_y + (int32_t)vh - 1 - (int32_t)row;
+				uint32_t material = 0;
+
+				if (live_material(view, wx, wy, &material) && material == 0)
+					dim[at] = 1;
+			}
 			if (dim[at] != 0)
 				attron(A_DIM);
 			mvaddch((int)row, (int)col, (chtype)(unsigned char)chars[at]);
@@ -4635,8 +4668,9 @@ static int paint_play_map(const struct play_state *st, const struct view_image *
 	return 0;
 }
 
-/* The live 9x9, centered on the same screen cell, when the cache
- * is not ready. The cursor cell is drawn in reverse.
+/* The live 9x9, centered on the same screen cell. A space is fog.
+ * It is not drawn, so a remembered glyph underneath stays. The
+ * cursor cell is drawn in reverse when the live glyph is visible.
  */
 static void paint_live_grid(const char *image, const struct view_image *view,
 			    int cols, int lines, int want_col, int want_row,
@@ -4662,7 +4696,7 @@ static void paint_live_grid(const char *image, const struct view_image *view,
 			if (sc < 0 || sc >= cols)
 				continue;
 			ch = image[off];
-			if (ch == '\0' || ch == '\n')
+			if (ch == '\0' || ch == '\n' || ch == ' ')
 				continue;
 			mvaddch(sr, sc, (chtype)(unsigned char)ch);
 		}
@@ -4685,7 +4719,7 @@ static void paint_live_grid(const char *image, const struct view_image *view,
 		sc = origin_col + lx;
 		if (sr < 0 || sr >= lines || sc < 0 || sc >= cols)
 			return;
-		if (image[off] == '\0' || image[off] == '\n')
+		if (image[off] == '\0' || image[off] == '\n' || image[off] == ' ')
 			return;
 		attron(A_REVERSE);
 		mvaddch(sr, sc, (chtype)(unsigned char)image[off]);
@@ -5666,9 +5700,10 @@ static int parse_birth_name(const char *line, char *display, size_t cap, uint16_
 	return 0;
 }
 
-/* 0 is create <number> or terrain <number>. 1 is that verb with a
- * bad shape: no number, an extra token, or a leading zero. -1 is
- * some other line. The number is a decimal >= 1 with no leading zero.
+/* 0 is create <number>, spawn <number>, or terrain <number>. 1 is
+ * that verb with a bad shape: no number, an extra token, or a
+ * leading zero. -1 is some other line. The number is a decimal
+ * >= 1 with no leading zero.
  */
 static int parse_place_line(const char *line, uint16_t *action, uint64_t *value)
 {
@@ -5698,6 +5733,8 @@ static int parse_place_line(const char *line, uint16_t *action, uint64_t *value)
 		return -1;
 	if (strcmp(tok[0], "create") == 0)
 		*action = (uint16_t)PROTO_ACTION_CREATE;
+	else if (strcmp(tok[0], "spawn") == 0)
+		*action = (uint16_t)PROTO_ACTION_SPAWN;
 	else if (strcmp(tok[0], "terrain") == 0)
 		*action = (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
 	else
@@ -5958,6 +5995,7 @@ static int queue_gm(struct play_state *st)
 			const char *word;
 
 			if (place_action != (uint16_t)PROTO_ACTION_CREATE &&
+			    place_action != (uint16_t)PROTO_ACTION_SPAWN &&
 			    !afford_entity(&st->shown, place_action, place_value, NULL, NULL)) {
 				word = "terrain";
 				snprintf(note, sizeof note, "%s %llu unknown", word,
@@ -6098,7 +6136,7 @@ static int confirm_aim(struct play_state *st)
 	if (id == 0)
 		return 0;
 	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW ||
-	    id == (uint16_t)PROTO_ACTION_PICKUP) {
+	    id == (uint16_t)PROTO_ACTION_ATTACK || id == (uint16_t)PROTO_ACTION_PICKUP) {
 		if (!target_at(&st->shown, id, st->cursor_x, st->cursor_y, NULL))
 			return 0;
 		queued = queue_action(st, id, 0);
@@ -6146,6 +6184,7 @@ static int start_command(struct play_state *st, uint16_t id)
 	uint64_t ignore = 0;
 
 	if (id == (uint16_t)PROTO_ACTION_CREATE ||
+	    id == (uint16_t)PROTO_ACTION_SPAWN ||
 	    id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN)
 		return 0;
 	drop_wait(st);
@@ -6168,7 +6207,8 @@ static int start_command(struct play_state *st, uint16_t id)
 			return queue_action(st, id, 0);
 		return 0;
 	}
-	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW) {
+	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW ||
+	    id == (uint16_t)PROTO_ACTION_ATTACK) {
 		if (command_allowed(&st->shown, st->account, st->belief, id))
 			return queue_action(st, id, 0);
 		row = afford_row(&st->shown, id);
@@ -6973,7 +7013,8 @@ static int aim_command(const struct view_image *live, uint64_t account,
 		*target = selected;
 		return 1;
 	}
-	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW) {
+	if (id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_WITHDRAW ||
+	    id == (uint16_t)PROTO_ACTION_ATTACK) {
 		if (one_entity(live, id, &entity) && command_allowed(live, account, belief, id)) {
 			*target = entity;
 			return 1;
@@ -7185,8 +7226,8 @@ static void *network_main(void *arg)
 			cy = st->cursor_y;
 			sel = st->selected_id;
 			pthread_mutex_unlock(&st->mu);
-			/* Birth, create, and terrain freeze the cell
-			 * on the command. The live cursor is not read.
+			/* Birth, create, spawn, and terrain freeze the
+			 * cell on the command. The live cursor is not read.
 			 */
 			if (cmd.have_cell) {
 				if (send_command(st->fd, st->account, cmd.id, cmd.x, cmd.y,
@@ -7688,10 +7729,11 @@ static int password_text_ok(const char *text)
  * still named PROTO_ACTION_RIGHT or PROTO_ACTION_LEFT is ignored.
  * The six movement and cargo actions and QUIT are required. Kick,
  * destroy, death, create, terrain, pickup, drop, pause, unpause, trace
- * mode, trace target, scan, and withdraw may be omitted. SAY, GM, and the cursor
+ * mode, trace target, scan, withdraw, and attack may be omitted. SAY, GM, and the cursor
  * names may be omitted. An omitted GM uses ':' when that byte is free.
  * An omitted scan uses 'i' when that byte is free. An omitted
- * withdraw uses 'l' when that byte is free. A
+ * withdraw uses 'l' when that byte is free. An omitted attack
+ * uses 'f' when that byte is free. A
  * value is one byte or one of UP, DOWN, LEFT, RIGHT, ENTER, and
  * F1 through F12. A byte or a word used twice is a bad file.
  */
@@ -7709,6 +7751,7 @@ static const struct bind_spec bind_specs[] = {
 	{ "PROTO_ACTION_S", (int)PROTO_ACTION_S, 1 },
 	{ "PROTO_ACTION_D", (int)PROTO_ACTION_D, 1 },
 	{ "PROTO_ACTION_HARVEST", (int)PROTO_ACTION_HARVEST, 1 },
+	{ "PROTO_ACTION_ATTACK", (int)PROTO_ACTION_ATTACK, 0 },
 	{ "PROTO_ACTION_DEPOSIT", (int)PROTO_ACTION_DEPOSIT, 1 },
 	{ "PROTO_ACTION_KICK", (int)PROTO_ACTION_KICK, 0 },
 	{ "PROTO_ACTION_DESTROY", (int)PROTO_ACTION_DESTROY, 0 },
@@ -7946,6 +7989,20 @@ static void fill_scan_default(struct client_binds *b)
 		b->by_action[PROTO_ACTION_SCAN] = key;
 }
 
+/* An omitted attack name uses 'f', unless that byte is already a command. */
+static void fill_attack_default(struct client_binds *b)
+{
+	struct client_key key;
+
+	if (b->by_action[PROTO_ACTION_ATTACK].byte != 0 ||
+	    b->by_action[PROTO_ACTION_ATTACK].code != 0)
+		return;
+	memset(&key, 0, sizeof key);
+	key.byte = 'f';
+	if (!key_taken(b, &key))
+		b->by_action[PROTO_ACTION_ATTACK] = key;
+}
+
 /* An omitted withdraw name uses 'l', unless that byte is already a command. */
 static void fill_withdraw_default(struct client_binds *b)
 {
@@ -8028,6 +8085,7 @@ static int load_client_config(const char *flag_path)
 	fill_gm_default(&next);
 	fill_scan_default(&next);
 	fill_withdraw_default(&next);
+	fill_attack_default(&next);
 	client_binds = next;
 	return 0;
 }
