@@ -696,6 +696,7 @@ static int bare_action(uint16_t id)
 	       id == (uint16_t)PROTO_ACTION_UNPAUSE ||
 	       id == (uint16_t)PROTO_ACTION_KICK ||
 	       id == (uint16_t)PROTO_ACTION_DESTROY ||
+	       id == (uint16_t)PROTO_ACTION_DEATH ||
 	       id == (uint16_t)PROTO_ACTION_SCAN ||
 	       id == (uint16_t)PROTO_ACTION_TRACE_MODE ||
 	       id == (uint16_t)PROTO_ACTION_TRACE_TARGET;
@@ -1228,8 +1229,8 @@ static void write_ruleset6(int fd, uint64_t generation, uint64_t sim_tick,
 			  name_ids, names, nnames, cargo, ncargo, snap_flags, 0, 0, 0);
 }
 
-static void write_result_frame(int fd, uint16_t action_id, uint16_t code,
-			       uint32_t detail)
+static void write_result_frame_id(int fd, uint16_t action_id, uint16_t code,
+				  uint32_t detail, uint64_t target)
 {
 	struct proto_view_result body;
 
@@ -1238,7 +1239,36 @@ static void write_result_frame(int fd, uint16_t action_id, uint16_t code,
 	body.action_id = action_id;
 	body.result_code = code;
 	body.detail = detail;
-	body.target_id = 1;
+	body.target_id = target;
+	write_view_msg(fd, PROTO_VIEW_RESULT, PROTO_VIEW_MAGIC, &body, sizeof body);
+}
+
+static void write_result_frame(int fd, uint16_t action_id, uint16_t code,
+			       uint32_t detail)
+{
+	write_result_frame_id(fd, action_id, code, detail, 1);
+}
+
+/* Birth OK. detail is the caste. The designation is the last two
+ * token bytes, after the same player: prefix the client sends.
+ */
+static void write_result_birth(int fd, uint32_t caste, uint16_t designation, uint64_t target)
+{
+	struct proto_view_result body;
+	static const char prefix[] = "player:1";
+	uint16_t n;
+
+	memset(&body, 0, sizeof body);
+	body.actor_id = 8;
+	body.action_id = (uint16_t)PROTO_ACTION_SPAWNUNIT;
+	body.result_code = (uint16_t)PROTO_RESULT_OK;
+	body.detail = caste;
+	body.target_id = target;
+	n = (uint16_t)strlen(prefix);
+	memcpy(body.resume_token, prefix, n);
+	body.resume_token[n] = (uint8_t)(designation & 0xffu);
+	body.resume_token[n + 1u] = (uint8_t)((designation >> 8) & 0xffu);
+	body.token_len = (uint16_t)(n + 2u);
 	write_view_msg(fd, PROTO_VIEW_RESULT, PROTO_VIEW_MAGIC, &body, sizeof body);
 }
 
@@ -4334,7 +4364,16 @@ static int take_request_full(int fd, const char *what)
  * :terrain 9 notes "terrain 9 unknown" and sends nothing.
  * :spawn 50 opens the cursor and sends nothing. Enter sends
  * action 26, target 50, at the player cell. :spawn 90 then
- * Enter sends target 90.
+ * Enter sends target 90. :spawn 50 103 is a bad line.
+ * :spawn 50 103 103 sends action 26 at that world cell and
+ * does not open the cursor. Create and terrain do the same.
+ * :terrain 9 8 8 notes "terrain 9 unknown". :death opens the
+ * cursor. Enter sends death at the player cell. :death 108 108
+ * sends death there. Kick, destroy, and scan send the same
+ * way with coordinates. A spawn result prints "spawn ok 50 1012".
+ * A create result prints "create ok 51 1014". A refused spawn
+ * prints no number. Birth prints "birth ok 40 4 1013". Kick and
+ * destroy print the account when the row has one.
  * 21 sends a delta whose base is not the snapshot world_version.
  * The client asks for one full snapshot and leaves the player
  * on the snapshot cell. 22 applies a matching move and a matching
@@ -5445,7 +5484,11 @@ static void test_play(int kind)
 	}
 	if (kind == 20) {
 		int prompts;
-		uint16_t ids[2];
+		uint16_t ids[6];
+		char screen[65536];
+		size_t screen_n = 0;
+
+		screen[0] = '\0';
 
 		if (settle_err(child.err_fd, &cap) != 0) {
 			check(0, "play edit settle");
@@ -5465,7 +5508,11 @@ static void test_play(int kind)
 		}
 		ids[0] = (uint16_t)PROTO_ACTION_CREATE;
 		ids[1] = (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
-		write_plains(game_fd, 2, 2, 3, 4, -1, ids, 2);
+		ids[2] = (uint16_t)PROTO_ACTION_KICK;
+		ids[3] = (uint16_t)PROTO_ACTION_DESTROY;
+		ids[4] = (uint16_t)PROTO_ACTION_DEATH;
+		ids[5] = (uint16_t)PROTO_ACTION_SCAN;
+		write_plains(game_fd, 2, 2, 3, 4, -1, ids, 6);
 		if (wait_marks(child.err_fd, master, &cap, prompts + 1) != 0) {
 			check(0, "play edit offered");
 			goto done;
@@ -5566,6 +5613,127 @@ static void test_play(int kind)
 		}
 		check_aimed(cmd, cmd_n, account,
 			    (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, 3, 4, 3);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play terrain settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":spawn 50 103\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play spawn short");
+			goto done;
+		}
+		if (write_fd_all(master, ":spawn 50 103 103\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play spawn cell");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_SPAWN, 103, 103, 50);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play spawn cell settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":create 51 12 13\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play create cell");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_CREATE, 12, 13, 51);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play create cell settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":terrain 3 10 11\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play terrain cell");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, 10, 11,
+			    3);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play terrain cell settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":terrain 9 8 8\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play terrain cell unknown");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":death\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play death cursor");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_DEATH, 3, 4, 0);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play death cursor settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":death 108 108\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play death cell");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_DEATH, 108, 108, 0);
+		if (write_fd_all(master, ":kick 7 8\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play kick cell");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_KICK, 7, 8, 0);
+		if (write_fd_all(master, ":destroy 7 9\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play destroy cell");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_DESTROY, 7, 9, 0);
+		if (write_fd_all(master, ":scan 7 10\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play scan cell");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_SCAN, 7, 10, 0);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play aim settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		write_result_frame_id(game_fd, (uint16_t)PROTO_ACTION_CREATE,
+				      (uint16_t)PROTO_RESULT_OK, 51, 1014);
+		write_result_frame_id(game_fd, (uint16_t)PROTO_ACTION_SPAWN,
+				      (uint16_t)PROTO_RESULT_OK, 50, 1012);
+		write_result_frame_id(game_fd, (uint16_t)PROTO_ACTION_SPAWN,
+				      (uint16_t)PROTO_RESULT_NOT_AFFORDED, 50, 50);
+		write_result_birth(game_fd, 4, 40, 1013);
+		write_result_frame_id(game_fd, (uint16_t)PROTO_ACTION_KICK,
+				      (uint16_t)PROTO_RESULT_OK, 0, 42);
+		write_result_frame_id(game_fd, (uint16_t)PROTO_ACTION_DESTROY,
+				      (uint16_t)PROTO_RESULT_OK, 0, 0);
+		write_result_frame_id(game_fd, (uint16_t)PROTO_ACTION_DESTROY,
+				      (uint16_t)PROTO_RESULT_OK, 0, 8);
+		if (wait_marks(child.err_fd, master, &cap, prompts + 1) != 0) {
+			check(0, "play result id");
+			goto done;
+		}
+		/* The play capture keeps the first 2048 stdout bytes.
+		 * This transcript is longer, so read the result screen
+		 * here, before quit appends another frame.
+		 */
+		drain_out(child.out_fd, screen, sizeof screen, &screen_n);
+		if (screen_n + 1 >= sizeof screen) {
+			check(0, "play result transcript fits");
+			goto done;
+		}
 		if (write_fd_all(master, "q\n") != 0) {
 			check(0, "play edit quit");
 			goto done;
@@ -5582,8 +5750,18 @@ static void test_play(int kind)
 			check(0, "play edit child");
 		finished = 1;
 		check(cap.status == 0, "play edit exits 0");
-		check(strstr(cap.out, "terrain 9 unknown\n") != NULL, "play terrain unknown note");
-		check(strstr(cap.out, "bad gm command\n") != NULL, "play spawn bare note");
+		check(strstr(screen, "terrain 9 unknown\n") != NULL, "play terrain unknown note");
+		check(strstr(screen, "bad gm command\n") != NULL, "play spawn bare note");
+		check(strstr(screen, "create ok 51 1014\n") != NULL, "play create id");
+		check(strstr(screen, "spawn ok 50 1012\n") != NULL, "play spawn id");
+		check(strstr(screen, "spawn ok 1012\n") == NULL, "play spawn id keeps the kind");
+		check(strstr(screen, "spawn not afforded\n") != NULL, "play spawn refused");
+		check(strstr(screen, "spawn not afforded 50\n") == NULL, "play spawn refused has no id");
+		check(strstr(screen, "birth ok 40 4 1013\n") != NULL, "play birth id");
+		check(strstr(screen, "birth ok 1013\n") == NULL, "play birth id keeps the caste");
+		check(strstr(screen, "kick ok 42\n") != NULL, "play kick id");
+		check(strstr(screen, "destroy ok\n") != NULL, "play destroy bare");
+		check(strstr(screen, "destroy ok 8\n") != NULL, "play destroy account");
 		check(strstr(cap.err, "client: view failed\n") == NULL, "play edit stays up");
 		goto done;
 	}
@@ -6745,6 +6923,38 @@ static void test_gm_session(int kind)
 					check(0, "spawn placed prompt");
 					goto done;
 				}
+				if (write_fd_all(master, ":birth harvest-1 40 104 104\n") != 0 ||
+				    read_some(game_fd, frame, cmd_len, &frame_n) != 0) {
+					check(0, "birth name cell");
+					goto done;
+				}
+				check_aimed(frame, frame_n, account, (uint16_t)PROTO_ACTION_SPAWNUNIT,
+					    104, 104, 4);
+				check_designation(frame, frame_n, 40);
+				if (write_fd_all(master, ":birth 11 50\n") != 0 ||
+				    !stayed_quiet(game_fd, 200) ||
+				    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+					check(0, "birth id cursor");
+					goto done;
+				}
+				drain_out(child.out_fd, screen, sizeof screen, &screen_n);
+				check(strstr(screen, "\n(1,0)\n") != NULL, "birth id cursor mark");
+				if (write_fd_all(master, ":birth 11 50 104 104\n") != 0 ||
+				    read_some(game_fd, frame, cmd_len, &frame_n) != 0) {
+					check(0, "birth id cell");
+					goto done;
+				}
+				check_aimed(frame, frame_n, account, (uint16_t)PROTO_ACTION_SPAWNUNIT,
+					    104, 104, 11);
+				check_designation(frame, frame_n, 50);
+				if (write_fd_all(master, ":birth 11 50 104\n") != 0 ||
+				    !stayed_quiet(game_fd, 200) ||
+				    wait_marks(child.err_fd, master, &cap, ++marks) != 0) {
+					check(0, "birth short");
+					goto done;
+				}
+				drain_out(child.out_fd, screen, sizeof screen, &screen_n);
+				check(strstr(screen, "bad gm command\n") != NULL, "birth short note");
 				write_gm_reply(game_fd,
 					       "unload testagent1 harvest-1 id 4 status 0\n");
 				if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||

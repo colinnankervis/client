@@ -52,6 +52,8 @@ struct view_result {
 	uint16_t action_id;
 	uint16_t result_code;
 	uint32_t detail;
+	uint64_t target_id;
+	uint16_t birth_type;
 	uint64_t say_account;
 	char say_text[PROTO_SAY_MAX + 1];
 	char say_name[PROTO_USERNAME_MAX + 1];
