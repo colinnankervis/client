@@ -539,6 +539,7 @@ static void test_unlink_blank(void)
 	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
 	struct proto_map_object deer;
 	struct stat st;
+	ino_t kept;
 
 	if (make_temp(dir, sizeof dir) != 0) {
 		expect(0, "unlink temp");
@@ -559,12 +560,25 @@ static void test_unlink_blank(void)
 	expect(belief_cache_save(map) == 0, "save object leaf");
 	leaf_file(path, sizeof path, dir, "alpha", 0);
 	expect(stat(path, &st) == 0, "object file");
-	expect(stamp(map, 0, 0, 9, cells, NULL) == 0, "drop the object");
+	kept = st.st_ino;
+	expect(stamp(map, 0, 0, 9, cells, NULL) == 0, "fog restamp");
+	expect(belief_cache_paint(map, 4, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == 'd',
+	       "fog keeps the deer");
+	expect(belief_cache_save(map) == 0, "fog restamp saves");
+	expect(stat(path, &st) == 0 && st.st_ino == kept, "same-generation file stays");
+	fill_window(cells, 200, 0, PROTO_TERRAIN_PLAINS);
+	deer.x = 204;
+	deer.y = 4;
+	expect(stamp(map, 200, 0, 9, cells, &deer) == 0, "move the deer");
 	expect(belief_cache_paint(map, 4, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
 		       chars[0] == ' ',
-	       "blank leaf dropped");
+	       "old cell is empty");
 	expect(belief_cache_save(map) == 0, "unlink blank leaf");
 	expect(stat(path, &st) != 0 && errno == ENOENT, "same-generation file unlinked");
+	expect(belief_cache_paint(map, 204, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0 &&
+		       chars[0] == 'd',
+	       "deer moved");
 	belief_cache_free(map);
 	remove_tree(dir, "alpha");
 	rmdir(dir);
@@ -1225,12 +1239,20 @@ int main(void)
 		expect(belief_cache_paint(map, 100, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
 		       "empty terrain object paint");
 		expect(chars[0] == 'd', "object stored on terrain 0");
-		expect(stamp(map, 96, 96, 9, cells, NULL) == 0, "terrain 0 rewrites an empty cell");
+		expect(stamp(map, 96, 96, 9, cells, NULL) == 0, "fog restamp");
 		expect(belief_cache_paint(map, 100, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
-		       "empty terrain rewrite paint");
-		expect(chars[0] == ' ', "empty terrain 0 drops the object");
+		       "fog restamp paint");
+		expect(chars[0] == 'd', "fog keeps the object");
 		expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
-		       "deer after empty rewrite");
+		       "deer after fog restamp");
+		expect(chars[0] == 'd', "a skipped cell's object stays");
+		fill_window(cells, 96, 96, PROTO_TERRAIN_PLAINS);
+		expect(stamp(map, 96, 96, 9, cells, NULL) == 0, "viewed plains");
+		expect(belief_cache_paint(map, 100, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "viewed cell paint");
+		expect(chars[0] == ',', "a viewed cell drops the object");
+		expect(belief_cache_paint(map, 410, 200, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "deer after the viewed cell");
 		expect(chars[0] == 'd', "a skipped cell's object stays");
 
 		body.x = 120;
@@ -1244,11 +1266,18 @@ int main(void)
 		expect(chars[0] == 'd', "delta object stored on terrain 0");
 		at = begin_delta(payload, 9, 1, 120, 120);
 		at = add_cell_op(payload, at, 120, 120, 0, 20);
-		expect(belief_cache_delta(map, payload, at) == 0, "terrain 0 writes an empty cell");
-		expect(belief_cache_watermark(map) == 20, "empty terrain 0 updates the watermark");
+		expect(belief_cache_delta(map, payload, at) == 0, "terrain 0 does not write the cell");
+		expect(belief_cache_watermark(map) == 5, "terrain 0 does not move the watermark");
 		expect(belief_cache_paint(map, 120, 120, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
-		       "empty delta rewrite paint");
-		expect(chars[0] == ' ', "empty terrain 0 drops the delta object");
+		       "fog delta paint");
+		expect(chars[0] == 'd', "fog keeps the delta object");
+		at = begin_delta(payload, 9, 1, 120, 120);
+		at = add_cell_op(payload, at, 120, 120, PROTO_TERRAIN_PLAINS, 21);
+		expect(belief_cache_delta(map, payload, at) == 0, "viewed plains delta");
+		expect(belief_cache_watermark(map) == 21, "viewed terrain stores its watermark");
+		expect(belief_cache_paint(map, 120, 120, 1, 1, 0, 0, 0, 0, 0, 0, 0, chars, dim) == 0,
+		       "viewed delta paint");
+		expect(chars[0] == ',', "a viewed cell drops the delta object");
 	}
 
 	belief_cache_free(map);

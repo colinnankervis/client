@@ -389,8 +389,9 @@ static void write_view_msg(int fd, uint16_t type, uint32_t magic,
 	check(write_all(fd, msg, sizeof frame + n) == 0, "write view");
 }
 
-/* team_map 0 or 1. name NULL sends team_len 0. short_body keeps
- * team_len and sends only the 8-byte struct.
+/* team_map is 1 for a login that keeps a map. name NULL sends
+ * team_len 0. short_body keeps team_len and sends only the 8-byte
+ * struct. team_map 0 with team_len 0 is not a frame.
  */
 static void write_account(int fd, uint8_t team_map, const char *name, int short_body)
 {
@@ -889,6 +890,54 @@ static uint32_t deer_targets(const struct proto_map_object *objects, uint32_t no
 	return n;
 }
 
+static int chebyshev1(int32_t ax, int32_t ay, int32_t bx, int32_t by)
+{
+	int32_t dx = ax > bx ? ax - bx : bx - ax;
+	int32_t dy = ay > by ? ay - by : by - ay;
+
+	return dx <= 1 && dy <= 1;
+}
+
+static int wire_living(const struct proto_map_object *obj)
+{
+	uint32_t kind;
+
+	if (obj->agent_mark == 0)
+		return 0;
+	kind = obj->designation_id;
+	return kind >= 30u && (kind & 1u) == 0u;
+}
+
+/* Every other living body within Chebyshev 1, up to cap. */
+static uint32_t living_targets(const struct proto_map_object *player,
+			       const struct proto_map_object *objects, uint32_t nobj,
+			       struct proto_afford_target *out, uint32_t cap)
+{
+	uint32_t i;
+	uint32_t n = 0;
+
+	if (player == NULL || objects == NULL)
+		return 0;
+	for (i = 0; i < nobj && n < cap; i++) {
+		if (objects[i].object_id == player->object_id)
+			continue;
+		if ((objects[i].flags & (uint32_t)PROTO_OBJECT_CARRIED) != 0)
+			continue;
+		if (!chebyshev1(player->x, player->y, objects[i].x, objects[i].y))
+			continue;
+		if (!wire_living(&objects[i]))
+			continue;
+		if (out != NULL) {
+			memset(&out[n], 0, sizeof out[n]);
+			out[n].entity_id = objects[i].object_id;
+			out[n].x = objects[i].x;
+			out[n].y = objects[i].y;
+		}
+		n++;
+	}
+	return n;
+}
+
 static uint32_t afford_action_count(const struct proto_map_object *player,
 				    const struct proto_map_object *objects,
 				    uint32_t nobj, const uint16_t *ids, uint32_t nids,
@@ -913,6 +962,11 @@ static uint32_t afford_action_count(const struct proto_map_object *player,
 		}
 		if (ids[k] == (uint16_t)PROTO_ACTION_HARVEST) {
 			if (deer_targets(objects, nobj, NULL, 8) > 0)
+				n++;
+			continue;
+		}
+		if (ids[k] == (uint16_t)PROTO_ACTION_ATTACK) {
+			if (living_targets(player, objects, nobj, NULL, 8) > 0)
 				n++;
 			continue;
 		}
@@ -1006,6 +1060,23 @@ static void write_affords(int fd, const struct proto_map_object *objects,
 				      "write afford action");
 				for (t = 0; t < tn; t++)
 					check(write_all(fd, &deer[t], sizeof deer[t]) == 0,
+					      "write afford target");
+				continue;
+			}
+			if (ids[k] == (uint16_t)PROTO_ACTION_ATTACK) {
+				struct proto_afford_target bodies[8];
+				uint32_t tn;
+
+				tn = living_targets(&objects[i], objects, nobj, bodies, 8);
+				if (tn == 0)
+					continue;
+				memset(&act, 0, sizeof act);
+				act.action_id = ids[k];
+				act.target_count = (uint16_t)tn;
+				check(write_all(fd, &act, sizeof act) == 0,
+				      "write afford action");
+				for (t = 0; t < tn; t++)
+					check(write_all(fd, &bodies[t], sizeof bodies[t]) == 0,
 					      "write afford target");
 				continue;
 			}
@@ -4259,6 +4330,11 @@ static int take_request_full(int fd, const char *what)
  * terrain to t. Those keys send nothing. :create 51 opens the
  * cursor and sends nothing. Enter sends create for the player
  * cell, designation 51. :terrain 3 does the same for terrain.
+ * :spawn notes "bad gm command" and sends nothing.
+ * :terrain 9 notes "terrain 9 unknown" and sends nothing.
+ * :spawn 50 opens the cursor and sends nothing. Enter sends
+ * action 26, target 50, at the player cell. :spawn 90 then
+ * Enter sends target 90.
  * 21 sends a delta whose base is not the snapshot world_version.
  * The client asks for one full snapshot and leaves the player
  * on the snapshot cell. 22 applies a matching move and a matching
@@ -4285,7 +4361,7 @@ static int take_request_full(int fd, const char *what)
  * 34 is a game master. :inspect with kind 9 notes
  * "bad gm command" and sends nothing. :inspect 1001 0 token1
  * sends PROTO_VIEW_INSPECT_REQUEST for actor 1001.
- * 35 is a pipe. An account frame with team_map 0 and the name
+ * 35 is a pipe. An account frame with team_map 1 and the name
  * wolves is accepted. Stdout has results and does not contain
  * wolves. 36 draws curses on the pty. The top bar contains
  * [wolves] after alice. 37 sends team_len 3 in an 8-byte body
@@ -4294,7 +4370,10 @@ static int take_request_full(int fd, const char *what)
  * centered on a hall. The hall's plains row is on the screen.
  * 39 is a pipe. The first snapshot is paused, the player is at
  * (1,0), and no move is listed. d sends nothing and the column
- * stays none. The next snapshot is not paused. d sends east.
+ * stays none.
+ * 40 lists one living neighbor. f sends attack for that body.
+ * The next snapshot lists two. f arms the cursor, and Enter on
+ * the northern body sends that id. A corpse is not a line. The next snapshot is not paused. d sends east.
  */
 static void test_play(int kind)
 {
@@ -4500,7 +4579,7 @@ static void test_play(int kind)
 	else
 		write_hello(game_fd, account, game, 0);
 	if (kind == 35 || kind == 36)
-		write_account(game_fd, 0, "wolves", 0);
+		write_account(game_fd, 1, "wolves", 0);
 	if (kind == 38)
 		write_account(game_fd, 1, NULL, 0);
 	if (kind == 37) {
@@ -4626,6 +4705,20 @@ static void test_play(int kind)
 		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
 		write_ruleset6(game_fd, 1, 1, terrain, objs, 1, NULL, 0, NULL, NULL, 0, NULL, 0,
 			       (uint32_t)PROTO_VIEW_PAUSED);
+	} else if (kind == 40) {
+		struct proto_map_object objs[4];
+		uint32_t terrain[9][9];
+		uint16_t ids[1];
+
+		fill_plains(terrain);
+		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		objs[0].agent_mark = 1;
+		put_entity(&objs[1], 7, 2, 0, 50);
+		objs[1].agent_mark = 1;
+		put_entity(&objs[2], 9, 0, 0, 51);
+		put_entity(&objs[3], 20, 0, 1, 20);
+		ids[0] = (uint16_t)PROTO_ACTION_ATTACK;
+		write_ruleset6(game_fd, 1, 1, terrain, objs, 4, ids, 1, NULL, NULL, 0, NULL, 0, 0);
 	} else {
 		write_plains(game_fd, 1, 1, 1, 0, -1, east_only, 1);
 	}
@@ -4734,6 +4827,59 @@ static void test_play(int kind)
 		}
 	} else if (wait_marks(child.err_fd, master, &cap, marks) != 0) {
 		check(0, "play first prompt");
+		goto done;
+	}
+	if (kind == 40) {
+		struct proto_map_object objs[4];
+		uint32_t terrain[9][9];
+		uint16_t ids[1];
+		uint8_t sink;
+		ssize_t closed;
+
+		if (write_fd_all(master, "f") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play attack one");
+			goto done;
+		}
+		check_command(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_ATTACK, 7);
+		fill_plains(terrain);
+		put_entity(&objs[0], PROTO_PLAYER_OBJECT_BASE + account, 1, 0, 30);
+		objs[0].agent_mark = 1;
+		put_entity(&objs[1], 7, 1, 1, 50);
+		objs[1].agent_mark = 1;
+		put_entity(&objs[2], 8, 2, 0, 40);
+		objs[2].agent_mark = 1;
+		put_entity(&objs[3], 9, 0, 0, 51);
+		ids[0] = (uint16_t)PROTO_ACTION_ATTACK;
+		write_ruleset6(game_fd, 2, 2, terrain, objs, 4, ids, 1, NULL, NULL, 0, NULL, 0, 0);
+		if (wait_marks(child.err_fd, master, &cap, ++marks) != 0 ||
+		    write_fd_all(master, "f") != 0 || !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\033[A") != 0 || !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play attack aim");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_ATTACK, 1, 1, 7);
+		if (write_fd_all(master, "q\n") != 0) {
+			check(0, "play attack quit");
+			goto done;
+		}
+		if (wait_fd(game_fd, POLLIN, 2000) <= 0)
+			check(0, "play attack client did not close");
+		else {
+			closed = recv(game_fd, &sink, 1, 0);
+			check(closed == 0, "play attack closed");
+		}
+		if (finish_child(&child, &cap, 2000) != 0)
+			check(0, "play attack child");
+		finished = 1;
+		check(cap.status == 0, "play attack exits 0");
+		check(strstr(cap.err, "client: view failed\n") == NULL, "play attack stays up");
+		check(strstr(cap.out, "f 7 (2,0)\n") != NULL, "play attack one label");
+		check(strstr(cap.out, "f 7 (1,1)\n") != NULL, "play attack north label");
+		check(strstr(cap.out, "f 8 (2,0)\n") != NULL, "play attack east label");
+		check(strstr(cap.out, "f 9 ") == NULL, "play attack omits the corpse");
 		goto done;
 	}
 	if (kind == 29 || kind == 31 || kind == 32) {
@@ -5336,6 +5482,52 @@ static void test_play(int kind)
 			check(0, "play edit key inert");
 			goto done;
 		}
+		if (write_fd_all(master, ":spawn\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play spawn bare");
+			goto done;
+		}
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play spawn bare settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":terrain 9\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120)) {
+			check(0, "play terrain unknown");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":spawn 50\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play spawn");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_SPAWN, 3, 4, 50);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play spawn settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
+		if (write_fd_all(master, ":spawn 90\n") != 0 ||
+		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
+		    !stayed_quiet(game_fd, 120) ||
+		    write_fd_all(master, "\n") != 0 ||
+		    read_some(game_fd, cmd, sizeof cmd, &cmd_n) != 0) {
+			check(0, "play spawn kind");
+			goto done;
+		}
+		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_SPAWN, 3, 4, 90);
+		if (settle_err(child.err_fd, &cap) != 0) {
+			check(0, "play spawn kind settle");
+			goto done;
+		}
+		prompts = count_of(cap.err, "> ");
 		if (write_fd_all(master, ":create 51\n") != 0 ||
 		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
 		    !stayed_quiet(game_fd, 120) ||
@@ -5361,13 +5553,6 @@ static void test_play(int kind)
 		check_aimed(cmd, cmd_n, account, (uint16_t)PROTO_ACTION_CREATE, 3, 4, 11);
 		if (settle_err(child.err_fd, &cap) != 0) {
 			check(0, "play create bare settle");
-			goto done;
-		}
-		prompts = count_of(cap.err, "> ");
-		if (write_fd_all(master, ":terrain 9\n") != 0 ||
-		    wait_marks(child.err_fd, master, &cap, prompts + 1) != 0 ||
-		    !stayed_quiet(game_fd, 120)) {
-			check(0, "play terrain unknown");
 			goto done;
 		}
 		prompts = count_of(cap.err, "> ");
@@ -5398,6 +5583,7 @@ static void test_play(int kind)
 		finished = 1;
 		check(cap.status == 0, "play edit exits 0");
 		check(strstr(cap.out, "terrain 9 unknown\n") != NULL, "play terrain unknown note");
+		check(strstr(cap.out, "bad gm command\n") != NULL, "play spawn bare note");
 		check(strstr(cap.err, "client: view failed\n") == NULL, "play edit stays up");
 		goto done;
 	}
@@ -6783,6 +6969,7 @@ int main(int argc, char **argv)
 	test_play(37);
 	test_play(38);
 	test_play(39);
+	test_play(40);
 	test_game_usage();
 	test_web_game(0);
 	test_web_game(1);

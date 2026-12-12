@@ -1008,7 +1008,7 @@ static int store_cell(struct belief_cache *map, struct proto_map6_cell *cell, in
 	cell->y = y;
 	leaf = map->slots[at];
 	slot = leaf != NULL ? &leaf->cells[(size_t)ly * map->side + lx] : NULL;
-	if (cell->terrain_id == 0 && (slot == NULL || slot->terrain_id != 0))
+	if (cell->terrain_id == 0)
 		return 0;
 	if (leaf == NULL) {
 		leaf = ensure_leaf(map, at);
@@ -1027,8 +1027,9 @@ static int store_cell(struct belief_cache *map, struct proto_map6_cell *cell, in
 	return 0;
 }
 
-/* 1 when the last incoming cell here is terrain 0 and the stored
- * terrain is not. That stamp was skipped, so the objects stay.
+/* 1 when this stamp does not view the cell. Terrain 0 is fog.
+ * A cell absent from the stamp was not viewed. Remembered objects
+ * stay until a stamp brings non-zero terrain and omits them.
  */
 static int terrain_kept(const struct belief_cache *map, const struct proto_map6_cell *cells,
 			uint32_t ncells, int32_t x, int32_t y)
@@ -1036,10 +1037,9 @@ static int terrain_kept(const struct belief_cache *map, const struct proto_map6_
 	int saw = 0;
 	uint32_t terrain = 0;
 	uint32_t i;
-	struct proto_map6_cell *slot;
 
-	if (cells == NULL)
-		return 0;
+	if (cells == NULL || ncells == 0)
+		return 1;
 	for (i = 0; i < ncells; i++) {
 		int32_t cx = wrap_axis(cells[i].x, (int32_t)map->width);
 		int32_t cy = wrap_axis(cells[i].y, (int32_t)map->height);
@@ -1049,10 +1049,7 @@ static int terrain_kept(const struct belief_cache *map, const struct proto_map6_
 		saw = 1;
 		terrain = cells[i].terrain_id;
 	}
-	if (!saw || terrain != 0)
-		return 0;
-	slot = cell_ptr((struct belief_cache *)map, x, y);
-	return slot != NULL && slot->terrain_id != 0;
+	return !saw || terrain == 0;
 }
 
 static int accept_gen(struct belief_cache *map, uint64_t world_gen)

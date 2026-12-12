@@ -492,15 +492,17 @@ decimal id, at that hall or bag. With the sample file that is
 than one deposit line. An empty set reads `none`. The pane is
 advisory. A movement key whose action has no target in the
 latest set is not sent. The harvest key sends when that action
-has exactly one target. More than one harvest or pickup target
-waits for a cell after the key. Enter, or the same key, sends
-when the cell is one of the targets. Drop, kick, and destroy
-wait the same way. The first press does not send. Create and
-terrain are not keys and are not listed in the pane. A game master types `create <number>` or
+has exactly one target. Attack is the same shape. The sample
+bind is `f`. One neighbor sends that body's id. Several
+neighbors arm the cursor. More than one harvest, attack, or
+pickup target waits for a cell after the key. Enter, or the
+same key, sends when the cell is one of the targets. Drop, kick, and destroy
+wait the same way. The first press does not send. Create, spawn, and
+terrain are not keys and are not listed in the pane. A game master types `create <number>`, `spawn <number>`, or
 `terrain <number>` on the GM line. Enter on that line opens
 the cursor on the player and sends nothing. Enter on the
-cursor sends that cell. Create accepts any number at least 1
-and does not look it up in the action's row. Terrain opens the
+cursor sends that cell. Spawn and create accept any number at least 1
+and do not look it up in the action's row. A missing number, an extra token, or a leading zero is a bad command and sends nothing. Terrain opens the
 cursor only when the number is in that row. Any other terrain
 number notes `terrain <number> unknown` and sends nothing. The deposit key sends when the set lists
 deposit with at least one target and the selected id is one of
@@ -526,7 +528,7 @@ The GM line draws `:` there instead. The `/` key opens the say
 line with `/` already entered. The row
 stays reserved when the mark is off.
 
-Kick, destroy, death, scan, trace, and target leave that pane. Create and terrain are not on it. On the curses
+Kick, destroy, death, scan, trace, and target leave that pane. Create, spawn, and terrain are not on it. On the curses
 screen they are their own list, each line flush to the right edge,
 starting on the row under the status bar. The list has no reverse
 title. Pause and unpause stay in the Affordances pane unless the
